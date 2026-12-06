@@ -192,66 +192,79 @@ public struct LLMTextInput: View {
         }
     }
 
+    @ViewBuilder
+    private var selectedImageThumbnail: some View {
+        if imgCahcePath != nil, let currentPlatformImage = platformImage {
+            HStack {
+#if os(macOS)
+                Image(nsImage: currentPlatformImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 32, maxHeight: 40)
+#else
+                Image(uiImage: currentPlatformImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 32, maxHeight: 40)
+#endif
+            }
+            .cornerRadius(6)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(.gray.opacity(0.5), lineWidth: 1)
+            )
+        }
+    }
+
+    private var textInputCapsule: some View {
+        let strokeColor: Color = voiceManager.isRecording
+            ? Color.red.opacity(0.6)
+            : Color.secondary.opacity(0.25)
+
+        return HStack(alignment: .bottom, spacing: 6) {
+            TextField(messagePlaceholder, text: $input_text, axis: .vertical)
+                .onSubmit {
+                    sendMessageButtonPressed(img_path: imgCahcePath)
+                }
+                .textFieldStyle(.plain)
+                .frame(maxWidth: .infinity)
+                .focused(focusedField, equals: .msg)
+                .lineLimit(1...5)
+
+            Button {
+                voiceManager.toggleRecording { transcript in
+                    input_text = transcript
+                }
+            } label: {
+                Image(systemName: voiceManager.isRecording ? "waveform.circle.fill" : "mic.fill")
+                    .font(.system(size: 18))
+                    .foregroundColor(voiceManager.isRecording ? .red : .secondary)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 20)
+                .fill(Color.secondary.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20)
+                        .stroke(strokeColor, lineWidth: 0.8)
+                )
+        )
+    }
+
     public var body: some View {
         VStack(spacing: 4) {
             ragStatusBanner
 
             HStack(alignment: .bottom, spacing: 8) {
-                if imgCahcePath != nil && platformImage != nil {
-                    HStack {
-#if os(macOS)
-                        Image(nsImage: platformImage!)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 32, maxHeight: 40)
-#else
-                        Image(uiImage: platformImage!)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 32, maxHeight: 40)
-#endif
-                    }
-                    .cornerRadius(6)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(.gray.opacity(0.5), lineWidth: 1)
-                    )
-                }
+                selectedImageThumbnail
 
                 attachButton
                     .padding(.bottom, 6)
 
-                HStack(alignment: .bottom, spacing: 6) {
-                    TextField(messagePlaceholder, text: $input_text, axis: .vertical)
-                        .onSubmit {
-                            sendMessageButtonPressed(img_path: imgCahcePath)
-                        }
-                        .textFieldStyle(.plain)
-                        .frame(maxWidth: .infinity)
-                        .focused(focusedField, equals: .msg)
-                        .lineLimit(1...5)
-
-                    Button {
-                        voiceManager.toggleRecording { transcript in
-                            input_text = transcript
-                        }
-                    } label: {
-                        Image(systemName: voiceManager.isRecording ? "waveform.circle.fill" : "mic.fill")
-                            .font(.system(size: 18))
-                            .foregroundColor(voiceManager.isRecording ? .red : .secondary)
-                    }
-                    .buttonStyle(.borderless)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background {
-                    RoundedRectangle(cornerRadius: 20)
-                        .fill(Color.secondary.opacity(0.12))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20)
-                                .stroke(voiceManager.isRecording ? Color.red.opacity(0.6) : Color.secondary.opacity(0.25), lineWidth: 0.8)
-                        )
-                }
+                textInputCapsule
 
                 sendButton
                     .disabled(disable_send())
