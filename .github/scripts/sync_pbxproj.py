@@ -1,12 +1,17 @@
 import os
-import re
+import json
 import hashlib
+import subprocess
 
 
 def sync_swift_files():
     pbx_path = "LLMFarm.xcodeproj/project.pbxproj"
-    with open(pbx_path, "r", encoding="utf-8") as f:
-        content = f.read()
+
+    # Конвертируем project.pbxproj в JSON через встроенный в macOS plutil
+    json_bytes = subprocess.check_output(["plutil", "-convert", "json", "-o", "-", pbx_path])
+    pbx = json.loads(json_bytes.decode("utf-8"))
+
+    objects = pbx["objects"]
 
     search_dirs = ["LLMFarm"]
     excluded_dirs = {
@@ -24,94 +29,76 @@ def sync_swift_files():
                     full_rel_path = os.path.join(root, file)
                     swift_files.append((file, full_rel_path))
 
-    # Находим ВСЕ секции PBXSourcesBuildPhase в project.pbxproj
-    sources_pattern = (
-        r'([A-F0-9]{24}\s*/\*\s*Sources\s*\*/\s*=\s*\{\s*'
-        r'isa = PBXSourcesBuildPhase;\s*'
-        r'buildActionMask = [^;]+;\s*'
-        r'files = \(\s*)(.*?)(\s*\);)'
-    )
+    # Собираем уже существующие PBXFileReference по имени файла и пути
+    existing_refs = {}
+    for obj_id, obj in objects.items():
+        if obj.get("isa") == "PBXFileReference":
+            name = obj.get("name") or os.path.basename(obj.get("path", ""))
+            if name.endswith(".swift"):
+                existing_refs[name] = obj_id
 
-    phases = list(re.finditer(sources_pattern, content, re.DOTALL))
-    if not phases:
-        raise RuntimeError("Не удалось найти ни одной секции PBXSourcesBuildPhase в project.pbxproj")
-
-    print(f"Найдено секций PBXSourcesBuildPhase: {len(phases)}")
-
-    # Сначала убеждаемся, что все PBXFileReference существуют
+    # Создаём недостающие PBXFileReference
     for filename, full_rel_path in swift_files:
-        if f"/* {filename} */" not in content:
-            file_ref_id = hashlib.md5(("fileref_" + full_rel_path).encode()).hexdigest()[:24].upper()
-            file_ref_entry = (
-                f'\t\t{file_ref_id} /* {filename} */ = {{'
-                f'isa = PBXFileReference; '
-                f'lastKnownFileType = sourcecode.swift; '
-                f'name = "{filename}"; '
-                f'path = "{full_rel_path}"; '
-                f'sourceTree = SOURCE_ROOT; }};\n'
-            )
-            content = content.replace(
-                "/* End PBXFileReference section */",
-                file_ref_entry + "/* End PBXFileReference section */",
-                1
-            )
+        if filename not in existing_refs:
+            ref_id = hashlib.md5(("fileref_" + full_rel_path).encode()).hexdigest()[:24].upper()
+            objects[ref_id] = {
+                "isa": "PBXFileReference",
+                "lastKnownFileType": "sourcecode.swift",
+                "name": filename,
+                "path": full_rel_path,
+                "sourceTree": "SOURCE_ROOT",
+            }
+            existing_refs[filename] = ref_id
+            print(f"[PBXFileReference] Создан: {full_rel_path}")
 
-    # Обходим все секции Sources (с конца, чтобы не сбивались индексы при вставке)
-    phases = list(re.finditer(sources_pattern, content, re.DOTALL))
+    # Находим все PBXSourcesBuildPhase (кроме тестовых таргетов, если есть)
+    source_phases = [
+        (obj_id, obj)
+        for obj_id, obj in objects.items()
+        if obj.get("isa") == "PBXSourcesBuildPhase"
+    ]
+    print(f"Найдено секций PBXSourcesBuildPhase: {len(source_phases)}")
+
     total_added = 0
+    for phase_idx, (phase_id, phase_obj) in enumerate(source_phases, start=1):
+        files_list = phase_obj.setdefault("files", [])
 
-    for idx, phase_match in enumerate(reversed(phases)):
-        phase_num = len(phases) - idx
-        sources_block = phase_match.group(2)
-        new_source_lines = []
-        new_build_file_entries = []
+        # Узнаём, какие имена .swift файлов уже есть в этой фазе компиляции
+        compiled_names = set()
+        for build_file_id in files_list:
+            bf = objects.get(build_file_id)
+            if not bf:
+                continue
+            fref = objects.get(bf.get("fileRef", ""))
+            if not fref:
+                continue
+            fname = fref.get("name") or os.path.basename(fref.get("path", ""))
+            if fname.endswith(".swift"):
+                compiled_names.add(fname)
 
         for filename, full_rel_path in swift_files:
-            # Если файл уже есть в этой конкретной секции Sources — пропускаем
-            if re.search(r'\b' + re.escape(filename) + r'\b', sources_block):
+            if filename in compiled_names:
                 continue
 
-            m_ref = re.search(
-                r'([A-F0-9]{24})\s*/\*\s*' + re.escape(filename) + r'\s*\*/\s*=\s*\{isa = PBXFileReference',
-                content
-            )
-            if not m_ref:
-                continue
-            file_ref_id = m_ref.group(1)
-
+            ref_id = existing_refs[filename]
             build_file_id = hashlib.md5(
-                f"buildfile_phase{phase_num}_{full_rel_path}".encode()
+                f"buildfile_{phase_id}_{full_rel_path}".encode()
             ).hexdigest()[:24].upper()
 
-            new_build_file_entries.append(
-                f'\t\t{build_file_id} /* {filename} in Sources */ = {{'
-                f'isa = PBXBuildFile; '
-                f'fileRef = {file_ref_id} /* {filename} */; }};\n'
-            )
-            new_source_lines.append(
-                f'\t\t\t\t{build_file_id} /* {filename} in Sources */,\n'
-            )
-            print(f"[Sources #{phase_num}] Добавлен: {full_rel_path}")
+            objects[build_file_id] = {
+                "isa": "PBXBuildFile",
+                "fileRef": ref_id,
+            }
+            files_list.append(build_file_id)
+            print(f"[Sources #{phase_idx}] Добавлен: {full_rel_path}")
             total_added += 1
 
-        if new_source_lines:
-            # Вставляем в files = (...) текущей секции
-            insert_pos = phase_match.start(2)
-            content = (
-                content[:insert_pos]
-                + "".join(new_source_lines)
-                + content[insert_pos:]
-            )
-            # Добавляем соответствующие PBXBuildFile записи
-            content = content.replace(
-                "/* End PBXBuildFile section */",
-                "".join(new_build_file_entries) + "/* End PBXBuildFile section */",
-                1
-            )
-
+    # Сохраняем JSON обратно в project.pbxproj (Xcode 15/16/26 нативно читает JSON-pbxproj)
     with open(pbx_path, "w", encoding="utf-8") as f:
-        f.write(content)
+        json.dump(pbx, f, indent=2)
 
+    # Проверяем валидность файла проекта через plutil -lint
+    subprocess.check_call(["plutil", "-lint", pbx_path])
     print(f"Готово! Всего добавлено записей в Sources: {total_added}")
 
 
