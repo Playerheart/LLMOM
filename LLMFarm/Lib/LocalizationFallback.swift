@@ -37,16 +37,12 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    override func localizedAttributedString(forKey key: String, value: String?, table tableName: String?) -> AttributedString {
-        let result = super.localizedAttributedString(forKey: key, value: value, table: tableName)
-        let plain = String(result.characters)
-        if plain != key && !plain.isEmpty {
-            return result
-        }
+    func localizedAttributedString(forKey key: String, value: String?, table tableName: String?) -> AttributedString {
         if let translated = resolveTranslation(forKey: key) {
             return AttributedString(translated)
         }
-        return result
+        let fallbackText = value ?? key
+        return AttributedString(fallbackText)
     }
 
     private static let ruTable: [String: String] = [
