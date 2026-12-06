@@ -156,27 +156,12 @@ struct ChatListView: View {
         .navigationTitle("chat.list.title")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    if let targetChat = activeOrFirstChatFile {
-                        Button {
-                            openChatSettings(for: targetChat)
-                        } label: {
-                            Label("settingsHeader.title.edit", systemImage: "slider.horizontal.3")
-                        }
-                    }
-
+                if let targetChat = activeOrFirstChatFile {
                     Button {
-                        current_detail_view_name = "Models"
-                        toggleSettings = true
+                        openChatSettings(for: targetChat)
                     } label: {
-                        Label("chat.list.modelsAndDownloads", systemImage: "square.stack.3d.up")
+                        Image(systemName: "slider.horizontal.3")
                     }
-
-#if os(iOS)
-                    EditButton()
-#endif
-                } label: {
-                    Image(systemName: "ellipsis.circle")
                 }
 
                 Button {
