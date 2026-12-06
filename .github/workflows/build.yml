@@ -57,7 +57,9 @@ jobs:
     - name: Prepare demo model and stubs
       run: |
         echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M под именем Pythia-00001 ==="
-        curl -L --retry 3 --fail -o "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" "[https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true](https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true)"
+        HF_HOST="huggingface.co"
+        HF_PATH="bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
+        curl -L --retry 3 --fail -o "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" "https://${HF_HOST}/${HF_PATH}"
         ls -lh "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
 
         echo "=== Создаём пустые заглушки для частей 2-4 ==="
@@ -168,7 +170,7 @@ jobs:
           if [ -d "$SRC/$L.lproj" ]; then
             mkdir -p "$APP_PATH/$L.lproj"
             cp -f "$SRC/$L.lproj/"*.strings "$APP_PATH/$L.lproj/" 2>/dev/null || true
-            echo "  → $L.lproj:$(ls -1 "$APP_PATH/$L.lproj" | tr '\n' ' ')"
+            echo "  → $L.lproj: $(ls -1 "$APP_PATH/$L.lproj" | tr '\n' ' ')"
           fi
         done
 
@@ -205,7 +207,7 @@ jobs:
 
     - name: Get current date
       id: date
-      run: echo "date=$(date +'\%Y-\%m-\%d_\%H-\%M')" >> $GITHUB_OUTPUT
+      run: echo "date=$(date +'%Y-%m-%d_%H-%M')" >> $GITHUB_OUTPUT
 
     - name: Get llama.cpp version
       id: llama_version
@@ -230,3 +232,6 @@ jobs:
         files: LLMFarm.ipa
         draft: false
         prerelease: false
+```eof
+
+Обнови `.github/workflows/build.yml` из этой карточки — теперь модель скачается без Markdown-форматирования и сразу пойдёт сборка `xcodebuild`!
