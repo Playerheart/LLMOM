@@ -17,8 +17,11 @@ struct ChatSettingsView: View {
     @Binding var toggleSettings: Bool
 
     @EnvironmentObject var aiChatModel: AIChatModel
+    @ObservedObject private var voiceManager = VoiceAssistantManager.shared
 
     @State private var model_not_selected_alert = false
+    @State private var appSettingsTab: Int = 0
+    @State private var showAppSettingsSheet: Bool = false
 
     @State private var chat_title: String = ""
     @State private var chat_icon: String = "bubble.left.and.bubble.right.fill"
@@ -55,6 +58,9 @@ struct ChatSettingsView: View {
     @State private var lora_file_scale: Float = 1.0
     @State private var has_lora: Bool = false
     @State private var has_clip: Bool = false
+
+    @State private var enable_thinking: Bool = false
+    @State private var supports_thinking: Bool = false
 
     @State private var model_context: Int32 = ModelPresetDetector.deviceContextLength()
     @State private var model_n_batch: Int32 = 512
@@ -137,7 +143,21 @@ struct ChatSettingsView: View {
         guard let chat_config = getChatInfo(chat_name) else { return }
 
         if let title = chat_config["title"] as? String { self._chat_title = State(initialValue: title) }
-        if let model = chat_config["model"] as? String { self._model_file_path = State(initialValue: model) }
+        if let model = chat_config["model"] as? String {
+            self._model_file_path = State(initialValue: model)
+            let savedThinking = chat_config["enable_thinking"] as? Bool ?? false
+            self._enable_thinking = State(initialValue: savedThinking)
+            let detected = ModelPresetDetector.detect(from: model, enableThinking: savedThinking)
+            self._supports_thinking = State(initialValue: detected.supportsThinking)
+            let savedTemplate = chat_config["model_settings_template"] as? String ?? ""
+            var tmpl = ChatSettingsTemplate()
+            if !savedTemplate.isEmpty && savedTemplate != "Custom" {
+                tmpl.template_name = savedTemplate
+            } else {
+                tmpl.template_name = detected.familyName
+            }
+            self._chat_settings_template = State(initialValue: tmpl)
+        }
         if let clip = chat_config["clip_model"] as? String {
             self._clip_model_file_path = State(initialValue: clip)
             if get_path_by_short_name(clip) != nil {
@@ -153,10 +173,6 @@ struct ChatSettingsView: View {
             }
         }
         if let icon = chat_config["icon"] as? String { self._chat_icon = State(initialValue: icon) }
-        if let cur_template = chat_config["model_settings_template"] as? String,
-           let matched = chat_setting_templates.first(where: { $0.template_name == cur_template }) {
-            self._chat_settings_template = State(initialValue: matched)
-        }
         if let inf = chat_config["model_inference"] as? String {
             self._model_inference = State(initialValue: inf)
             self._model_inference_inner = State(initialValue: inf)
@@ -233,8 +249,12 @@ struct ChatSettingsView: View {
 
     private func applyDetectedPreset(for fileName: String) {
         guard !fileName.isEmpty, fileName != "Select model" else { return }
-        let preset = ModelPresetDetector.detect(from: fileName)
+        let preset = ModelPresetDetector.detect(from: fileName, enableThinking: enable_thinking)
         chat_settings_template.template_name = preset.familyName
+        supports_thinking = preset.supportsThinking
+        if preset.isVisionModel {
+            has_clip = true
+        }
         prompt_format = preset.promptFormat
         reverse_prompt = preset.reversePrompt
         skip_tokens = preset.skipTokens
@@ -302,6 +322,7 @@ struct ChatSettingsView: View {
         var options: Dictionary<String, Any> = [
             "model": model_file_path,
             "model_settings_template": chat_settings_template.template_name,
+            "enable_thinking": enable_thinking,
             "clip_model": has_clip ? clip_model_file_path : "Select Clip model",
             "lora_adapters": lora_adapters,
             "title": chat_title,
@@ -451,6 +472,41 @@ struct ChatSettingsView: View {
                                 applyDetectedPreset(for: newModel)
                             }
 
+                            if supports_thinking {
+                                GroupBox(label: Text("chatSettings.thinking.section")) {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Toggle(isOn: $enable_thinking) {
+                                            HStack(spacing: 6) {
+                                                Text("chatSettings.thinking.toggle")
+                                                SettingInfoButton(
+                                                    titleKey: "chatSettings.thinking.toggle",
+                                                    descriptionKey: "chatSettings.thinking.desc"
+                                                )
+                                            }
+                                        }
+                                        .onChange(of: enable_thinking) { _ in
+                                            applyDetectedPreset(for: model_file_path)
+                                        }
+
+                                        if enable_thinking {
+                                            HStack(alignment: .top, spacing: 8) {
+                                                Image(systemName: "exclamationmark.triangle.fill")
+                                                    .foregroundColor(.orange)
+                                                    .font(.footnote)
+                                                Text("chatSettings.thinking.slowWarning")
+                                                    .font(.caption)
+                                                    .foregroundColor(.orange)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                            .padding(8)
+                                            .background(Color.orange.opacity(0.12))
+                                            .cornerRadius(8)
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+                            }
+
                             GroupBox(label: Text("chatSettings.autoSummary.title")) {
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack {
@@ -476,6 +532,98 @@ struct ChatSettingsView: View {
                                 }
                                 .font(.footnote)
                                 .padding(.vertical, 4)
+                            }
+
+                            GroupBox(label: Text("voice.section.title")) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack {
+                                        Text("voice.preset.label")
+                                        Spacer()
+                                        Picker("", selection: $voiceManager.selectedVoicePreset) {
+                                            ForEach(TTSVoicePreset.allCases) { preset in
+                                                Text(preset.titleKey).tag(preset)
+                                            }
+                                        }
+                                        Button {
+                                            voiceManager.previewCurrentVoice()
+                                        } label: {
+                                            Image(systemName: "play.circle.fill")
+                                                .font(.title3)
+                                                .foregroundColor(.accentColor)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+
+                                    Toggle(isOn: $voiceManager.autoSpeakStreaming) {
+                                        HStack(spacing: 6) {
+                                            Text("voice.autoStream.toggle")
+                                            SettingInfoButton(
+                                                titleKey: "voice.autoStream.toggle",
+                                                descriptionKey: "voice.autoStream.desc"
+                                            )
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+
+                            GroupBox(label: Text("chatSettings.section.appManage")) {
+                                VStack(spacing: 0) {
+                                    Button {
+                                        appSettingsTab = 0
+                                        showAppSettingsSheet = true
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: "square.stack.3d.up.fill")
+                                                .foregroundColor(.accentColor)
+                                                .frame(width: 24)
+                                            Text("appSettings.tab.models")
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .padding(.vertical, 10)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Divider()
+
+                                    Button {
+                                        appSettingsTab = 1
+                                        showAppSettingsSheet = true
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: "square.and.arrow.down.on.square.fill")
+                                                .foregroundColor(.accentColor)
+                                                .frame(width: 24)
+                                            Text("appSettings.tab.download")
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .padding(.vertical, 10)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Divider()
+
+                                    Button {
+                                        appSettingsTab = 2
+                                        showAppSettingsSheet = true
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: "info.circle.fill")
+                                                .foregroundColor(.accentColor)
+                                                .frame(width: 24)
+                                            Text("appSettings.tab.info")
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .padding(.vertical, 10)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
 
                             Button {
@@ -610,6 +758,11 @@ struct ChatSettingsView: View {
             .padding(.top, UIApplication.shared.keyWindow?.safeAreaInsets.top)
             .padding(.bottom, UIApplication.shared.keyWindow?.safeAreaInsets.bottom)
             #endif
+        }
+        .sheet(isPresented: $showAppSettingsSheet, onDismiss: {
+            models_previews = getFileListByExts(exts: [".gguf"]) ?? []
+        }) {
+            SettingsView(current_detail_view_name: .constant(nil), initialTabIndex: appSettingsTab)
         }
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
