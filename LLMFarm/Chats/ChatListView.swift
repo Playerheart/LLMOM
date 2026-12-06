@@ -156,14 +156,6 @@ struct ChatListView: View {
         .navigationTitle("chat.list.title")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                if let targetChat = activeOrFirstChatFile {
-                    Button {
-                        openChatSettings(for: targetChat)
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                }
-
                 Menu {
                     if let targetChat = activeOrFirstChatFile {
                         Button {
@@ -177,7 +169,7 @@ struct ChatListView: View {
                         current_detail_view_name = "Models"
                         toggleSettings = true
                     } label: {
-                        Label("chat.list.settings", systemImage: "gear")
+                        Label("chat.list.modelsAndDownloads", systemImage: "square.stack.3d.up")
                     }
 
 #if os(iOS)
@@ -186,9 +178,7 @@ struct ChatListView: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
-            }
 
-            ToolbarItem(placement: .primaryAction) {
                 Button {
                     editingChatFile = ""
                     add_chat_dialog = true
@@ -216,6 +206,7 @@ struct ChatListView: View {
                     toggleSettings: $toggleSettings
                 )
                 .environmentObject(aiChatModel)
+                .environmentObject(fineTuneModel)
 #if os(macOS)
                 .frame(minWidth: 420, minHeight: 620)
 #endif
@@ -227,6 +218,7 @@ struct ChatListView: View {
                     toggleSettings: $toggleSettings
                 )
                 .environmentObject(aiChatModel)
+                .environmentObject(fineTuneModel)
 #if os(macOS)
                 .frame(minWidth: 420, minHeight: 620)
 #endif
