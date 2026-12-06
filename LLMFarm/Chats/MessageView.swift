@@ -139,6 +139,20 @@ struct MessageView: View {
         voiceManager.isSpeaking && voiceManager.speakingMessageID == message.id
     }
 
+    private var isCurrentlyPredicting: Bool {
+        if case .predicting = message.state {
+            return true
+        }
+        return false
+    }
+
+    private var isPredictedFinished: Bool {
+        if case .predicted = message.state {
+            return true
+        }
+        return false
+    }
+
     var body: some View {
         HStack {
             if message.sender == .user {
@@ -161,18 +175,18 @@ struct MessageView: View {
                         .fill(message.sender == .user ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.13))
                 )
 
-                if message.sender == .system {
-                    if case .predicted = message.state {
-                        HStack(spacing: 14) {
-                            speakButton
+                if message.sender == .system && (isCurrentlyPredicting || isPredictedFinished) {
+                    HStack(spacing: 14) {
+                        speakButton
+                        if isPredictedFinished {
                             copyAllButton
                             if !codeBlocks.isEmpty {
                                 copyCodeButton
                             }
-                            Spacer()
                         }
-                        .padding(.top, 2)
+                        Spacer()
                     }
+                    .padding(.top, 2)
                 }
             }
 
@@ -188,7 +202,7 @@ struct MessageView: View {
 
     private var speakButton: some View {
         Button {
-            voiceManager.toggleSpeak(text: message.text, messageID: message.id)
+            voiceManager.toggleSpeak(text: message.text, messageID: message.id, isPredicting: isCurrentlyPredicting)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: isSpeakingThisMessage ? "stop.circle.fill" : "speaker.wave.2")
