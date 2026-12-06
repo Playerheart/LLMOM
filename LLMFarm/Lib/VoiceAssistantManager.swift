@@ -53,14 +53,21 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
                 }
 
                 #if os(iOS)
-                AVAudioApplication.requestRecordPermission { granted in
+                let handlePermission: @Sendable (Bool) -> Void = { [weak self] granted in
                     Task { @MainActor in
+                        guard let self = self else { return }
                         if granted {
                             self.beginAudioSessionAndRecognize(onTextUpdate: onTextUpdate)
                         } else {
                             self.voiceError = NSLocalizedString("voice.error.micDenied", comment: "")
                         }
                     }
+                }
+
+                if #available(iOS 17.0, *) {
+                    AVAudioApplication.requestRecordPermission(completionHandler: handlePermission)
+                } else {
+                    AVAudioSession.sharedInstance().requestRecordPermission(handlePermission)
                 }
                 #else
                 self.beginAudioSessionAndRecognize(onTextUpdate: onTextUpdate)
@@ -207,7 +214,7 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         }
     }
 
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechSynthesizer) {
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
             self.isSpeaking = false
             self.speakingMessageID = nil
