@@ -227,11 +227,11 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: build-${{ steps.date.outputs.date }}
-        name: "LLMFarm playerheart 2.39.102 build ${{ steps.date.outputs.date }}"
-        body: "Автоматическая сборка LLMFarm playerheart 2.39.102 (${{ steps.date.outputs.date }}). Commit: ${{ github.sha }}, llama.cpp: ${{ steps.llama_version.outputs.version }}, размер: ~${{ steps.ipa_size.outputs.size_mb }} МБ. Языки: RU/EN. Демо-модель: Qwen2.5-0.5B-Instruct Q4_K_M."
+        name: LLMFarm playerheart 2.39.102 build ${{ steps.date.outputs.date }}
+        body: LLMFarm playerheart 2.39.102 (${{ steps.date.outputs.date }}), commit ${{ github.sha }}, llama.cpp ${{ steps.llama_version.outputs.version }}, size ~${{ steps.ipa_size.outputs.size_mb }} MB
         files: LLMFarm.ipa
         draft: false
         prerelease: false
 ```eof
 
-Обнови `.github/workflows/build.yml` из этой карточки — теперь модель скачается без Markdown-форматирования и сразу пойдёт сборка `xcodebuild`!
+Файл `.github/workflows/build.yml` готов к полной замене в репозитории.
