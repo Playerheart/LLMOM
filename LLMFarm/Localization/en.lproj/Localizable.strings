@@ -1,8 +1,10 @@
 /* =========================================================
-LLMFarm — English localization
-========================================================= /
+   LLMFarm — English localization
+   ========================================================= */
+
 "common.done" = "Done";
-/ --- Download button --- /
+
+/* --- Download button --- */
 "download.status.unknown" = "Unknown status";
 "download.qwen3.title" = "Qwen3 — model notice";
 "download.qwen3.message" = "At least 4 GB of available memory is recommended for optimal performance.\n\nContinue downloading?";
@@ -15,8 +17,9 @@ LLMFarm — English localization
 "download.error.title" = "Download error";
 "download.error.button.ok" = "OK";
 "download.error.invalidURL" = "Invalid URL: %@";
-"download.error.corrupted": "File is corrupted (size %lld B). Server response: %@";
-/ --- Chat --- /
+"download.error.corrupted" = "File is corrupted (size %lld B). Server response: %@";
+
+/* --- Chat --- */
 "chat.defaultTitle" = "New Chat";
 "chat.input.placeholder" = "Type your message...";
 "chat.input.defaultPlaceholder" = "Message";
@@ -30,12 +33,14 @@ LLMFarm — English localization
 "chat.clear.message" = "The message history will be cleared.";
 "chat.rag.toggle" = "Document Search (RAG)";
 "chat.attach.image" = "Attach photo";
-/ --- RAG chat banner --- /
+
+/* --- RAG chat banner --- */
 "rag.banner.indexing" = "Indexing document…";
 "rag.banner.noFiles" = "No documents attached for RAG";
 "rag.banner.filesCount" = "Files (%d): %@";
 "rag.banner.addFile" = "Add file";
-/ --- Voice Assistant & TTS --- /
+
+/* --- Voice Assistant & TTS --- */
 "voice.error.permissionDenied" = "Speech recognition permission denied. Enable it in iOS Settings.";
 "voice.error.micDenied" = "Microphone access denied. Enable it in iOS Settings.";
 "voice.error.unavailable" = "Speech recognition is currently unavailable on this device.";
@@ -51,16 +56,18 @@ LLMFarm — English localization
 "voice.preset.male" = "Dmitry / Daniel (Male)";
 "voice.autoStream.toggle" = "Speak live while generating";
 "voice.autoStream.desc" = "Automatically reads sentences aloud as they appear during generation without waiting for the full response.";
-/ --- Chat list --- /
+
+/* --- Chat list --- */
 "chat.list.title" = "Chats";
 "chat.list.duplicate" = "Duplicate chat";
 "chat.list.remove" = "Remove chat";
 "chat.list.startNew" = "Start new chat";
 "chat.list.settings" = "Settings";
 "chat.list.modelsAndDownloads" = "Models & Downloads";
-/ --- Chat settings --- /
+
+/* --- Chat settings --- */
 "chatSettings.section.basic" = "Basic Settings";
-"chatSettings.section.model": "Model";
+"chatSettings.section.model" = "Model";
 "chatSettings.section.prediction" = "Prediction Settings";
 "chatSettings.section.sampling" = "Sampling Settings";
 "chatSettings.section.other" = "Other Settings";
@@ -71,12 +78,14 @@ LLMFarm — English localization
 "chatSettings.advanced.open" = "Advanced Settings";
 "chatSettings.advanced.back" = "Back to Basic";
 "chatSettings.advanced.backShort" = "Back";
-/ --- Thinking mode (<think>) --- /
+
+/* --- Thinking mode (<think>) --- */
 "chatSettings.thinking.section" = "Reasoning Mode";
 "chatSettings.thinking.toggle" = "Deep Thinking (<think>)";
 "chatSettings.thinking.desc" = "Enables internal step-by-step reasoning before answering for Qwen3 and DeepSeek R1 models. Keep off for fast responses.";
 "chatSettings.thinking.slowWarning" = "Warning: response generation will be significantly slower because the model writes an internal chain of thought first.";
-/ --- Chat icons --- /
+
+/* --- Chat icons --- */
 "icon.name.chat" = "Conversation";
 "icon.name.processor" = "Processor";
 "icon.name.ai" = "AI / Sparkles";
@@ -85,7 +94,8 @@ LLMFarm — English localization
 "icon.name.brain" = "Intelligence";
 "icon.name.voice" = "Voice";
 "icon.name.idea" = "Idea";
-/ --- Settings header --- /
+
+/* --- Settings header --- */
 "settingsHeader.cancel" = "Cancel";
 "settingsHeader.title.edit" = "Edit Chat";
 "settingsHeader.title.add" = "Add Chat";
@@ -93,18 +103,21 @@ LLMFarm — English localization
 "settingsHeader.add" = "Add";
 "settingsHeader.modelNotSelected.title" = "To create a chat, first select a model.";
 "settingsHeader.modelNotSelected.ok" = "OK";
-/ --- Chat settings tabs --- /
+
+/* --- Chat settings tabs --- */
 "chatSettings.tab.basic" = "Engine";
 "chatSettings.tab.prompt" = "Prompt";
 "chatSettings.tab.sampling" = "Sampling";
-"chatSettings.tab.rag": "RAG";
+"chatSettings.tab.rag" = "RAG";
 "chatSettings.tab.docs" = "Docs";
 "chatSettings.tab.other" = "Other";
-/ --- Basic settings --- /
+
+/* --- Basic settings --- */
 "basicSettings.title.placeholder" = "Title...";
 "basicSettings.settingsTemplate" = "Settings template:";
 "basicSettings.autoPresetStatus" = "Detected model profile:";
-/ --- Model settings --- /
+
+/* --- Model settings --- */
 "modelSettings.importFromFile" = "Import from file...";
 "modelSettings.downloadModels" = "Download models...";
 "modelSettings.selectModel" = "Select Model...";
@@ -115,7 +128,8 @@ LLMFarm — English localization
 "modelSettings.scalePlaceholder" = "Scale..";
 "modelSettings.clipToggle" = "Vision (CLIP)";
 "modelSettings.clipToggle.desc" = "Enables image understanding for multimodal models (Qwen2.5-VL, Gemma 3). Requires selecting a companion mmproj file.";
-/ --- Numeric Presets --- /
+
+/* --- Numeric Presets --- */
 "preset.customManual" = "Set manually…";
 "preset.threads.auto" = "0 — Auto (Recommended)";
 "preset.threads.4" = "4 threads";
@@ -143,13 +157,14 @@ LLMFarm — English localization
 "preset.rag.top.3" = "3 — Speed & accuracy balance";
 "preset.rag.top.5" = "5 — Detailed analysis";
 "preset.rag.top.8" = "8 — Deep search (slower)";
-/ --- Prediction settings --- /
+
+/* --- Prediction settings --- */
 "prediction.threads" = "Threads:";
 "prediction.threads.desc" = "Number of CPU threads used for inference. 0 automatically selects performance cores on Apple Silicon.";
 "prediction.metal" = "Metal GPU";
 "prediction.metal.desc" = "Use GPU acceleration through Apple Metal. Significantly speeds up inference.";
 "prediction.clipMetal" = "Clip Metal";
-"prediction.clipMetal.desc": "Use Metal for the CLIP vision encoder on multimodal models.";
+"prediction.clipMetal.desc" = "Use Metal for the CLIP vision encoder on multimodal models.";
 "prediction.flashAttn" = "Flash Attention";
 "prediction.flashAttn.desc" = "Optimized attention algorithm. Uses less memory and speeds up long contexts.";
 "prediction.mlock" = "MLock";
@@ -164,12 +179,13 @@ LLMFarm — English localization
 "prediction.predictCount.desc" = "Maximum number of tokens generated per response. 0 means unlimited until context is full.";
 "prediction.kvCache" = "KV-Cache Precision:";
 "prediction.kvCache.desc" = "Quantization of context memory. Q8_0 preserves F16 accuracy while saving up to 40% RAM.";
-/ --- Sampling settings --- /
+
+/* --- Sampling settings --- */
 "sampling.mode.temperature" = "Temperature";
 "sampling.mode.greedy" = "Greedy";
 "sampling.mode.mirostat" = "Mirostat";
 "sampling.mode.mirostat_v2" = "Mirostat v2";
-"sampling.mode": "Sampling:";
+"sampling.mode" = "Sampling:";
 "sampling.mode.desc" = "Token selection strategy. Low temperature (0.45) with Min-P yields accurate, grounded answers without hallucinations.";
 "sampling.repeatLastN" = "Repeat last N:";
 "sampling.repeatLastN.desc" = "Number of recent tokens checked for repetition. Default is 64.";
@@ -189,7 +205,8 @@ LLMFarm — English localization
 "sampling.mirostatTau.desc" = "Target perplexity for Mirostat. Default 5.0.";
 "sampling.grammar" = "Grammar (GBNF):";
 "sampling.grammar.desc" = "Restrict output to a GBNF grammar such as strict JSON.";
-/ --- Prompt settings --- /
+
+/* --- Prompt settings --- */
 "promptSettings.autoTemplate.title" = "GGUF Metadata Template";
 "promptSettings.autoTemplate.desc" = "Automatically uses the built-in chat template embedded in the GGUF model file.";
 "promptSettings.autoTemplate.toggle" = "Auto-detect GGUF Chat Template";
@@ -206,7 +223,8 @@ LLMFarm — English localization
 "promptSettings.bos.desc" = "Prepend Beginning-Of-Sequence token to the prompt.";
 "promptSettings.eos" = "Add EOS token";
 "promptSettings.eos.desc" = "Append End-Of-Sequence token to the prompt.";
-/ --- Additional settings --- /
+
+/* --- Additional settings --- */
 "additional.saveAsTemplate" = "Save as new template:";
 "additional.saveAsTemplate.desc" = "Save current settings as a reusable template.";
 "additional.newTemplatePlaceholder" = "New template name...";
@@ -214,17 +232,18 @@ LLMFarm — English localization
 "additional.saveLoadState.desc" = "Persist KV cache to disk for instant chat resumption.";
 "additional.chatStyle" = "Chat Style:";
 "additional.chatStyle.desc" = "Markdown rendering theme for assistant responses.";
-"additional.chatStyle.none": "None";
+"additional.chatStyle.none" = "None";
 "additional.chatStyle.docc" = "DocC";
 "additional.chatStyle.basic" = "Basic";
 "additional.chatStyle.github" = "GitHub";
-/ --- RAG settings --- /
+
+/* --- RAG settings --- */
 "rag.section.settings" = "RAG Settings";
 "rag.chunkSize" = "Chunk Size:";
 "rag.chunkSize.desc" = "Length of each text chunk when indexing files. Smaller (128–256) finds exact log lines; larger (512–1024) preserves paragraph context but slows down prompt processing.";
 "rag.chunkOverlap" = "Chunk Overlap:";
 "rag.chunkOverlap.desc" = "Overlapping characters between consecutive chunks so sentences are not split in half.";
-"rag.embeddingModel": "Embedding Model:";
+"rag.embeddingModel" = "Embedding Model:";
 "rag.embeddingModel.desc" = "On-device neural network used to vectorize text chunks. minilm-MultiQA is optimal for Q&A.";
 "rag.similarityMetric" = "Similarity Metric:";
 "rag.similarityMetric.desc" = "Vector similarity formula used during retrieval. dotproduct is fastest and most accurate.";
@@ -239,14 +258,16 @@ LLMFarm — English localization
 "rag.debug.searchPlaceholder" = "Search text";
 "rag.debug.loaded" = "Loaded";
 "rag.debug.sec" = "sec";
-/ --- Docs --- /
+
+/* --- Docs --- */
 "docs.section.title" = "Documents & Logs for RAG";
 "docs.contextMenu.delete" = "Delete";
 "docs.empty.addFile" = "Add document or log file";
 "docs.import.copying" = "Copying %@…";
 "docs.import.addingToIndex" = "Indexing %@…";
 "docs.import.done" = "Imported %@.";
-/ --- App settings --- /
+
+/* --- App settings --- */
 "appSettings.title" = "Settings";
 "appSettings.tab.models" = "Models";
 "appSettings.tab.download" = "Download";
@@ -261,7 +282,8 @@ LLMFarm — English localization
 "about.credits" = "LLMFarm v%@\nAuthor: Artem Savkin\nContinued by: Ilnar Nabiullin\n2024–2026";
 "about.section.help" = "Help";
 "about.link.documentation" = "Visit LLM Farm documentation site";
-/ --- Message view --- */
+
+/* --- Message view --- */
 "message.sender.you" = "You";
 "message.hide" = "Hide";
 "message.showText" = "Show text";
