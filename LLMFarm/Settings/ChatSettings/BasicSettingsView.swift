@@ -20,15 +20,15 @@ struct BasicSettingsView: View {
     @Binding var applying_template: Bool
     var apply_setting_template: (ChatSettingsTemplate) -> Void
 
-    private let symbolIcons: [String] = [
-        "bubble.left.and.bubble.right.fill",
-        "cpu.fill",
-        "sparkles",
-        "doc.text.magnifyingglass",
-        "chevron.left.forwardslash.chevron.right",
-        "brain.head.profile",
-        "waveform",
-        "lightbulb.fill"
+    private let symbolIcons: [(symbol: String, titleKey: LocalizedStringKey)] = [
+        ("bubble.left.and.bubble.right.fill", "icon.name.chat"),
+        ("cpu.fill", "icon.name.processor"),
+        ("sparkles", "icon.name.ai"),
+        ("doc.text.magnifyingglass", "icon.name.documents"),
+        ("chevron.left.forwardslash.chevron.right", "icon.name.code"),
+        ("brain.head.profile", "icon.name.brain"),
+        ("waveform", "icon.name.voice"),
+        ("lightbulb.fill", "icon.name.idea")
     ]
 
     private var currentSymbol: String {
@@ -45,18 +45,18 @@ struct BasicSettingsView: View {
         if let mapped = legacyMap[model_icon] {
             return mapped
         }
-        return symbolIcons.contains(model_icon) ? model_icon : "bubble.left.and.bubble.right.fill"
+        return symbolIcons.contains(where: { $0.symbol == model_icon }) ? model_icon : "bubble.left.and.bubble.right.fill"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Menu {
-                    ForEach(symbolIcons, id: \.self) { symbol in
+                    ForEach(symbolIcons, id: \.symbol) { item in
                         Button {
-                            model_icon = symbol
+                            model_icon = item.symbol
                         } label: {
-                            Label(symbol, systemImage: symbol)
+                            Label(item.titleKey, systemImage: item.symbol)
                         }
                     }
                 } label: {
