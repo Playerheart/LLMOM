@@ -282,6 +282,7 @@ final class AIChatModel: ObservableObject {
                 messages[messages.endIndex - 1].state = .error
             }
             messages_lock.unlock()
+            VoiceAssistantManager.shared.appendStreamingText(last_message.text, messageID: last_message.id, isFinal: true)
         }
         self.predicting = false
         self.tok_sec = Double(self.numberOfTokens) / self.total_sec
@@ -322,6 +323,7 @@ final class AIChatModel: ObservableObject {
             message.state = .predicting
             message.text += str
             update_last_message(&message)
+            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
             return true
         }
 
@@ -335,6 +337,7 @@ final class AIChatModel: ObservableObject {
             message.state = .predicting
             message.text = after.trimmingCharacters(in: .whitespacesAndNewlines)
             update_last_message(&message, force: true)
+            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
             return true
         }
 
@@ -356,6 +359,7 @@ final class AIChatModel: ObservableObject {
             message.state = .predicting
             message.text += flushed
             update_last_message(&message, force: true)
+            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
             return true
         }
 
@@ -387,6 +391,7 @@ final class AIChatModel: ObservableObject {
             message.tok_sec = self.tok_sec != 0 ? self.tok_sec : Double(self.numberOfTokens) / self.total_sec
             message.state = .predicted(totalSecond: self.total_sec)
             update_last_message(&message, force: true)
+            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: true)
         }
         self.predicting = false
         self.numberOfTokens = 0
@@ -469,6 +474,7 @@ final class AIChatModel: ObservableObject {
 
         var message = Message(sender: .system, text: "", tok_sec: 0)
         self.messages.append(message)
+        VoiceAssistantManager.shared.beginStreamingSession(for: message.id)
         self.numberOfTokens = 0
         self.total_sec = 0.0
         self.predicting = true
