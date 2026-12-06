@@ -65,6 +65,7 @@ final class AIChatModel: ObservableObject {
     @Published var query_tokens_count: Int = 0
 
     public init() {
+        LocalizationBundle.activate()
         let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
         ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
     }
