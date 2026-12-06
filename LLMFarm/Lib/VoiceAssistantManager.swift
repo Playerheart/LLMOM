@@ -28,6 +28,33 @@ enum TTSVoicePreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum TTSSpeechSpeed: Double, CaseIterable, Identifiable {
+    case slow = 0.75
+    case normal = 1.0
+    case fast = 1.5
+    case veryFast = 2.0
+
+    var id: Double { rawValue }
+
+    var title: String {
+        switch self {
+        case .slow: return "0.75×"
+        case .normal: return "1×"
+        case .fast: return "1.5×"
+        case .veryFast: return "2×"
+        }
+    }
+
+    var rateMultiplier: Float {
+        switch self {
+        case .slow: return 0.78
+        case .normal: return 1.0
+        case .fast: return 1.24
+        case .veryFast: return 1.42
+        }
+    }
+}
+
 @MainActor
 final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
@@ -42,6 +69,12 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
     @Published var selectedVoicePreset: TTSVoicePreset {
         didSet {
             UserDefaults.standard.set(selectedVoicePreset.rawValue, forKey: "tts_voice_preset")
+        }
+    }
+
+    @Published var speechSpeed: TTSSpeechSpeed {
+        didSet {
+            UserDefaults.standard.set(speechSpeed.rawValue, forKey: "tts_speech_speed")
         }
     }
 
@@ -61,8 +94,12 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
     private var spokenCharacterOffset: Int = 0
 
     private override init() {
-        let savedPreset = UserDefaults.standard.string(forKey: "tts_voice_preset") ?? TTSVoicePreset.aliceStyle.rawValue
-        self.selectedVoicePreset = TTSVoicePreset(rawValue: savedPreset) ?? .aliceStyle
+        let savedPreset = UserDefaults.standard.string(forKey: "tts_voice_preset") ?? TTSVoicePreset.siriFemale.rawValue
+        self.selectedVoicePreset = TTSVoicePreset(rawValue: savedPreset) ?? .siriFemale
+
+        let savedSpeed = UserDefaults.standard.double(forKey: "tts_speech_speed")
+        self.speechSpeed = TTSSpeechSpeed(rawValue: savedSpeed) ?? .normal
+
         self.autoSpeakStreaming = UserDefaults.standard.bool(forKey: "tts_auto_speak_streaming")
         super.init()
         synthesizer.delegate = self
@@ -188,7 +225,7 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         #endif
     }
 
-    // MARK: - Text-to-Speech (Потоковый и по клику)
+    // MARK: - Text-to-Speech
 
     func beginStreamingSession(for messageID: UUID) {
         if autoSpeakStreaming {
@@ -286,7 +323,7 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         #if os(iOS)
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.duckOthers])
+            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try session.setActive(true)
         } catch {
             print("AVAudioSession playback error: \(error.localizedDescription)")
@@ -294,58 +331,74 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         #endif
     }
 
+    private func bestAvailableVoice(isCyrillic: Bool, preferMale: Bool = false, preferClassic: Bool = false) -> AVSpeechSynthesisVoice? {
+        let langPrefix = isCyrillic ? "ru" : "en"
+        let allVoices = AVSpeechSynthesisVoice.speechVoices()
+        let langVoices = allVoices
+            .filter { $0.language.lowercased().hasPrefix(langPrefix) }
+            .sorted { $0.quality.rawValue > $1.quality.rawValue }
+
+        if preferMale {
+            if let male = langVoices.first(where: {
+                let n = $0.name.lowercased()
+                return $0.gender == .male || n.contains("yuri") || n.contains("юрий") || n.contains("daniel") || n.contains("alex")
+            }) {
+                return male
+            }
+        }
+
+        if preferClassic {
+            if let milena = langVoices.first(where: {
+                let n = $0.name.lowercased()
+                return n.contains("milena") || n.contains("милена")
+            }) {
+                return milena
+            }
+        }
+
+        if let siriOrKatya = langVoices.first(where: {
+            let n = $0.name.lowercased()
+            return n.contains("katya") || n.contains("катя") || n.contains("siri") || $0.quality == .enhanced || $0.quality == .premium
+        }) {
+            return siriOrKatya
+        }
+
+        return langVoices.first ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
+    }
+
     private func enqueueUtterance(_ text: String, isCyrillic: Bool) {
         let utterance = AVSpeechUtterance(string: text)
-        let langPrefix = isCyrillic ? "ru" : "en"
-        let availableVoices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(langPrefix) }
-
-        let enhancedVoices = availableVoices.sorted { lhs, rhs in
-            lhs.quality.rawValue > rhs.quality.rawValue
-        }
+        let baseRate: Float
 
         switch selectedVoicePreset {
         case .autoBest:
-            utterance.voice = enhancedVoices.first ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
-            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-            utterance.pitchMultiplier = 1.0
+            utterance.voice = bestAvailableVoice(isCyrillic: isCyrillic)
+            baseRate = AVSpeechUtteranceDefaultSpeechRate * 1.02
+            utterance.pitchMultiplier = 1.04
 
         case .aliceStyle:
-            let femalePreferred = enhancedVoices.first(where: {
-                let n = $0.name.lowercased()
-                return n.contains("katya") || n.contains("катя") || n.contains("siri") || n.contains("ava") || n.contains("zoe") || $0.gender == .female
-            }) ?? enhancedVoices.first
-            utterance.voice = femalePreferred ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
-            utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04
-            utterance.pitchMultiplier = 1.12
+            utterance.voice = bestAvailableVoice(isCyrillic: isCyrillic)
+            baseRate = AVSpeechUtteranceDefaultSpeechRate * 1.06
+            utterance.pitchMultiplier = 1.24
 
         case .siriFemale:
-            let siriVoice = enhancedVoices.first(where: {
-                let n = $0.name.lowercased()
-                return n.contains("siri") || n.contains("katya") || n.contains("катя") || n.contains("samantha")
-            }) ?? enhancedVoices.first
-            utterance.voice = siriVoice ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
-            utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.98
-            utterance.pitchMultiplier = 1.03
+            utterance.voice = bestAvailableVoice(isCyrillic: isCyrillic)
+            baseRate = AVSpeechUtteranceDefaultSpeechRate * 0.98
+            utterance.pitchMultiplier = 1.02
 
         case .milenaEnhanced:
-            let milenaVoice = enhancedVoices.first(where: {
-                let n = $0.name.lowercased()
-                return n.contains("milena") || n.contains("милена")
-            }) ?? enhancedVoices.first
-            utterance.voice = milenaVoice ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
-            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-            utterance.pitchMultiplier = 1.0
+            utterance.voice = bestAvailableVoice(isCyrillic: isCyrillic, preferClassic: true)
+            baseRate = AVSpeechUtteranceDefaultSpeechRate * 0.95
+            utterance.pitchMultiplier = 0.94
 
         case .maleDeep:
-            let maleVoice = enhancedVoices.first(where: {
-                let n = $0.name.lowercased()
-                return n.contains("yuri") || n.contains("юрий") || n.contains("daniel") || n.contains("alex") || $0.gender == .male
-            }) ?? enhancedVoices.first
-            utterance.voice = maleVoice ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
-            utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.96
-            utterance.pitchMultiplier = 0.88
+            utterance.voice = bestAvailableVoice(isCyrillic: isCyrillic, preferMale: true)
+            baseRate = AVSpeechUtteranceDefaultSpeechRate * 0.94
+            utterance.pitchMultiplier = 0.74
         }
 
+        let scaledRate = baseRate * speechSpeed.rateMultiplier
+        utterance.rate = min(max(scaledRate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         utterance.volume = 1.0
         synthesizer.speak(utterance)
     }
