@@ -159,7 +159,7 @@ derived-v2-
 run: |
 echo "=== Все схемы проекта ==="
 xcodebuild -list -project LLMFarm.xcodeproj
-SCHEME_NAME=(xcodebuild -list -project LLMFarm.xcodeproj \vert{} awk '/Schemes:/{flag=1; next} /^/{flag=0} flag' | grep -i "LLMFarm" | grep -vi "test" | grep -vi "finetune" | head -1 | xargs)
+SCHEME_NAME=￼/{flag=0} flag' | grep -i "LLMFarm" | grep -vi "test" | grep -vi "finetune" | head -1 | xargs)
 echo "=== Выбрана схема: $SCHEME_NAME ==="
 if [ -z "$SCHEME_NAME" ]; then
 echo "Не удалось найти подходящую схему!"
@@ -207,10 +207,8 @@ echo "  → ￼(ls -1 "$APP_PATH/$L.lproj" | tr '\n' ' ')"
 fi
 done
 PLIST="$APP_PATH/Info.plist"
-# CFBundleDevelopmentRegion — язык по умолчанию (English)
 /usr/libexec/PlistBuddy -c "Set :CFBundleDevelopmentRegion en" "$PLIST" 2>/dev/null 
 || /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string en" "$PLIST"
-# CFBundleLocalizations — список поддерживаемых языков
 /usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$PLIST" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$PLIST"
 /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:0 string en" "$PLIST"
@@ -260,11 +258,11 @@ body: |
 Commit: ${{ github.sha }}
 llama.cpp: ￼
 ￼{{ steps.ipa_size.outputs.size_mb }} МБ
-🌍 Языки: русский и английский. Язык выбирается автоматически по системным настройкам iOS, либо отдельно для приложения: Настройки → LLMFarm → Язык.
+Языки: русский и английский. Язык выбирается автоматически по системным настройкам iOS, либо отдельно для приложения: Настройки → LLMFarm → Язык.
 Что нового:
-- 🇷🇺 Полная локализация интерфейса на русский язык
-- ℹ️ Описания параметров в попапах «i» на Prediction / Sampling / Prompt / Additional / RAG — на русском и английском
-Неподписанный ⁠.ipa⁠ — подпиши его в ESign перед установкой.
+- Полная локализация интерфейса на русский язык
+- Описания параметров в попапах «i» на Prediction / Sampling / Prompt / Additional / RAG — на русском и английском
+Неподписанный .ipa — подпиши его в ESign перед установкой.
 Демо-модель: Qwen2.5-0.5B-Instruct Q4_K_M.
 files: LLMFarm.ipa
 draft: false
