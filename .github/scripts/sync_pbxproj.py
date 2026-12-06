@@ -16,7 +16,6 @@ def sanitize_and_validate_strings():
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
 
-        # Удаляем случайные markdown-обёртки (```), если они попали при копировании
         cleaned = [line for line in lines if not line.strip().startswith("```")]
         if len(cleaned) != len(lines):
             with open(path, "w", encoding="utf-8") as f:
@@ -53,7 +52,7 @@ def sync_project():
                     swift_files.append((file, full_rel_path))
 
     existing_refs = {}
-    for obj_id, obj in objects.items():
+    for obj_id, obj in list(objects.items()):
         if obj.get("isa") == "PBXFileReference":
             name = obj.get("name") or os.path.basename(obj.get("path", ""))
             if name.endswith(".swift"):
@@ -89,7 +88,7 @@ def sync_project():
             loc_children.append(fref_id)
 
     has_existing_loc = False
-    for obj_id, obj in objects.items():
+    for obj_id, obj in list(objects.items()):
         if obj.get("isa") == "PBXVariantGroup" and obj.get("name") == "Localizable.strings":
             has_existing_loc = True
             variant_group_id = obj_id
@@ -106,7 +105,7 @@ def sync_project():
 
     # 3. Добавление файлов в Sources и Resources основных таргетов
     total_added = 0
-    for obj_id, obj in objects.items():
+    for obj_id, obj in list(objects.items()):
         if obj.get("isa") == "PBXNativeTarget":
             target_name = obj.get("name", "")
             product_type = obj.get("productType", "")
