@@ -29,6 +29,26 @@ struct RagSettingsView: View {
     private let similarityMetrics: [SimilarityMetricType] = [.dotproduct, .cosine, .euclidian]
     private let textSplitters: [TextSplitterType] = [.recursive, .token, .character]
 
+    private let chunkSizePresets: [NumericPresetOption<Int>] = [
+        NumericPresetOption(value: 128, title: "preset.rag.chunk.128"),
+        NumericPresetOption(value: 256, title: "preset.rag.chunk.256"),
+        NumericPresetOption(value: 512, title: "preset.rag.chunk.512"),
+        NumericPresetOption(value: 1024, title: "preset.rag.chunk.1024")
+    ]
+
+    private let chunkOverlapPresets: [NumericPresetOption<Int>] = [
+        NumericPresetOption(value: 50, title: "preset.rag.overlap.50"),
+        NumericPresetOption(value: 100, title: "preset.rag.overlap.100"),
+        NumericPresetOption(value: 200, title: "preset.rag.overlap.200")
+    ]
+
+    private let ragTopPresets: [NumericPresetOption<Int>] = [
+        NumericPresetOption(value: 2, title: "preset.rag.top.2"),
+        NumericPresetOption(value: 3, title: "preset.rag.top.3"),
+        NumericPresetOption(value: 5, title: "preset.rag.top.5"),
+        NumericPresetOption(value: 8, title: "preset.rag.top.8")
+    ]
+
     init(ragDir: String,
          chunkSize: Binding<Int>,
          chunkOverlap: Binding<Int>,
@@ -56,31 +76,26 @@ struct RagSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 GroupBox(label: Text("rag.section.settings")) {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Text("rag.chunkSize")
+                                .fixedSize(horizontal: false, vertical: true)
                             SettingInfoButton(titleKey: "rag.chunkSize", descriptionKey: "rag.chunkSize.desc")
                             Spacer()
-                            TextField("256", value: $chunkSize, formatter: NumberFormatter())
-                                .keyboardType(.numberPad)
-                                .frame(width: 70)
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.roundedBorder)
+                            NumericPresetSelector(value: $chunkSize, options: chunkSizePresets)
                         }
 
                         HStack {
                             Text("rag.chunkOverlap")
+                                .fixedSize(horizontal: false, vertical: true)
                             SettingInfoButton(titleKey: "rag.chunkOverlap", descriptionKey: "rag.chunkOverlap.desc")
                             Spacer()
-                            TextField("100", value: $chunkOverlap, formatter: NumberFormatter())
-                                .keyboardType(.numberPad)
-                                .frame(width: 70)
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.roundedBorder)
+                            NumericPresetSelector(value: $chunkOverlap, options: chunkOverlapPresets)
                         }
 
                         HStack {
                             Text("rag.embeddingModel")
+                                .fixedSize(horizontal: false, vertical: true)
                             SettingInfoButton(titleKey: "rag.embeddingModel", descriptionKey: "rag.embeddingModel.desc")
                             Spacer()
                             Picker("", selection: $currentModel) {
@@ -92,6 +107,7 @@ struct RagSettingsView: View {
 
                         HStack {
                             Text("rag.similarityMetric")
+                                .fixedSize(horizontal: false, vertical: true)
                             SettingInfoButton(titleKey: "rag.similarityMetric", descriptionKey: "rag.similarityMetric.desc")
                             Spacer()
                             Picker("", selection: $comparisonAlgorithm) {
@@ -103,6 +119,7 @@ struct RagSettingsView: View {
 
                         HStack {
                             Text("rag.textSplitter")
+                                .fixedSize(horizontal: false, vertical: true)
                             SettingInfoButton(titleKey: "rag.textSplitter", descriptionKey: "rag.textSplitter.desc")
                             Spacer()
                             Picker("", selection: $chunkMethod) {
@@ -114,13 +131,10 @@ struct RagSettingsView: View {
 
                         HStack {
                             Text("rag.maxAnswers")
+                                .fixedSize(horizontal: false, vertical: true)
                             SettingInfoButton(titleKey: "rag.maxAnswers", descriptionKey: "rag.maxAnswers.desc")
                             Spacer()
-                            TextField("3", value: $ragTop, formatter: NumberFormatter())
-                                .keyboardType(.numberPad)
-                                .frame(width: 70)
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.roundedBorder)
+                            NumericPresetSelector(value: $ragTop, options: ragTopPresets)
                         }
                     }
                     .padding(.vertical, 4)
