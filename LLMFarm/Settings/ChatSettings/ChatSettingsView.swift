@@ -63,7 +63,7 @@ struct ChatSettingsView: View {
     @State private var supports_thinking: Bool = false
 
     @State private var model_context: Int32 = ModelPresetDetector.deviceContextLength()
-    @State private var model_n_batch: Int32 = 512
+    @State private var model_n_batch: Int32 = 1024
     @State private var n_predict: Int32 = 0
     @State private var numberOfThreads: Int32 = 0
     @State private var use_metal: Bool = true
@@ -82,12 +82,12 @@ struct ChatSettingsView: View {
     @State private var parse_special_tokens: Bool = true
     @State private var auto_chat_template: Bool = true
 
-    @State private var model_temp: Float = 0.45
-    @State private var model_top_k: Int32 = 30
-    @State private var model_top_p: Float = 0.85
-    @State private var model_min_p: Float = 0.08
-    @State private var model_repeat_last_n: Int32 = 64
-    @State private var model_repeat_penalty: Float = 1.08
+    @State private var model_temp: Float = 0.55
+    @State private var model_top_k: Int32 = 20
+    @State private var model_top_p: Float = 0.9
+    @State private var model_min_p: Float = 0.05
+    @State private var model_repeat_last_n: Int32 = 128
+    @State private var model_repeat_penalty: Float = 1.15
     @State private var mirostat: Int32 = 0
     @State private var mirostat_tau: Float = 5.0
     @State private var mirostat_eta: Float = 0.1
@@ -271,6 +271,7 @@ struct ChatSettingsView: View {
         mirostat = preset.mirostat
         model_sampling = "temperature"
         model_context = preset.recommendedContext
+        model_n_batch = 1024
         kv_cache_type = preset.kvCacheType
         use_metal = hardware_arch == "x86_64" ? false : true
         flash_attn = true
@@ -535,15 +536,17 @@ struct ChatSettingsView: View {
                             }
 
                             GroupBox(label: Text("voice.section.title")) {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    HStack {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    HStack(spacing: 8) {
                                         Text("voice.preset.label")
-                                        Spacer()
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 6)
                                         Picker("", selection: $voiceManager.selectedVoicePreset) {
                                             ForEach(TTSVoicePreset.allCases) { preset in
                                                 Text(preset.titleKey).tag(preset)
                                             }
                                         }
+                                        .labelsHidden()
                                         Button {
                                             voiceManager.previewCurrentVoice()
                                         } label: {
@@ -554,9 +557,23 @@ struct ChatSettingsView: View {
                                         .buttonStyle(.borderless)
                                     }
 
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("voice.speed.label")
+                                            .font(.subheadline)
+                                        Picker("", selection: $voiceManager.speechSpeed) {
+                                            ForEach(TTSSpeechSpeed.allCases) { speed in
+                                                Text(speed.title).tag(speed)
+                                            }
+                                        }
+                                        .pickerStyle(.segmented)
+                                    }
+
+                                    Divider()
+
                                     Toggle(isOn: $voiceManager.autoSpeakStreaming) {
                                         HStack(spacing: 6) {
                                             Text("voice.autoStream.toggle")
+                                                .fixedSize(horizontal: false, vertical: true)
                                             SettingInfoButton(
                                                 titleKey: "voice.autoStream.toggle",
                                                 descriptionKey: "voice.autoStream.desc"
