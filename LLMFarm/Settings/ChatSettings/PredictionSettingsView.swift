@@ -20,18 +20,102 @@ struct SettingInfoButton: View {
         }
         .buttonStyle(.borderless)
         .popover(isPresented: $isPresented) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(titleKey)
-                    .font(.headline)
-                Text(descriptionKey)
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(titleKey)
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(descriptionKey)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(16)
+                .frame(minWidth: 260, idealWidth: 300, maxWidth: 330, alignment: .leading)
             }
-            .padding()
-            .frame(maxWidth: 320)
+            .frame(maxHeight: 280)
+            .fixedSize(horizontal: false, vertical: true)
             .presentationCompactAdaptation(.popover)
         }
+    }
+}
+
+struct NumericPresetOption<T: Hashable>: Identifiable {
+    let id = UUID()
+    let value: T
+    let title: LocalizedStringKey
+}
+
+struct NumericPresetSelector<T: Hashable & LosslessStringConvertible>: View {
+    @Binding var value: T
+    let options: [NumericPresetOption<T>]
+    @State private var isManualEditing = false
+    @State private var manualText = ""
+
+    var body: some View {
+        if isManualEditing {
+            HStack(spacing: 6) {
+                TextField("", text: $manualText)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                    .frame(width: 72)
+                    .multilineTextAlignment(.trailing)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        commitManual()
+                    }
+                Button {
+                    commitManual()
+                } label: {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.accentColor)
+                }
+                .buttonStyle(.borderless)
+            }
+        } else {
+            Menu {
+                ForEach(options) { option in
+                    Button {
+                        value = option.value
+                    } label: {
+                        if option.value == value {
+                            Label(option.title, systemImage: "checkmark")
+                        } else {
+                            Text(option.title)
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    manualText = String(value)
+                    isManualEditing = true
+                } label: {
+                    Label("preset.customManual", systemImage: "pencil")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(String(value))
+                        .monospacedDigit()
+                        .foregroundColor(.primary)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2)
+                        .foregroundColor(.accentColor)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.16))
+                .cornerRadius(8)
+            }
+        }
+    }
+
+    private func commitManual() {
+        let trimmed = manualText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = T(trimmed) {
+            value = parsed
+        }
+        isManualEditing = false
     }
 }
 
@@ -53,6 +137,33 @@ struct PredictionSettingsView: View {
 
     private let kvCacheTypes = ["F16", "Q8_0", "Q4_0"]
 
+    private let threadPresets: [NumericPresetOption<Int32>] = [
+        NumericPresetOption(value: 0, title: "preset.threads.auto"),
+        NumericPresetOption(value: 4, title: "preset.threads.4"),
+        NumericPresetOption(value: 6, title: "preset.threads.6"),
+        NumericPresetOption(value: 8, title: "preset.threads.8")
+    ]
+
+    private let contextPresets: [NumericPresetOption<Int32>] = [
+        NumericPresetOption(value: 2048, title: "preset.context.2048"),
+        NumericPresetOption(value: 4096, title: "preset.context.4096"),
+        NumericPresetOption(value: 8192, title: "preset.context.8192"),
+        NumericPresetOption(value: 16384, title: "preset.context.16384")
+    ]
+
+    private let batchPresets: [NumericPresetOption<Int32>] = [
+        NumericPresetOption(value: 256, title: "preset.batch.256"),
+        NumericPresetOption(value: 512, title: "preset.batch.512"),
+        NumericPresetOption(value: 1024, title: "preset.batch.1024")
+    ]
+
+    private let predictPresets: [NumericPresetOption<Int32>] = [
+        NumericPresetOption(value: 0, title: "preset.predict.unlimited"),
+        NumericPresetOption(value: 512, title: "preset.predict.512"),
+        NumericPresetOption(value: 1024, title: "preset.predict.1024"),
+        NumericPresetOption(value: 2048, title: "preset.predict.2048")
+    ]
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
@@ -60,11 +171,7 @@ struct PredictionSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 SettingInfoButton(titleKey: "prediction.threads", descriptionKey: "prediction.threads.desc")
                 Spacer(minLength: 8)
-                TextField("0", value: $numberOfThreads, formatter: NumberFormatter())
-                    .keyboardType(.numberPad)
-                    .frame(width: 76)
-                    .multilineTextAlignment(.trailing)
-                    .textFieldStyle(.roundedBorder)
+                NumericPresetSelector(value: $numberOfThreads, options: threadPresets)
             }
 
             HStack(spacing: 8) {
@@ -72,11 +179,7 @@ struct PredictionSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 SettingInfoButton(titleKey: "prediction.context", descriptionKey: "prediction.context.desc")
                 Spacer(minLength: 8)
-                TextField("4096", value: $model_context, formatter: NumberFormatter())
-                    .keyboardType(.numberPad)
-                    .frame(width: 84)
-                    .multilineTextAlignment(.trailing)
-                    .textFieldStyle(.roundedBorder)
+                NumericPresetSelector(value: $model_context, options: contextPresets)
             }
 
             HStack(spacing: 8) {
@@ -84,11 +187,7 @@ struct PredictionSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 SettingInfoButton(titleKey: "prediction.batchSize", descriptionKey: "prediction.batchSize.desc")
                 Spacer(minLength: 8)
-                TextField("512", value: $model_n_batch, formatter: NumberFormatter())
-                    .keyboardType(.numberPad)
-                    .frame(width: 84)
-                    .multilineTextAlignment(.trailing)
-                    .textFieldStyle(.roundedBorder)
+                NumericPresetSelector(value: $model_n_batch, options: batchPresets)
             }
 
             HStack(spacing: 8) {
@@ -96,11 +195,7 @@ struct PredictionSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 SettingInfoButton(titleKey: "prediction.predictCount", descriptionKey: "prediction.predictCount.desc")
                 Spacer(minLength: 8)
-                TextField("0", value: $n_predict, formatter: NumberFormatter())
-                    .keyboardType(.numberPad)
-                    .frame(width: 84)
-                    .multilineTextAlignment(.trailing)
-                    .textFieldStyle(.roundedBorder)
+                NumericPresetSelector(value: $n_predict, options: predictPresets)
             }
 
             VStack(alignment: .leading, spacing: 6) {
