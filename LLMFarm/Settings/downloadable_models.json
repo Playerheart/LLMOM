@@ -1,483 +1,5 @@
 [
 {
-"name": "Llama 3.2 Instruct 1B",
-"models": [
-{
-"url": "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q5_K_M.gguf?download=true",
-"file_name": "Llama-3.2-1B-Instruct-Q5_K_M.gguf",
-"size": "0.91",
-"Q": "Q5_K_M"
-},
-{
-"url": "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q8_0.gguf?download=true",
-"file_name": "Llama-3.2-1B-Instruct-Q8_0.gguf",
-"size": "1.32",
-"Q": "Q8_0"
-},
-{
-"url": "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_S.gguf?download=true",
-"file_name": "Llama-3.2-1B-Instruct-Q4_K_S.gguf",
-"size": "0.78",
-"Q": "Q4_K_S"
-},
-{
-"url": "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-IQ3_M.gguf?download=true",
-"file_name": "Llama-3.2-1B-Instruct-IQ3_M.gguf",
-"size": "0.66",
-"Q": "IQ3_M"
-}
-]
-},
-{
-"name": "Gemma v2 2B",
-"models": [
-{
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/gemma%202b_it_v2_Q5_K_S.gguf?download=true",
-"file_name": "gemma_2b_it_v2_Q5_K_S.gguf",
-"size": "1.87",
-"Q": "Q5_K_S"
-},
-{
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/gemma%202b_it_v2_IQ4_NL.gguf?download=true",
-"file_name": "gemma_2b_it_v2_IQ4_NL.gguf",
-"size": "1.61",
-"Q": "IQ4_NL"
-},
-{
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/gemma%202b_it_v2_Q6_K.gguf?download=true",
-"file_name": "gemma_2b_it_v2_Q6_K.gguf",
-"size": "2.15",
-"Q": "Q6_K"
-},
-{
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/gemma%202b_it_v2_IQ3_XS.gguf?download=true",
-"file_name": "gemma_2b_it_v2_IQ3_XS.gguf",
-"size": "1.22",
-"Q": "IQ3_XS"
-}
-]
-},
-{
-"name": "Gemma 1.1 2B",
-"models": [
-{
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/gemma-2b-it-Q5_K_M.gguf?download=true",
-"file_name": "gemma-2b-it-Q5_K_M.gguf",
-"size": "1.83",
-"Q": "Q5_K_M"
-},
-{
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/gemma-2b-it.Q8_0.gguf?download=true",
-"file_name": "gemma-2b-it.Q8_0.gguf",
-"size": "2.67",
-"Q": "Q8_0"
-},
-{
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/gemma-2b-it-IQ4_NL.gguf?download=true",
-"file_name": "gemma-2b-it-IQ4_NL.gguf",
-"size": "1.56",
-"Q": "IQ4_NL"
-},
-{
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/gemma-2b-it-IQ3_S.gguf?download=true",
-"file_name": "gemma-2b-it-IQ3_S.gguf",
-"size": "1.25",
-"Q": "IQ3_S"
-}
-]
-},
-{
-"name": "Llama 3.2 Instruct 3B",
-"models": [
-{
-"url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_S.gguf?download=true",
-"file_name": "Llama-3.2-3B-Instruct-Q4_K_S.gguf",
-"size": "1.92",
-"Q": "Q4_K_S"
-},
-{
-"url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf?download=true",
-"file_name": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
-"size": "2.02",
-"Q": "Q4_K_M"
-},
-{
-"url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q5_K_M.gguf?download=true",
-"file_name": "Llama-3.2-3B-Instruct-Q5_K_M.gguf",
-"size": "2.32",
-"Q": "Q5_K_M"
-},
-{
-"url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-IQ3_M.gguf?download=true",
-"file_name": "Llama-3.2-3B-Instruct-IQ3_M.gguf",
-"size": "1.60",
-"Q": "IQ3_M"
-}
-]
-},
-{
-"name": "Llama 3.1 8B Instruct",
-"models": [
-{
-"url": "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q2_K.gguf?download=true",
-"file_name": "Meta-Llama-3.1-8B-Instruct-Q2_K.gguf",
-"size": "3.18",
-"Q": "Q2_K"
-},
-{
-"url": "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q3_K_S.gguf?download=true",
-"file_name": "Meta-Llama-3.1-8B-Instruct-Q3_K_S.gguf",
-"size": "3.50",
-"Q": "Q3_K_S"
-},
-{
-"url": "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf?download=true",
-"file_name": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
-"size": "4.92",
-"Q": "Q4_K_M"
-}
-]
-},
-{
-"name": "Phi-3.5-mini-instruct",
-"models": [
-{
-"file_name": "Phi-3.5-mini-instruct-Q4_K_S.gguf",
-"url": "https://huggingface.co/bartowski/Phi-3.5-mini-instruct-GGUF/resolve/main/Phi-3.5-mini-instruct-Q4_K_S.gguf?download=true",
-"size": "2.27",
-"Q": "Q4_K_S"
-},
-{
-"url": "https://huggingface.co/bartowski/Phi-3.5-mini-instruct-GGUF/resolve/main/Phi-3.5-mini-instruct-IQ3_M.gguf?download=true",
-"file_name": "Phi-3.5-mini-instruct-IQ3_M.gguf",
-"size": "1.83",
-"Q": "IQ3_M"
-},
-{
-"url": "https://huggingface.co/bartowski/Phi-3.5-mini-instruct-GGUF/resolve/main/Phi-3.5-mini-instruct-Q5_K_M.gguf?download=true",
-"file_name": "Phi-3.5-mini-instruct-Q5_K_M.gguf",
-"size": "2.71",
-"Q": "Q5_K_M"
-}
-]
-},
-{
-"name": "Phi 3 mini 128k instruct",
-"models": [
-{
-"file_name": "Phi-3-mini-128k-instruct.Q4_K_S.gguf",
-"url": "https://huggingface.co/PrunaAI/Phi-3-mini-128k-instruct-GGUF-Imatrix-smashed/resolve/main/Phi-3-mini-128k-instruct.Q4_K_S.gguf?download=true",
-"size": "1.48",
-"Q": "Q4_K_S"
-},
-{
-"url": "https://huggingface.co/PrunaAI/Phi-3-mini-128k-instruct-GGUF-Imatrix-smashed/resolve/main/Phi-3-mini-128k-instruct.Q5_K_M.gguf?download=true",
-"file_name": "Phi-3-mini-128k-instruct.Q5_K_M.gguf",
-"size": "2.64",
-"Q": "Q5_K_M"
-},
-{
-"url": "https://huggingface.co/PrunaAI/Phi-3-mini-128k-instruct-GGUF-Imatrix-smashed/resolve/main/Phi-3-mini-128k-instruct.IQ3_S.gguf?download=true",
-"file_name": "Phi-3-mini-128k-instruct.IQ3_S.gguf",
-"size": "1.72",
-"Q": "IQ3_S"
-}
-]
-},
-{
-"name": "Phi 2 2.7B",
-"models": [
-{
-"file_name": "phi-2.Q4_K_M.gguf",
-"url": "https://huggingface.co/TheBloke/phi-2-GGUF/resolve/main/phi-2.Q4_K_M.gguf?download=true",
-"size": "1.79",
-"Q": "Q4_K_M"
-},
-{
-"url": "https://huggingface.co/ggml-org/models/resolve/main/phi-2/ggml-model-q8_0.gguf?download=true",
-"file_name": "phi-2-q8_0.gguf",
-"size": "2.96",
-"Q": "Q8_0"
-}
-]
-},
-{
-"name": "Bunny 1.0 4B",
-"models": [
-{
-"file_name": "Bunny-v1_0-4B-Q3_K_M.gguf",
-"url": "https://huggingface.co/guinmoon/Bunny-v1_0-4B-GGUF/resolve/main/Bunny-v1_0-4B-Q3_K_M.gguf?download=true",
-"size": "1.95",
-"Q": "Q3_K_M"
-},
-{
-"file_name": "Bunny-v1_0-4B-Q4_K_S.gguf",
-"url": "https://huggingface.co/guinmoon/Bunny-v1_0-4B-GGUF/resolve/main/Bunny-v1_0-4B-Q4_K_S.gguf?download=true",
-"size": "2.35",
-"Q": "Q4_K_S"
-},
-{
-"file_name": "Bunny-v1_0-4B-IQ3_XXS.gguf",
-"url": "https://huggingface.co/guinmoon/Bunny-v1_0-4B-GGUF/resolve/main/Bunny-v1_0-4B-IQ3_XXS.gguf?download=true",
-"size": "1.62",
-"Q": "IQ3_XXS"
-},
-{
-"file_name": "Bunny-v1_0-4B-Q5_K_S.gguf",
-"url": "https://huggingface.co/guinmoon/Bunny-v1_0-4B-GGUF/resolve/main/Bunny-v1_0-4B-Q5_K_S.gguf?download=true",
-"size": "2.81",
-"Q": "Q5_K_S"
-},
-{
-"file_name": "Bunny-v1.0-4B-mmproj-f16.gguf",
-"url": "https://huggingface.co/guinmoon/Bunny-v1_0-4B-GGUF/resolve/main/Bunny-v1.0-4B-mmproj-f16.gguf?download=true",
-"size": "0.85",
-"Q": "CLIP"
-}
-]
-},
-{
-"name": "MobileVLM 1.7B",
-"models": [
-{
-"file_name": "MobileVLM-1.7B-Q5_K.gguf",
-"url": "https://huggingface.co/guinmoon/MobileVLM-1.7B-GGUF/resolve/main/MobileVLM-1.7B-Q5_K.gguf?download=true",
-"size": "1.02",
-"Q": "Q5_K"
-},
-{
-"file_name": "MobileVLM-1.7B-Q6_K.gguf",
-"url": "https://huggingface.co/guinmoon/MobileVLM-1.7B-GGUF/resolve/main/MobileVLM-1.7B-Q6_K.gguf?download=true",
-"size": "1.18",
-"Q": "Q6_K"
-},
-{
-"file_name": "MobileVLM-1.7B-Q4_K.gguf",
-"url": "https://huggingface.co/guinmoon/MobileVLM-1.7B-GGUF/resolve/main/MobileVLM-1.7B-Q4_K.gguf?download=true",
-"size": "0.88",
-"Q": "Q4_K"
-},
-{
-"file_name": "MobileVLM-1.7B-mmproj-f16.gguf",
-"url": "https://huggingface.co/guinmoon/MobileVLM-1.7B-GGUF/resolve/main/MobileVLM-1.7B-mmproj-f16.gguf?download=true",
-"size": "0.61",
-"Q": "CLIP"
-}
-]
-},
-{
-"name": "MobileVLM 3B",
-"models": [
-{
-"file_name": "MobileVLM-3B-q3_K_S.gguf",
-"url": "https://huggingface.co/guinmoon/MobileVLM-3B-GGUF/resolve/main/MobileVLM-3B-q3_K_S.gguf?download=true",
-"size": "1.34",
-"Q": "Q3_K_S"
-},
-{
-"file_name": "MobileVLM-3B-Q4_K_M.gguf",
-"url": "https://huggingface.co/guinmoon/MobileVLM-3B-GGUF/resolve/main/MobileVLM-3B-Q4_K_M.gguf?download=true",
-"size": "1.71",
-"Q": "Q4_K_M"
-},
-{
-"file_name": "MobileVLM-3B-Q5_K_S.gguf",
-"url": "https://huggingface.co/guinmoon/MobileVLM-3B-GGUF/resolve/main/MobileVLM-3B-q5_K_S.gguf?download=true",
-"size": "1.98",
-"Q": "Q5_K_S"
-},
-{
-"file_name": "MobileVLM-3B-mmproj-f16.gguf",
-"url": "https://huggingface.co/guinmoon/MobileVLM-3B-GGUF/resolve/main/MobileVLM-3B-mmproj-f16.gguf?download=true",
-"size": "0.61",
-"Q": "CLIP"
-}
-]
-},
-{
-"name": "ORCA mini 3B",
-"models": [
-{
-"file_name": "orca-mini-3b-q4_1.gguf",
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/orca-mini-3b-q4_1.gguf?download=true",
-"size": "2.12",
-"Q": "Q4_1"
-},
-{
-"file_name": "orca-mini-3b-q5_0.gguf",
-"url": "https://huggingface.co/Aryanne/Orca-Mini-3B-gguf/resolve/main/q5_0-orca-mini-3b.gguf?download=true",
-"size": "2.38",
-"Q": "Q5_0"
-}
-]
-},
-{
-"name": "Marx 3B V3",
-"models": [
-{
-"file_name": "marx-3b-v3.Q4_K_M.gguf",
-"url": "https://huggingface.co/TheBloke/Marx-3B-v3-GGUF/resolve/main/marx-3b-v3.Q4_K_M.gguf?download=true",
-"size": "2.08",
-"Q": "Q4_K_M"
-},
-{
-"file_name": "marx-3b-v3.Q3_K_S.gguf",
-"url": "https://huggingface.co/TheBloke/Marx-3B-v3-GGUF/resolve/main/marx-3b-v3.Q3_K_S.gguf?download=true",
-"size": "1.59",
-"Q": "Q3_K_S"
-},
-{
-"file_name": "marx-3b-v3.Q8_0.gguf",
-"url": "https://huggingface.co/TheBloke/Marx-3B-v3-GGUF/resolve/main/marx-3b-v3.Q8_0.gguf?download=true",
-"size": "3.64",
-"Q": "Q8_0"
-}
-]
-},
-{
-"name": "StableLM 3B 4E1T",
-"models": [
-{
-"file_name": "stablelm-3b-4e1t-Q4_K_M.gguf",
-"url": "https://huggingface.co/guinmoon/LLMFarm_Models/resolve/main/stablelm-3b-4e1t-Q4_K_M.gguf?download=true",
-"size": "1.71",
-"Q": "Q4_K_M"
-},
-{
-"file_name": "stablelm-3b-4e1t-Q3_K_S.gguf",
-"url": "https://huggingface.co/maddes8cht/stabilityai-stablelm-3b-4e1t-gguf/resolve/main/stabilityai-stablelm-3b-4e1t-Q3_K_S.gguf?download=true",
-"size": "1.34",
-"Q": "Q3_K_S"
-},
-{
-"file_name": "stablelm-3b-4e1t-Q8_0.gguf",
-"url": "https://huggingface.co/maddes8cht/stabilityai-stablelm-3b-4e1t-gguf/resolve/main/stabilityai-stablelm-3b-4e1t-Q8_0.gguf?download=true",
-"size": "2.97",
-"Q": "Q8_0"
-}
-]
-},
-{
-"name": "Mistral-7B-v0.1",
-"models": [
-{
-"file_name": "mistral-7b-v0.1.Q3_K_S.gguf",
-"url": "https://huggingface.co/TheBloke/Mistral-7B-v0.1-GGUF/resolve/main/mistral-7b-v0.1.Q3_K_S.gguf?download=true",
-"size": "3.16",
-"Q": "Q3_K_S"
-},
-{
-"file_name": "mistral-7b-v0.1.Q2_K.gguf",
-"url": "https://huggingface.co/TheBloke/Mistral-7B-v0.1-GGUF/resolve/main/mistral-7b-v0.1.Q2_K.gguf?download=true",
-"size": "2.68",
-"Q": "Q2_K"
-},
-{
-"file_name": "mistral-7b-v0.1.Q4_K_S.gguf",
-"url": "https://huggingface.co/TheBloke/Mistral-7B-v0.1-GGUF/resolve/main/mistral-7b-v0.1.Q4_K_S.gguf?download=true",
-"size": "4.14",
-"Q": "Q4_K_S"
-}
-]
-},
-{
-"name": "OpenHermes-2.5-Mistral 7B",
-"models": [
-{
-"file_name": "openhermes-2.5-mistral-7b.Q2_K.gguf",
-"url": "https://huggingface.co/TheBloke/OpenHermes-2.5-Mistral-7B-GGUF/resolve/main/openhermes-2.5-mistral-7b.Q2_K.gguf?download=true",
-"size": "2.68",
-"Q": "Q2_K"
-},
-{
-"file_name": "openhermes-2.5-mistral-7b.Q3_K_S.gguf",
-"url": "https://huggingface.co/TheBloke/OpenHermes-2.5-Mistral-7B-GGUF/resolve/main/openhermes-2.5-mistral-7b.Q3_K_S.gguf?download=true",
-"size": "3.16",
-"Q": "Q3_K_S"
-},
-{
-"file_name": "openhermes-2.5-mistral-7b.Q4_K_S.gguf",
-"url": "https://huggingface.co/TheBloke/OpenHermes-2.5-Mistral-7B-GGUF/resolve/main/openhermes-2.5-mistral-7b.Q4_K_S.gguf?download=true",
-"size": "4.14",
-"Q": "Q4_K_S"
-}
-]
-},
-{
-"name": "TinyLlama 1B",
-"models": [
-{
-"file_name": "tinyllama-1.1b-chat-v1.0.Q8_0.gguf",
-"url": "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q8_0.gguf?download=true",
-"size": "1.17",
-"Q": "Q8_0"
-},
-{
-"file_name": "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
-"url": "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf?download=true",
-"size": "0.67",
-"Q": "Q4_K_M"
-}
-]
-},
-{
-"name": "Qwen2.5 1.5B Instruct",
-"models": [
-{
-"url": "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf?download=true",
-"file_name": "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
-"size": "1.12",
-"Q": "Q4_K_M"
-},
-{
-"url": "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q5_K_M.gguf?download=true",
-"file_name": "Qwen2.5-1.5B-Instruct-Q5_K_M.gguf",
-"size": "1.31",
-"Q": "Q5_K_M"
-},
-{
-"url": "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q8_0.gguf?download=true",
-"file_name": "Qwen2.5-1.5B-Instruct-Q8_0.gguf",
-"size": "1.89",
-"Q": "Q8_0"
-}
-]
-},
-{
-"name": "Qwen2.5 3B Instruct",
-"models": [
-{
-"url": "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf?download=true",
-"file_name": "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
-"size": "2.08",
-"Q": "Q4_K_M"
-},
-{
-"url": "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q5_K_M.gguf?download=true",
-"file_name": "Qwen2.5-3B-Instruct-Q5_K_M.gguf",
-"size": "2.41",
-"Q": "Q5_K_M"
-},
-{
-"url": "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-IQ3_M.gguf?download=true",
-"file_name": "Qwen2.5-3B-Instruct-IQ3_M.gguf",
-"size": "1.55",
-"Q": "IQ3_M"
-}
-]
-},
-{
-"name": "Qwen2.5 7B Instruct",
-"models": [
-{
-"url": "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf?download=true",
-"file_name": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
-"size": "4.68",
-"Q": "Q4_K_M"
-}
-]
-},
-{
 "name": "Qwen3 0.6B (unsloth)",
 "models": [
 {
@@ -540,6 +62,147 @@
 ]
 },
 {
+"name": "Qwen3 14B (12GB+ RAM)",
+"models": [
+{
+"url": "https://huggingface.co/unsloth/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf?download=true",
+"file_name": "Qwen3-14B-Q4_K_M.gguf",
+"size": "8.99",
+"Q": "Q4_K_M"
+}
+]
+},
+{
+"name": "Qwen2.5-VL 3B Vision (+CLIP)",
+"models": [
+{
+"url": "https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf?download=true",
+"file_name": "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf",
+"size": "1.93",
+"Q": "Q4_K_M"
+},
+{
+"url": "https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf?download=true",
+"file_name": "mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf",
+"size": "0.85",
+"Q": "CLIP"
+}
+]
+},
+{
+"name": "Qwen2.5-VL 7B Vision (+CLIP)",
+"models": [
+{
+"url": "https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf?download=true",
+"file_name": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+"size": "4.68",
+"Q": "Q4_K_M"
+},
+{
+"url": "https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf?download=true",
+"file_name": "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf",
+"size": "1.35",
+"Q": "CLIP"
+}
+]
+},
+{
+"name": "Gemma 3 1B Instruct",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q4_K_M.gguf?download=true",
+"file_name": "google_gemma-3-1b-it-Q4_K_M.gguf",
+"size": "0.81",
+"Q": "Q4_K_M"
+},
+{
+"url": "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q8_0.gguf?download=true",
+"file_name": "google_gemma-3-1b-it-Q8_0.gguf",
+"size": "1.07",
+"Q": "Q8_0"
+}
+]
+},
+{
+"name": "Gemma 3 4B Vision (+CLIP)",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf?download=true",
+"file_name": "google_gemma-3-4b-it-Q4_K_M.gguf",
+"size": "2.49",
+"Q": "Q4_K_M"
+},
+{
+"url": "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/mmproj-google_gemma-3-4b-it-f16.gguf?download=true",
+"file_name": "mmproj-google_gemma-3-4b-it-f16.gguf",
+"size": "0.85",
+"Q": "CLIP"
+}
+]
+},
+{
+"name": "Gemma 3 12B Vision (+CLIP, 12GB+)",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/google_gemma-3-12b-it-GGUF/resolve/main/google_gemma-3-12b-it-Q4_K_M.gguf?download=true",
+"file_name": "google_gemma-3-12b-it-Q4_K_M.gguf",
+"size": "7.30",
+"Q": "Q4_K_M"
+},
+{
+"url": "https://huggingface.co/bartowski/google_gemma-3-12b-it-GGUF/resolve/main/mmproj-google_gemma-3-12b-it-f16.gguf?download=true",
+"file_name": "mmproj-google_gemma-3-12b-it-f16.gguf",
+"size": "0.85",
+"Q": "CLIP"
+}
+]
+},
+{
+"name": "Qwen2.5 1.5B Instruct",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf?download=true",
+"file_name": "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+"size": "1.12",
+"Q": "Q4_K_M"
+},
+{
+"url": "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q8_0.gguf?download=true",
+"file_name": "Qwen2.5-1.5B-Instruct-Q8_0.gguf",
+"size": "1.89",
+"Q": "Q8_0"
+}
+]
+},
+{
+"name": "Qwen2.5 3B Instruct",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf?download=true",
+"file_name": "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+"size": "2.08",
+"Q": "Q4_K_M"
+},
+{
+"url": "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q5_K_M.gguf?download=true",
+"file_name": "Qwen2.5-3B-Instruct-Q5_K_M.gguf",
+"size": "2.41",
+"Q": "Q5_K_M"
+}
+]
+},
+{
+"name": "Qwen2.5 7B Instruct",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf?download=true",
+"file_name": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+"size": "4.68",
+"Q": "Q4_K_M"
+}
+]
+},
+{
 "name": "Qwen2.5-Coder 0.5B Instruct",
 "models": [
 {
@@ -566,16 +229,72 @@
 "Q": "Q4_K_M"
 },
 {
-"url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q5_K_M.gguf?download=true",
-"file_name": "DeepSeek-R1-Distill-Qwen-1.5B-Q5_K_M.gguf",
-"size": "1.31",
-"Q": "Q5_K_M"
-},
-{
 "url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf?download=true",
 "file_name": "DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf",
 "size": "1.89",
 "Q": "Q8_0"
+}
+]
+},
+{
+"name": "Llama 3.2 Instruct 1B",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q5_K_M.gguf?download=true",
+"file_name": "Llama-3.2-1B-Instruct-Q5_K_M.gguf",
+"size": "0.91",
+"Q": "Q5_K_M"
+},
+{
+"url": "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q8_0.gguf?download=true",
+"file_name": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+"size": "1.32",
+"Q": "Q8_0"
+}
+]
+},
+{
+"name": "Llama 3.2 Instruct 3B",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf?download=true",
+"file_name": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+"size": "2.02",
+"Q": "Q4_K_M"
+},
+{
+"url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q5_K_M.gguf?download=true",
+"file_name": "Llama-3.2-3B-Instruct-Q5_K_M.gguf",
+"size": "2.32",
+"Q": "Q5_K_M"
+}
+]
+},
+{
+"name": "Llama 3.1 8B Instruct",
+"models": [
+{
+"url": "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf?download=true",
+"file_name": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+"size": "4.92",
+"Q": "Q4_K_M"
+}
+]
+},
+{
+"name": "Phi-3.5-mini-instruct",
+"models": [
+{
+"file_name": "Phi-3.5-mini-instruct-Q4_K_S.gguf",
+"url": "https://huggingface.co/bartowski/Phi-3.5-mini-instruct-GGUF/resolve/main/Phi-3.5-mini-instruct-Q4_K_S.gguf?download=true",
+"size": "2.27",
+"Q": "Q4_K_S"
+},
+{
+"url": "https://huggingface.co/bartowski/Phi-3.5-mini-instruct-GGUF/resolve/main/Phi-3.5-mini-instruct-Q5_K_M.gguf?download=true",
+"file_name": "Phi-3.5-mini-instruct-Q5_K_M.gguf",
+"size": "2.71",
+"Q": "Q5_K_M"
 }
 ]
 },
@@ -587,12 +306,6 @@
 "file_name": "SmolLM2-1.7B-Instruct-Q4_K_M.gguf",
 "size": "1.06",
 "Q": "Q4_K_M"
-},
-{
-"url": "https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q5_K_M.gguf?download=true",
-"file_name": "SmolLM2-1.7B-Instruct-Q5_K_M.gguf",
-"size": "1.24",
-"Q": "Q5_K_M"
 },
 {
 "url": "https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q8_0.gguf?download=true",
