@@ -8,6 +8,26 @@ import AVFoundation
 import Speech
 import SwiftUI
 
+enum TTSVoicePreset: String, CaseIterable, Identifiable {
+    case autoBest = "auto"
+    case aliceStyle = "alice"
+    case siriFemale = "siri_female"
+    case milenaEnhanced = "milena"
+    case maleDeep = "male_deep"
+
+    var id: String { rawValue }
+
+    var titleKey: LocalizedStringKey {
+        switch self {
+        case .autoBest: return "voice.preset.auto"
+        case .aliceStyle: return "voice.preset.alice"
+        case .siriFemale: return "voice.preset.siriFemale"
+        case .milenaEnhanced: return "voice.preset.milena"
+        case .maleDeep: return "voice.preset.male"
+        }
+    }
+}
+
 @MainActor
 final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
@@ -19,18 +39,36 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
     @Published var recognizedText: String = ""
     @Published var voiceError: String? = nil
 
+    @Published var selectedVoicePreset: TTSVoicePreset {
+        didSet {
+            UserDefaults.standard.set(selectedVoicePreset.rawValue, forKey: "tts_voice_preset")
+        }
+    }
+
+    @Published var autoSpeakStreaming: Bool {
+        didSet {
+            UserDefaults.standard.set(autoSpeakStreaming, forKey: "tts_auto_speak_streaming")
+        }
+    }
+
     private let audioEngine = AVAudioEngine()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "ru-RU"))
     private let synthesizer = AVSpeechSynthesizer()
 
+    private var streamingMessageID: UUID? = nil
+    private var spokenCharacterOffset: Int = 0
+
     private override init() {
+        let savedPreset = UserDefaults.standard.string(forKey: "tts_voice_preset") ?? TTSVoicePreset.aliceStyle.rawValue
+        self.selectedVoicePreset = TTSVoicePreset(rawValue: savedPreset) ?? .aliceStyle
+        self.autoSpeakStreaming = UserDefaults.standard.bool(forKey: "tts_auto_speak_streaming")
         super.init()
         synthesizer.delegate = self
     }
 
-    // MARK: - Speech-to-Text (Офлайн распознавание речи)
+    // MARK: - Speech-to-Text
 
     func toggleRecording(onTextUpdate: @escaping (String) -> Void) {
         if isRecording {
@@ -150,11 +188,63 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         #endif
     }
 
-    // MARK: - Text-to-Speech (Озвучивание ответов даже в беззвучном режиме)
+    // MARK: - Text-to-Speech (Потоковый и по клику)
 
-    func toggleSpeak(text: String, messageID: UUID) {
+    func beginStreamingSession(for messageID: UUID) {
+        if autoSpeakStreaming {
+            startLiveStreamSpeech(for: messageID, currentText: "")
+        }
+    }
+
+    func startLiveStreamSpeech(for messageID: UUID, currentText: String) {
+        stopRecording()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        streamingMessageID = messageID
+        spokenCharacterOffset = 0
+        speakingMessageID = messageID
+        isSpeaking = true
+        activatePlaybackSession()
+        if !currentText.isEmpty {
+            appendStreamingText(currentText, messageID: messageID, isFinal: false)
+        }
+    }
+
+    func appendStreamingText(_ fullText: String, messageID: UUID, isFinal: Bool) {
+        guard streamingMessageID == messageID, isSpeaking else { return }
+
+        let cleaned = sanitizeForSpeech(fullText)
+        guard cleaned.count > spokenCharacterOffset else { return }
+
+        let startIndex = cleaned.index(cleaned.startIndex, offsetBy: spokenCharacterOffset)
+        let pending = String(cleaned[startIndex...])
+
+        if isFinal {
+            let chunk = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+            spokenCharacterOffset = cleaned.count
+            if !chunk.isEmpty {
+                enqueueUtterance(chunk, isCyrillic: containsCyrillic(chunk))
+            }
+            streamingMessageID = nil
+            return
+        }
+
+        if let boundaryRange = pending.range(of: "[.!?\\n]+\\s*", options: .regularExpression) {
+            let sentence = String(pending[..<boundaryRange.upperBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let consumedCount = pending.distance(from: pending.startIndex, to: boundaryRange.upperBound)
+            spokenCharacterOffset += consumedCount
+            if !sentence.isEmpty {
+                enqueueUtterance(sentence, isCyrillic: containsCyrillic(sentence))
+            }
+        }
+    }
+
+    func toggleSpeak(text: String, messageID: UUID, isPredicting: Bool = false) {
         if isSpeaking && speakingMessageID == messageID {
             stopSpeaking()
+        } else if isPredicting {
+            startLiveStreamSpeech(for: messageID, currentText: text)
         } else {
             speak(text: text, messageID: messageID)
         }
@@ -162,17 +252,37 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
 
     func speak(text: String, messageID: UUID) {
         stopRecording()
+        streamingMessageID = nil
+        spokenCharacterOffset = 0
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
 
-        let cleanText = text
-            .replacingOccurrences(of: "```[\\s\\S]*?```", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "[#*`_>•]", with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
+        let cleanText = sanitizeForSpeech(text)
         guard !cleanText.isEmpty else { return }
 
+        activatePlaybackSession()
+        speakingMessageID = messageID
+        isSpeaking = true
+        enqueueUtterance(cleanText, isCyrillic: containsCyrillic(cleanText))
+    }
+
+    func previewCurrentVoice() {
+        let sample = "Привет! Я твой локальный голосовой ассистент. Готова помочь с любыми вопросами."
+        speak(text: sample, messageID: UUID())
+    }
+
+    func stopSpeaking() {
+        streamingMessageID = nil
+        spokenCharacterOffset = 0
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        isSpeaking = false
+        speakingMessageID = nil
+    }
+
+    private func activatePlaybackSession() {
         #if os(iOS)
         do {
             let session = AVAudioSession.sharedInstance()
@@ -182,35 +292,82 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
             print("AVAudioSession playback error: \(error.localizedDescription)")
         }
         #endif
+    }
 
-        let utterance = AVSpeechUtterance(string: cleanText)
-        let isCyrillic = cleanText.range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
-        let targetLang = isCyrillic ? "ru-RU" : "en-US"
-        if let preferredVoice = AVSpeechSynthesisVoice(language: targetLang) {
-            utterance.voice = preferredVoice
-        } else {
-            utterance.voice = AVSpeechSynthesisVoice.speechVoices().first(where: { $0.language.hasPrefix(isCyrillic ? "ru" : "en") })
+    private func enqueueUtterance(_ text: String, isCyrillic: Bool) {
+        let utterance = AVSpeechUtterance(string: text)
+        let langPrefix = isCyrillic ? "ru" : "en"
+        let availableVoices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(langPrefix) }
+
+        let enhancedVoices = availableVoices.sorted { lhs, rhs in
+            lhs.quality.rawValue > rhs.quality.rawValue
         }
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        utterance.volume = 1.0
 
-        speakingMessageID = messageID
-        isSpeaking = true
+        switch selectedVoicePreset {
+        case .autoBest:
+            utterance.voice = enhancedVoices.first ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+            utterance.pitchMultiplier = 1.0
+
+        case .aliceStyle:
+            let femalePreferred = enhancedVoices.first(where: {
+                let n = $0.name.lowercased()
+                return n.contains("katya") || n.contains("катя") || n.contains("siri") || n.contains("ava") || n.contains("zoe") || $0.gender == .female
+            }) ?? enhancedVoices.first
+            utterance.voice = femalePreferred ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04
+            utterance.pitchMultiplier = 1.12
+
+        case .siriFemale:
+            let siriVoice = enhancedVoices.first(where: {
+                let n = $0.name.lowercased()
+                return n.contains("siri") || n.contains("katya") || n.contains("катя") || n.contains("samantha")
+            }) ?? enhancedVoices.first
+            utterance.voice = siriVoice ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.98
+            utterance.pitchMultiplier = 1.03
+
+        case .milenaEnhanced:
+            let milenaVoice = enhancedVoices.first(where: {
+                let n = $0.name.lowercased()
+                return n.contains("milena") || n.contains("милена")
+            }) ?? enhancedVoices.first
+            utterance.voice = milenaVoice ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+            utterance.pitchMultiplier = 1.0
+
+        case .maleDeep:
+            let maleVoice = enhancedVoices.first(where: {
+                let n = $0.name.lowercased()
+                return n.contains("yuri") || n.contains("юрий") || n.contains("daniel") || n.contains("alex") || $0.gender == .male
+            }) ?? enhancedVoices.first
+            utterance.voice = maleVoice ?? AVSpeechSynthesisVoice(language: isCyrillic ? "ru-RU" : "en-US")
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.96
+            utterance.pitchMultiplier = 0.88
+        }
+
+        utterance.volume = 1.0
         synthesizer.speak(utterance)
     }
 
-    func stopSpeaking() {
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-        isSpeaking = false
-        speakingMessageID = nil
+    private func sanitizeForSpeech(_ text: String) -> String {
+        return text
+            .replacingOccurrences(of: "<think>[\\s\\S]*?</think>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "```[\\s\\S]*?```", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "[#*`_>•]", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func containsCyrillic(_ text: String) -> Bool {
+        return text.range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            self.isSpeaking = false
-            self.speakingMessageID = nil
+            if !synthesizer.isSpeaking && self.streamingMessageID == nil {
+                self.isSpeaking = false
+                self.speakingMessageID = nil
+            }
         }
     }
 
@@ -218,6 +375,7 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         Task { @MainActor in
             self.isSpeaking = false
             self.speakingMessageID = nil
+            self.streamingMessageID = nil
         }
     }
 }
