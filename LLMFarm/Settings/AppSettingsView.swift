@@ -7,6 +7,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var fineTuneModel: FineTuneModel
+    @Environment(\.dismiss) private var dismiss
     @Binding var current_detail_view_name: String?
     @State var settings_menu_items = [
         ["icon": "square.stack.3d.up.fill", "value": "Models", "name": "Models"],
@@ -18,19 +19,39 @@ struct SettingsView: View {
         self._tabIndex = State(initialValue: initialTabIndex)
     }
 
+    private var sectionTitleKey: LocalizedStringKey {
+        switch tabIndex {
+        case 0: return "appSettings.tab.models"
+        case 1: return "appSettings.tab.download"
+        case 2: return "appSettings.tab.info"
+        default: return "appSettings.title"
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            AppSettingTabs(index: $tabIndex)
+        VStack(spacing: 10) {
+            HStack {
+                Text(sectionTitleKey)
+                    .font(.headline)
+                Spacer()
+                Button("common.done") {
+                    dismiss()
+                }
+                .fontWeight(.semibold)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
 
-            GeometryReader { _ in
-                VStack {
-                    HStack {
-                        Text("appSettings.title")
-                            .fontWeight(.semibold)
-                            .font(.title2)
-                    }
-                    .padding([.leading, .trailing], 2)
+            Picker("", selection: $tabIndex) {
+                Text("appSettings.tab.models").tag(0)
+                Text("appSettings.tab.download").tag(1)
+                Text("appSettings.tab.info").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 12)
 
+            GroupBox {
+                Group {
                     switch tabIndex {
                     case 0:
                         ModelsView("models")
@@ -42,16 +63,11 @@ struct SettingsView: View {
                         ModelsView("models")
                     }
                 }
-#if os(macOS)
-                .padding(.top, topSafeAreaInset())
-                .padding(.bottom, bottomSafeAreaInset())
-#else
-                .padding(.top, UIApplication.shared.keyWindow?.safeAreaInsets.top)
-                .padding(.bottom, UIApplication.shared.keyWindow?.safeAreaInsets.bottom)
-#endif
-                .padding([.leading, .trailing], 1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
         }
-        .edgesIgnoringSafeArea(.all)
+        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
     }
 }
