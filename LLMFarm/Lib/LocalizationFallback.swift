@@ -36,19 +36,6 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         return resolveTranslation(forKey: key) ?? result
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    override func localizedAttributedString(forKey key: String, value: String?, table tableName: String?) -> AttributedString {
-        let result = super.localizedAttributedString(forKey: key, value: value, table: tableName)
-        let plain = String(result.characters)
-        if plain != key && !plain.isEmpty {
-            return result
-        }
-        if let translated = resolveTranslation(forKey: key) {
-            return AttributedString(translated)
-        }
-        return result
-    }
-
     private static let ruTable: [String: String] = [
         "common.done": "Готово",
         "download.status.unknown": "Неизвестный статус",
