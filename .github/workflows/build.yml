@@ -232,6 +232,3 @@ jobs:
         files: LLMFarm.ipa
         draft: false
         prerelease: false
-```eof
-
-Файл `.github/workflows/build.yml` готов к полной замене в репозитории.
