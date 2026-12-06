@@ -1,5 +1,5 @@
 //
-//  LLMFarm/Settings/ChatSettings/AdditionalSettingsView.swift
+//  AdditionalSettingsView.swift
 //  LLMFarm
 //
 
@@ -49,7 +49,7 @@ struct AdditionalSettingsView: View {
                     let options = get_chat_options_dict(true)
                     let fileName = save_as_template_name.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !fileName.isEmpty {
-                        _ = CreateChat(options, save_as_template: true, chat_name: fileName + ".json")
+                        _ = CreateChat(options, chat_name: fileName + ".json", save_as_template: true)
                         refresh_templates()
                         templateSavedIcon = "checkmark"
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
