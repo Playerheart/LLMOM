@@ -7,7 +7,7 @@ import subprocess
 def sync_swift_files():
     pbx_path = "LLMFarm.xcodeproj/project.pbxproj"
 
-    # Конвертируем project.pbxproj в JSON через встроенный в macOS plutil
+    # Читаем project.pbxproj в JSON через встроенный в macOS plutil
     json_bytes = subprocess.check_output(["plutil", "-convert", "json", "-o", "-", pbx_path])
     pbx = json.loads(json_bytes.decode("utf-8"))
 
@@ -29,7 +29,7 @@ def sync_swift_files():
                     full_rel_path = os.path.join(root, file)
                     swift_files.append((file, full_rel_path))
 
-    # Собираем уже существующие PBXFileReference по имени файла и пути
+    # Собираем уже существующие PBXFileReference по имени файла
     existing_refs = {}
     for obj_id, obj in objects.items():
         if obj.get("isa") == "PBXFileReference":
@@ -51,19 +51,26 @@ def sync_swift_files():
             existing_refs[filename] = ref_id
             print(f"[PBXFileReference] Создан: {full_rel_path}")
 
-    # Находим все PBXSourcesBuildPhase (кроме тестовых таргетов, если есть)
-    source_phases = [
-        (obj_id, obj)
-        for obj_id, obj in objects.items()
-        if obj.get("isa") == "PBXSourcesBuildPhase"
-    ]
-    print(f"Найдено секций PBXSourcesBuildPhase: {len(source_phases)}")
+    # Находим PBXSourcesBuildPhase, относящиеся к таргетам приложения (не Tests)
+    target_source_phases = []
+    for obj_id, obj in objects.items():
+        if obj.get("isa") == "PBXNativeTarget":
+            target_name = obj.get("name", "")
+            product_type = obj.get("productType", "")
+            if "test" in target_name.lower() or "unit-test" in product_type or "ui-testing" in product_type:
+                continue
+            for phase_id in obj.get("buildPhases", []):
+                phase_obj = objects.get(phase_id)
+                if phase_obj and phase_obj.get("isa") == "PBXSourcesBuildPhase":
+                    target_source_phases.append((target_name, phase_id, phase_obj))
+
+    if not target_source_phases:
+        raise RuntimeError("Не найдена ни одна секция PBXSourcesBuildPhase для таргетов приложения!")
 
     total_added = 0
-    for phase_idx, (phase_id, phase_obj) in enumerate(source_phases, start=1):
+    for target_name, phase_id, phase_obj in target_source_phases:
         files_list = phase_obj.setdefault("files", [])
 
-        # Узнаём, какие имена .swift файлов уже есть в этой фазе компиляции
         compiled_names = set()
         for build_file_id in files_list:
             bf = objects.get(build_file_id)
@@ -90,12 +97,16 @@ def sync_swift_files():
                 "fileRef": ref_id,
             }
             files_list.append(build_file_id)
-            print(f"[Sources #{phase_idx}] Добавлен: {full_rel_path}")
+            print(f"[{target_name} Sources] Добавлен: {full_rel_path}")
             total_added += 1
 
-    # Сохраняем JSON обратно в project.pbxproj (Xcode 15/16/26 нативно читает JSON-pbxproj)
-    with open(pbx_path, "w", encoding="utf-8") as f:
-        json.dump(pbx, f, indent=2)
+    # Конвертируем JSON в XML1 plist (формат, который нативно поддерживают и Xcode, и plutil)
+    json_str = json.dumps(pbx)
+    subprocess.run(
+        ["plutil", "-convert", "xml1", "-o", pbx_path, "-"],
+        input=json_str.encode("utf-8"),
+        check=True
+    )
 
     # Проверяем валидность файла проекта через plutil -lint
     subprocess.check_call(["plutil", "-lint", pbx_path])
