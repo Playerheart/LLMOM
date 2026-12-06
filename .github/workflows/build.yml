@@ -32,7 +32,7 @@ jobs:
     - name: Select Xcode
       run: sudo xcode-select -switch /Applications/Xcode.app
 
-    - name: Sync missing Swift files to Xcode project
+    - name: Sync missing Swift files and localizations to Xcode project
       run: python3 .github/scripts/sync_pbxproj.py
 
     - name: Set app name, version and privacy permissions
@@ -40,8 +40,8 @@ jobs:
         PLIST="LLMFarm/Info.plist"
         /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string LLMFarm playerheart" "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :CFBundleName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleName string LLMFarm playerheart" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.39.103" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.39.103" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 2.39.103" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 2.39.103" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.39.104" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.39.104" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 2.39.104" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 2.39.104" "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
 
@@ -112,7 +112,7 @@ jobs:
           derived-v2-
 
     - name: Build the app (Unsigned)
-      run: xcodebuild clean build -project LLMFarm.xcodeproj -scheme LLMFarm_Release -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ./build MARKETING_VERSION=2.39.103 CURRENT_PROJECT_VERSION=2.39.103 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+      run: xcodebuild clean build -project LLMFarm.xcodeproj -scheme LLMFarm_Release -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ./build MARKETING_VERSION=2.39.104 CURRENT_PROJECT_VERSION=2.39.104 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
 
     - name: Inject localizations and permissions into .app
       run: |
@@ -127,6 +127,7 @@ jobs:
           if [ -d "$SRC/$L.lproj" ]; then
             mkdir -p "$APP_PATH/$L.lproj"
             cp -f "$SRC/$L.lproj/"*.strings "$APP_PATH/$L.lproj/" 2>/dev/null || true
+            plutil -convert binary1 "$APP_PATH/$L.lproj/Localizable.strings" 2>/dev/null || true
           fi
         done
 
@@ -159,8 +160,8 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: build-${{ steps.date.outputs.date }}
-        name: 'LLMFarm playerheart 2.39.103 build ${{ steps.date.outputs.date }}'
-        body: 'LLMFarm playerheart 2.39.103 build ${{ steps.date.outputs.date }}'
+        name: 'LLMFarm playerheart 2.39.104 build ${{ steps.date.outputs.date }}'
+        body: 'LLMFarm playerheart 2.39.104 build ${{ steps.date.outputs.date }}'
         files: LLMFarm.ipa
         draft: false
         prerelease: false
