@@ -25,6 +25,8 @@ struct DetectedModelPreset {
     let mirostat: Int32
     let recommendedContext: Int32
     let kvCacheType: String
+    let supportsThinking: Bool
+    let isVisionModel: Bool
 }
 
 enum ModelPresetDetector {
@@ -37,24 +39,33 @@ enum ModelPresetDetector {
         return physicalGB >= 10.5 ? 8192 : 4096
     }
 
+    static func qwen3PromptFormat(enableThinking: Bool) -> String {
+        if enableThinking {
+            return "\n<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n"
+        } else {
+            return "\n<|im_start|>user\n{{prompt}} /no_think<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        }
+    }
+
     /// Автоматически определяет оптимальные параметры для выбранного файла модели,
-    /// настроенные на максимально точные, связные ответы без выдумывания и зацикливания.
-    static func detect(from fileName: String) -> DetectedModelPreset {
+    /// настроенные на быстрые, точные и связные ответы без выдумывания и зацикливания.
+    static func detect(from fileName: String, enableThinking: Bool = false) -> DetectedModelPreset {
         let lower = fileName.lowercased()
         let deviceCtx = deviceContextLength()
+        let isVL = lower.contains("-vl") || lower.contains("_vl") || lower.contains("llava") || lower.contains("minicpm-v")
 
         if lower.contains("qwen3") || lower.contains("qwen-3") {
             return DetectedModelPreset(
-                familyName: "Qwen 3",
+                familyName: isVL ? "Qwen 3 VL" : "Qwen 3",
                 templateName: "ChatML",
-                promptFormat: "\n<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n",
+                promptFormat: qwen3PromptFormat(enableThinking: enableThinking),
                 reversePrompt: "<|im_end|>",
                 skipTokens: "<|im_start|>",
                 addBosToken: false,
                 addEosToken: false,
                 parseSpecialTokens: true,
-                autoChatTemplate: true,
-                temp: 0.45,
+                autoChatTemplate: !enableThinking ? false : true,
+                temp: enableThinking ? 0.6 : 0.45,
                 topK: 20,
                 topP: 0.85,
                 minP: 0.08,
@@ -62,13 +73,15 @@ enum ModelPresetDetector {
                 repeatLastN: 64,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
-                kvCacheType: "Q8_0"
+                kvCacheType: "Q8_0",
+                supportsThinking: true,
+                isVisionModel: isVL
             )
         }
 
         if lower.contains("qwen2") || lower.contains("qwen-2") || lower.contains("qwen") {
             return DetectedModelPreset(
-                familyName: "Qwen 2.5",
+                familyName: isVL ? "Qwen 2.5 VL" : "Qwen 2.5",
                 templateName: "ChatML",
                 promptFormat: "\n<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n",
                 reversePrompt: "<|im_end|>",
@@ -85,7 +98,9 @@ enum ModelPresetDetector {
                 repeatLastN: 64,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
-                kvCacheType: "Q8_0"
+                kvCacheType: "Q8_0",
+                supportsThinking: false,
+                isVisionModel: isVL
             )
         }
 
@@ -93,13 +108,15 @@ enum ModelPresetDetector {
             return DetectedModelPreset(
                 familyName: "DeepSeek R1",
                 templateName: "ChatML",
-                promptFormat: "<|User|>{{prompt}}<|Assistant|>",
+                promptFormat: enableThinking
+                    ? "<|User|>{{prompt}}<|Assistant|>"
+                    : "<|User|>{{prompt}}<|Assistant|><think>\n</think>\n",
                 reversePrompt: "<|end_of_sentence|>",
                 skipTokens: "<|begin_of_sentence|>",
                 addBosToken: true,
                 addEosToken: false,
                 parseSpecialTokens: true,
-                autoChatTemplate: true,
+                autoChatTemplate: !enableThinking ? false : true,
                 temp: 0.5,
                 topK: 30,
                 topP: 0.9,
@@ -108,7 +125,9 @@ enum ModelPresetDetector {
                 repeatLastN: 64,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
-                kvCacheType: "Q8_0"
+                kvCacheType: "Q8_0",
+                supportsThinking: true,
+                isVisionModel: false
             )
         }
 
@@ -131,13 +150,17 @@ enum ModelPresetDetector {
                 repeatLastN: 64,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
-                kvCacheType: "Q8_0"
+                kvCacheType: "Q8_0",
+                supportsThinking: false,
+                isVisionModel: isVL
             )
         }
 
         if lower.contains("gemma") {
+            let isGemma3 = lower.contains("gemma-3") || lower.contains("gemma3")
+            let isGemma3Vision = isGemma3 && (lower.contains("4b") || lower.contains("12b") || lower.contains("27b") || isVL)
             return DetectedModelPreset(
-                familyName: "Gemma",
+                familyName: isGemma3 ? "Gemma 3" : "Gemma 2",
                 templateName: "Gemma 2",
                 promptFormat: "<start_of_turn>user\n{{prompt}}<end_of_turn>\n<start_of_turn>model\n",
                 reversePrompt: "<end_of_turn>",
@@ -154,13 +177,15 @@ enum ModelPresetDetector {
                 repeatLastN: 64,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
-                kvCacheType: "Q8_0"
+                kvCacheType: "Q8_0",
+                supportsThinking: false,
+                isVisionModel: isGemma3Vision
             )
         }
 
         if lower.contains("phi-3") || lower.contains("phi3") || lower.contains("phi-4") || lower.contains("phi4") {
             return DetectedModelPreset(
-                familyName: "Phi Instruct",
+                familyName: lower.contains("phi-4") || lower.contains("phi4") ? "Phi 4" : "Phi 3.5",
                 templateName: "Custom",
                 promptFormat: "<|user|>\n{{prompt}}<|end|>\n<|assistant|>\n",
                 reversePrompt: "<|end|>",
@@ -177,7 +202,34 @@ enum ModelPresetDetector {
                 repeatLastN: 64,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
-                kvCacheType: "Q8_0"
+                kvCacheType: "Q8_0",
+                supportsThinking: false,
+                isVisionModel: isVL
+            )
+        }
+
+        if lower.contains("smollm") {
+            return DetectedModelPreset(
+                familyName: "SmolLM2",
+                templateName: "ChatML",
+                promptFormat: "\n<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n",
+                reversePrompt: "<|im_end|>",
+                skipTokens: "<|im_start|>",
+                addBosToken: false,
+                addEosToken: false,
+                parseSpecialTokens: true,
+                autoChatTemplate: true,
+                temp: 0.45,
+                topK: 30,
+                topP: 0.85,
+                minP: 0.08,
+                repeatPenalty: 1.08,
+                repeatLastN: 64,
+                mirostat: 0,
+                recommendedContext: deviceCtx,
+                kvCacheType: "Q8_0",
+                supportsThinking: false,
+                isVisionModel: false
             )
         }
 
@@ -203,7 +255,9 @@ enum ModelPresetDetector {
                 repeatLastN: 64,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
-                kvCacheType: "Q8_0"
+                kvCacheType: "Q8_0",
+                supportsThinking: false,
+                isVisionModel: false
             )
         }
 
@@ -225,7 +279,9 @@ enum ModelPresetDetector {
             repeatLastN: 64,
             mirostat: 0,
             recommendedContext: deviceCtx,
-            kvCacheType: "Q8_0"
+            kvCacheType: "Q8_0",
+            supportsThinking: false,
+            isVisionModel: isVL
         )
     }
 }
