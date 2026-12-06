@@ -16,12 +16,7 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         object_setClass(Bundle.main, LocalizationBundle.self)
     }
 
-    override func localizedString(forKey key: String, value: String?, table tableName: String?) -> String {
-        let result = super.localizedString(forKey: key, value: value, table: tableName)
-        if result != key && !result.isEmpty {
-            return result
-        }
-
+    private func resolveTranslation(forKey key: String) -> String? {
         let isRussian = Locale.preferredLanguages.first?.lowercased().hasPrefix("ru") ?? true
         let table = isRussian ? Self.ruTable : Self.enTable
         if let translated = table[key] {
@@ -29,6 +24,27 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         }
         if let enFallback = Self.enTable[key] {
             return enFallback
+        }
+        return nil
+    }
+
+    override func localizedString(forKey key: String, value: String?, table tableName: String?) -> String {
+        let result = super.localizedString(forKey: key, value: value, table: tableName)
+        if result != key && !result.isEmpty {
+            return result
+        }
+        return resolveTranslation(forKey: key) ?? result
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    override func localizedAttributedString(forKey key: String, value: String?, table tableName: String?) -> AttributedString {
+        let result = super.localizedAttributedString(forKey: key, value: value, table: tableName)
+        let plain = String(result.characters)
+        if plain != key && !plain.isEmpty {
+            return result
+        }
+        if let translated = resolveTranslation(forKey: key) {
+            return AttributedString(translated)
         }
         return result
     }
@@ -125,16 +141,16 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "basicSettings.title.placeholder": "Название чата...",
         "basicSettings.settingsTemplate": "Шаблон настроек:",
         "basicSettings.autoPresetStatus": "Определённый тип модели:",
-        "modelSettings.importFromFile": "Импортировать из файла...",
-        "modelSettings.downloadModels": "Скачать модели...",
-        "modelSettings.selectModel": "Выбрать модель...",
-        "modelSettings.selectClipModel": "Выбрать CLIP-модель...",
-        "modelSettings.selectAdapter": "Выбрать LoRA-адаптер...",
-        "modelSettings.availableModels": "Доступные модели",
-        "modelSettings.availableAdapters": "Доступные адаптеры",
-        "modelSettings.scalePlaceholder": "Вес..",
-        "modelSettings.clipToggle": "Зрение (CLIP)",
-        "modelSettings.clipToggle.desc": "Включает поддержку изображений для мультимодальных моделей (Qwen2.5-VL, Gemma 3). Требует выбора дополнительного mmproj-файла.",
+        "modelSettings.importFromFile" = "Импортировать из файла...",
+        "modelSettings.downloadModels" = "Скачать модели...",
+        "modelSettings.selectModel" = "Выбрать модель...",
+        "modelSettings.selectClipModel" = "Выбрать CLIP-модель...",
+        "modelSettings.selectAdapter" = "Выбрать LoRA-адаптер...",
+        "modelSettings.availableModels" = "Доступные модели",
+        "modelSettings.availableAdapters" = "Доступные адаптеры",
+        "modelSettings.scalePlaceholder" = "Вес..",
+        "modelSettings.clipToggle" = "Зрение (CLIP)",
+        "modelSettings.clipToggle.desc" = "Включает поддержку изображений для мультимодальных моделей (Qwen2.5-VL, Gemma 3). Требует выбора дополнительного mmproj-файла.",
         "preset.customManual": "Задать вручную…",
         "preset.threads.auto": "0 — Авто (рекомендуется)",
         "preset.threads.4": "4 потока",
