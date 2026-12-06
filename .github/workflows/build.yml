@@ -1,9 +1,11 @@
 name: Build iOS App
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
