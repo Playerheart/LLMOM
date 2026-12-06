@@ -1,8 +1,8 @@
 /* =========================================================
 LLMFarm — Русская локализация
-========================================================= */
+========================================================= /
 "common.done" = "Готово";
-/* --- Загрузка моделей --- */
+/ --- Загрузка моделей --- /
 "download.status.unknown" = "Неизвестный статус";
 "download.qwen3.title" = "Qwen3 — поддержка модели";
 "download.qwen3.message" = "Для корректной работы рекомендуется 4 ГБ и более свободной памяти.\n\nПродолжить загрузку?";
@@ -16,7 +16,7 @@ LLMFarm — Русская локализация
 "download.error.button.ok" = "ОК";
 "download.error.invalidURL" = "Некорректная ссылка: %@";
 "download.error.corrupted" = "Файл повреждён (размер %lld Б). Ответ сервера: %@";
-/* --- Чат --- */
+/ --- Чат --- /
 "chat.defaultTitle" = "Новый чат";
 "chat.input.placeholder" = "Введите сообщение...";
 "chat.input.defaultPlaceholder" = "Сообщение";
@@ -30,36 +30,61 @@ LLMFarm — Русская локализация
 "chat.clear.message" = "Вся история сообщений в этом чате будет удалена.";
 "chat.rag.toggle" = "Поиск по документам (RAG)";
 "chat.attach.image" = "Прикрепить фото";
-/* --- Выноска RAG в чате --- */
+/ --- Выноска RAG в чате --- /
 "rag.banner.indexing" = "Индексация файла…";
 "rag.banner.noFiles" = "Нет прикреплённых файлов для RAG";
 "rag.banner.filesCount" = "Файлов (%d): %@";
 "rag.banner.addFile" = "Добавить файл";
-/* --- Голосовой помощник --- */
+/ --- Голосовой помощник и TTS --- /
 "voice.error.permissionDenied" = "Нет разрешения на распознавание речи. Включите его в Настройках iOS.";
 "voice.error.micDenied" = "Нет доступа к микрофону. Разрешите доступ в Настройках iOS.";
 "voice.error.unavailable" = "Распознавание речи временно недоступно на этом устройстве.";
 "message.voice.speak" = "Озвучить";
 "message.voice.stop" = "Стоп";
-/* --- Список чатов --- */
+"voice.section.title" = "Озвучивание ответов (TTS)";
+"voice.preset.label" = "Голос озвучивания:";
+"voice.preset.auto" = "Авто (лучший в iOS)";
+"voice.preset.alice" = "Алиса (мягкий женский)";
+"voice.preset.siriFemale" = "Сири / Катя (женский)";
+"voice.preset.milena" = "Милена (классический)";
+"voice.preset.male" = "Дмитрий (мужской)";
+"voice.autoStream.toggle" = "Озвучивать сразу во время ответа";
+"voice.autoStream.desc" = "Автоматически зачитывает предложения вслух по мере генерации ответа, не дожидаясь окончания всего текста.";
+/ --- Список чатов --- /
 "chat.list.title" = "Чаты";
 "chat.list.duplicate" = "Дублировать чат";
 "chat.list.remove" = "Удалить чат";
 "chat.list.startNew" = "Новый чат";
 "chat.list.settings" = "Настройки";
-/* --- Настройки чата --- */
+"chat.list.modelsAndDownloads" = "Модели и загрузки";
+/ --- Настройки чата --- /
 "chatSettings.section.basic" = "Основные";
 "chatSettings.section.model" = "Модель";
 "chatSettings.section.prediction" = "Параметры генерации";
 "chatSettings.section.sampling" = "Сэмплирование";
 "chatSettings.section.other" = "Дополнительно";
+"chatSettings.section.appManage" = "Управление приложением";
 "chatSettings.autoSummary.title" = "Автоматическая конфигурация";
 "chatSettings.autoSummary.preset" = "Профиль модели:";
 "chatSettings.autoSummary.precision" = "Точность ответа:";
 "chatSettings.advanced.open" = "Продвинутые настройки";
 "chatSettings.advanced.back" = "Назад к основным";
 "chatSettings.advanced.backShort" = "Назад";
-/* --- Заголовок настроек --- */
+/ --- Режим рассуждений (<think>) --- /
+"chatSettings.thinking.section" = "Режим рассуждений";
+"chatSettings.thinking.toggle" = "Глубокое мышление (<think>)";
+"chatSettings.thinking.desc" = "Включает внутренний пошаговый анализ перед ответом у моделей Qwen3 и DeepSeek R1. Для быстрых ответов держите выключенным.";
+"chatSettings.thinking.slowWarning" = "Внимание: генерация ответа станет значительно медленнее, так как модель сначала прописывает цепочку рассуждений.";
+/ --- Иконки чата --- /
+"icon.name.chat" = "Диалог";
+"icon.name.processor" = "Процессор";
+"icon.name.ai" = "ИИ / Искры";
+"icon.name.documents" = "Документы";
+"icon.name.code" = "Программирование";
+"icon.name.brain" = "Интеллект";
+"icon.name.voice" = "Голос";
+"icon.name.idea" = "Идея";
+/ --- Заголовок настроек --- /
 "settingsHeader.cancel" = "Отмена";
 "settingsHeader.title.edit" = "Настройки чата";
 "settingsHeader.title.add" = "Новый чат";
@@ -67,18 +92,18 @@ LLMFarm — Русская локализация
 "settingsHeader.add" = "Создать";
 "settingsHeader.modelNotSelected.title" = "Сначала выберите файл модели.";
 "settingsHeader.modelNotSelected.ok" = "ОК";
-/* --- Вкладки продвинутых настроек --- */
+/ --- Вкладки продвинутых настроек --- /
 "chatSettings.tab.basic" = "Движок";
 "chatSettings.tab.prompt" = "Промпт";
 "chatSettings.tab.sampling" = "Сэмплы";
 "chatSettings.tab.rag" = "RAG";
 "chatSettings.tab.docs" = "Файлы";
 "chatSettings.tab.other" = "Прочее";
-/* --- Базовые настройки --- */
+/ --- Базовые настройки --- /
 "basicSettings.title.placeholder" = "Название чата...";
 "basicSettings.settingsTemplate" = "Шаблон настроек:";
 "basicSettings.autoPresetStatus" = "Определённый тип модели:";
-/* --- Выбор модели --- */
+/ --- Выбор модели --- /
 "modelSettings.importFromFile" = "Импортировать из файла...";
 "modelSettings.downloadModels" = "Скачать модели...";
 "modelSettings.selectModel" = "Выбрать модель...";
@@ -88,11 +113,40 @@ LLMFarm — Русская локализация
 "modelSettings.availableAdapters" = "Доступные адаптеры";
 "modelSettings.scalePlaceholder" = "Вес..";
 "modelSettings.clipToggle" = "Зрение (CLIP)";
-/* --- Параметры генерации (Prediction) --- */
+"modelSettings.clipToggle.desc" = "Включает поддержку изображений для мультимодальных моделей (Qwen2.5-VL, Gemma 3). Требует выбора дополнительного mmproj-файла.";
+/ --- Пресеты числовых параметров --- /
+"preset.customManual" = "Задать вручную…";
+"preset.threads.auto" = "0 — Авто (рекомендуется)";
+"preset.threads.4" = "4 потока";
+"preset.threads.6" = "6 потоков (все P-ядра)";
+"preset.threads.8" = "8 потоков";
+"preset.context.2048" = "2048 — Короткие диалоги";
+"preset.context.4096" = "4096 — Стандарт (8 ГБ ОЗУ)";
+"preset.context.8192" = "8192 — Расширенный (12 ГБ ОЗУ)";
+"preset.context.16384" = "16384 — Длинные документы";
+"preset.batch.256" = "256 — Экономия памяти";
+"preset.batch.512" = "512 — Оптимально (рекомендуется)";
+"preset.batch.1024" = "1024 — Быстрое чтение промпта";
+"preset.predict.unlimited" = "0 — Без ограничения";
+"preset.predict.512" = "512 — Краткий ответ";
+"preset.predict.1024" = "1024 — Средний ответ";
+"preset.predict.2048" = "2048 — Подробный ответ";
+"preset.rag.chunk.128" = "128 — Точный поиск (логи, код)";
+"preset.rag.chunk.256" = "256 — Оптимально (рекомендуется)";
+"preset.rag.chunk.512" = "512 — Статьи и заметки";
+"preset.rag.chunk.1024" = "1024 — Книги и длинные абзацы";
+"preset.rag.overlap.50" = "50 — Минимальное перекрытие";
+"preset.rag.overlap.100" = "100 — Оптимально (рекомендуется)";
+"preset.rag.overlap.200" = "200 — Широкий захват контекста";
+"preset.rag.top.2" = "2 — Максимальная скорость";
+"preset.rag.top.3" = "3 — Баланс скорости и точности";
+"preset.rag.top.5" = "5 — Подробный анализ";
+"preset.rag.top.8" = "8 — Глубокий поиск (медленнее)";
+/ --- Параметры генерации (Prediction) --- /
 "prediction.threads" = "Потоки CPU:";
-"prediction.threads.desc" = "Количество потоков процессора. Значение 0 автоматически использует только производительные ядра Apple Silicon.";
+"prediction.threads.desc" = "Количество потоков процессора. Значение 0 автоматически использует только быстрые производительные ядра Apple Silicon.";
 "prediction.metal" = "Ускорение Metal GPU";
-"prediction.metal.desc" = "Выполнение вычислений на графическом процессоре Apple Metal. Максимально ускоряет ответы.";
+"prediction.metal.desc" = "Выполнение вычислений на графическом процессоре Apple Metal. Максимально ускоряет генерацию.";
 "prediction.clipMetal" = "Metal для CLIP";
 "prediction.clipMetal.desc" = "Аппаратное ускорение обработки изображений для мультимодальных моделей.";
 "prediction.flashAttn" = "Flash Attention";
@@ -102,14 +156,14 @@ LLMFarm — Русская локализация
 "prediction.mmap" = "Потоковое чтение (MMap)";
 "prediction.mmap.desc" = "Отображение файла модели в память напрямую с накопителя. Экономит RAM и ускоряет запуск.";
 "prediction.context" = "Длина контекста:";
-"prediction.context.desc" = "Максимальный объём памяти диалога в токенах. Автоматически выставляется 8192 для устройств с 12 ГБ ОЗУ и 4096 для устройств с 8 ГБ и ниже.";
+"prediction.context.desc" = "Объём памяти диалога в токенах. Увеличение позволяет помнить больше текста, но требует больше RAM и замедляет обработку.";
 "prediction.batchSize" = "Размер батча:";
-"prediction.batchSize.desc" = "Количество токенов, обрабатываемых за один проход при чтении промпта или документов. Рекомендуется 512.";
+"prediction.batchSize.desc" = "Количество токенов, обрабатываемых за один шаг при чтении вопроса или документов. Рекомендуется 512.";
 "prediction.predictCount" = "Лимит токенов ответа:";
 "prediction.predictCount.desc" = "Максимальная длина одного ответа. 0 — без искусственного ограничения до заполнения контекста.";
 "prediction.kvCache" = "Точность KV-кэша:";
 "prediction.kvCache.desc" = "Сжатие памяти контекста. Q8_0 сохраняет качество F16, но экономит до 40% оперативной памяти.";
-/* --- Сэмплирование (Sampling) --- */
+/ --- Сэмплирование (Sampling) --- /
 "sampling.mode.temperature" = "Температура";
 "sampling.mode.greedy" = "Строгий (Greedy)";
 "sampling.mode.mirostat" = "Mirostat";
@@ -134,7 +188,7 @@ LLMFarm — Русская локализация
 "sampling.mirostatTau.desc" = "Целевая энтропия текста в режиме Mirostat. По умолчанию 5.0.";
 "sampling.grammar" = "Грамматика (GBNF):";
 "sampling.grammar.desc" = "Строгое ограничение формата ответа по правилам GBNF (например, только валидный JSON).";
-/* --- Промпт (Prompt) --- */
+/ --- Промпт (Prompt) --- /
 "promptSettings.autoTemplate.title" = "Шаблон из метаданных GGUF";
 "promptSettings.autoTemplate.desc" = "Автоматически извлекает встроенный шаблон диалога из самого файла модели GGUF.";
 "promptSettings.autoTemplate.toggle" = "Автоопределение шаблона GGUF";
@@ -151,7 +205,7 @@ LLMFarm — Русская локализация
 "promptSettings.bos.desc" = "Добавлять токен начала последовательности в начало запроса.";
 "promptSettings.eos" = "Добавлять EOS-токен";
 "promptSettings.eos.desc" = "Добавлять токен конца последовательности в конец запроса.";
-/* --- Дополнительные настройки --- */
+/ --- Дополнительные настройки --- /
 "additional.saveAsTemplate" = "Сохранить как шаблон:";
 "additional.saveAsTemplate.desc" = "Сохраняет текущую конфигурацию в список пользовательских шаблонов.";
 "additional.newTemplatePlaceholder" = "Название шаблона...";
@@ -163,20 +217,20 @@ LLMFarm — Русская локализация
 "additional.chatStyle.docc" = "DocC";
 "additional.chatStyle.basic" = "Базовый Markdown";
 "additional.chatStyle.github" = "GitHub";
-/* --- RAG --- */
+/ --- RAG --- /
 "rag.section.settings" = "Настройки поиска по документам (RAG)";
 "rag.chunkSize" = "Размер фрагмента:";
-"rag.chunkSize.desc" = "Размер одного блока текста в токенах при индексации документов (рекомендуется 256–512).";
+"rag.chunkSize.desc" = "Длина одного кусочка текста при нарезке файла. Меньше (128–256) — точнее поиск строк и логов; больше (512–1024) — шире контекст абзаца, но медленнее ответ.";
 "rag.chunkOverlap" = "Перекрытие фрагментов:";
-"rag.chunkOverlap.desc" = "Количество общих токенов между соседними фрагментами для сохранения связности смысла.";
+"rag.chunkOverlap.desc" = "Сколько символов соседние кусочки захлёстывают друг друга, чтобы фраза на стыке не разорвалась пополам.";
 "rag.embeddingModel" = "Модель эмбеддингов:";
-"rag.embeddingModel.desc" = "Локальная нейросеть для смыслового поиска по загруженным файлам.";
+"rag.embeddingModel.desc" = "Локальная мини-нейросеть для смыслового поиска по загруженным файлам. minilm-MultiQA оптимальна для вопросов и ответов.";
 "rag.similarityMetric" = "Метрика сходства:";
-"rag.similarityMetric.desc" = "Математический способ сравнения векторов текста.";
+"rag.similarityMetric.desc" = "Математическая формула сравнения векторов текста. dotproduct работает быстрее и точнее всего.";
 "rag.textSplitter" = "Разбиение текста:";
-"rag.textSplitter.desc" = "Алгоритм нарезки документа на фрагменты. Рекомендуется recursive.";
+"rag.textSplitter.desc" = "Алгоритм нарезки документа. recursive аккуратно делит текст по абзацам и предложениям.";
 "rag.maxAnswers" = "Количество фрагментов:";
-"rag.maxAnswers.desc" = "Сколько наиболее подходящих цитат из документов передавать модели при ответе.";
+"rag.maxAnswers.desc" = "Сколько самых подходящих цитат из файла подмешивать в вопрос. 3 фрагмента — лучший баланс скорости и правдивости ответа.";
 "rag.section.debug" = "Управление индексом";
 "rag.debug.rebuildIndex" = "Пересобрать индекс";
 "rag.debug.loadIndex" = "Загрузить индекс";
@@ -184,14 +238,14 @@ LLMFarm — Русская локализация
 "rag.debug.searchPlaceholder" = "Поисковый запрос";
 "rag.debug.loaded" = "Загружено";
 "rag.debug.sec" = "сек";
-/* --- Документы RAG --- */
+/ --- Документы RAG --- /
 "docs.section.title" = "Документы и логи для RAG";
 "docs.contextMenu.delete" = "Удалить";
 "docs.empty.addFile" = "Добавить документ или лог";
 "docs.import.copying" = "Копирование %@…";
 "docs.import.addingToIndex" = "Индексация %@…";
 "docs.import.done" = "Файл %@ добавлен.";
-/* --- Общие настройки и модели --- */
+/ --- Общие настройки и модели --- /
 "appSettings.title" = "Настройки";
 "appSettings.tab.models" = "Модели";
 "appSettings.tab.download" = "Загрузки";
@@ -206,7 +260,7 @@ LLMFarm — Русская локализация
 "about.credits" = "LLMFarm v%@\nАвтор: Artem Savkin\nРазвитие: Ilnar Nabiullin\n2024–2026";
 "about.section.help" = "Справка";
 "about.link.documentation" = "Документация LLMFarm";
-/* --- Сообщения --- */
+/ --- Сообщения --- */
 "message.sender.you" = "Вы";
 "message.hide" = "Скрыть";
 "message.showText" = "Показать фрагменты";
