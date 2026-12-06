@@ -1,3 +1,4 @@
+```yaml
 name: Build iOS App
 
 on:
@@ -57,7 +58,7 @@ jobs:
     - name: Prepare demo model and stubs
       run: |
         echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M под именем Pythia-00001 ==="
-        curl -L --retry 3 --fail -o "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
+        curl -L --retry 3 --fail -o "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" "[https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true](https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true)"
         ls -lh "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
 
         echo "=== Создаём пустые заглушки для частей 2-4 ==="
@@ -126,9 +127,107 @@ jobs:
 
     - name: Build the app (Unsigned)
       run: |
-        echo "=== Все схемы проекта ==="
-        xcodebuild -list -project LLMFarm.xcodeproj
+        xcodebuild clean build \
+          -project LLMFarm.xcodeproj \
+          -scheme LLMFarm_Release \
+          -configuration Release \
+          -sdk iphoneos \
+          -destination 'generic/platform=iOS' \
+          -derivedDataPath ./build \
+          MARKETING_VERSION=2.39.102 \
+          CURRENT_PROJECT_VERSION=2.39.102 \
+          CODE_SIGN_IDENTITY="" \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGNING_ALLOWED=NO
 
-        SCHEME_NAME=$(xcodebuild -list -project LLMFarm.xcodeproj \vert{} awk '/Schemes:/{flag=1; next} /^$/{flag=0} flag' | grep -i "LLMFarm" | grep -vi "test" | grep -vi "finetune" | head -1 | xargs)
+    - name: Verify Info.plist changes
+      run: |
+        APP_PATH=$(find ./build/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -1)
+        echo "=== .app: $APP_PATH ==="
+        PLIST="$APP_PATH/Info.plist"
+        echo "CFBundleDisplayName:  $(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$PLIST" 2>/dev/null)"
+        echo "CFBundleName:         $(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$PLIST" 2>/dev/null)"
+        echo "CFBundleShortVersion: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null)"
+        echo "CFBundleVersion:      $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST" 2>/dev/null)"
 
-        echo "=== Выбрана схема: $SCHEME_NAME ==="          if [ -z "$
+    - name: Inject localizations into .app
+      run: |
+        APP_PATH=$(find ./build/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -1)
+        if [ -z "$APP_PATH" ]; then
+          echo "ОШИБКА: .app не найден"
+          exit 1
+        fi
+        echo "=== Инжектим .lproj в $APP_PATH ==="
+
+        SRC="LLMFarm/Localization"
+        if [ ! -d "$SRC" ]; then
+          echo "ОШИБКА: папка $SRC не найдена в репозитории"
+          exit 1
+        fi
+
+        for L in en ru; do
+          if [ -d "$SRC/$L.lproj" ]; then
+            mkdir -p "$APP_PATH/$L.lproj"
+            cp -f "$SRC/$L.lproj/"*.strings "$APP_PATH/$L.lproj/" 2>/dev/null || true
+            echo "  → $L.lproj:$(ls -1 "$APP_PATH/$L.lproj" | tr '\n' ' ')"
+          fi
+        done
+
+        PLIST="$APP_PATH/Info.plist"
+
+        /usr/libexec/PlistBuddy -c "Set :CFBundleDevelopmentRegion en" "$PLIST" 2>/dev/null \
+          || /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string en" "$PLIST"
+
+        /usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$PLIST" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:0 string en" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:1 string ru" "$PLIST"
+
+        echo "=== Проверка ==="
+        /usr/libexec/PlistBuddy -c "Print :CFBundleDevelopmentRegion" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Print :CFBundleLocalizations" "$PLIST"
+
+        echo "=== Содержимое .lproj в бандле ==="
+        ls -la "$APP_PATH" | grep lproj || echo "(нет .lproj — что-то не так)"
+
+    - name: Package into IPA
+      run: |
+        mkdir -p Payload
+        find ./build/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 -exec cp -r {} Payload/ \;
+        zip -r LLMFarm.ipa Payload
+        echo "=== Размер .ipa ==="
+        ls -lh LLMFarm.ipa
+
+    - name: Upload IPA (artifact)
+      uses: actions/upload-artifact@v4
+      with:
+        name: LLMFarm-IPA
+        path: LLMFarm.ipa
+
+    - name: Get current date
+      id: date
+      run: echo "date=$(date +'\%Y-\%m-\%d_\%H-\%M')" >> $GITHUB_OUTPUT
+
+    - name: Get llama.cpp version
+      id: llama_version
+      run: |
+        cd llmfarm_core.swift/llama.cpp
+        VERSION=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+        echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+    - name: Get IPA size
+      id: ipa_size
+      run: |
+        SIZE=$(stat -f%z LLMFarm.ipa 2>/dev/null || stat -c%s LLMFarm.ipa)
+        SIZE_MB=$((SIZE / 1024 / 1024))
+        echo "size_mb=$SIZE_MB" >> $GITHUB_OUTPUT
+
+    - name: Create Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: build-${{ steps.date.outputs.date }}
+        name: "LLMFarm playerheart 2.39.102 build ${{ steps.date.outputs.date }}"
+        body: "Автоматическая сборка LLMFarm playerheart 2.39.102 (${{ steps.date.outputs.date }}). Commit: ${{ github.sha }}, llama.cpp: ${{ steps.llama_version.outputs.version }}, размер: ~${{ steps.ipa_size.outputs.size_mb }} МБ. Языки: RU/EN. Демо-модель: Qwen2.5-0.5B-Instruct Q4_K_M."
+        files: LLMFarm.ipa
+        draft: false
+        prerelease: false
