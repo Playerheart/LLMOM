@@ -485,6 +485,32 @@ final class AIChatModel: ObservableObject {
             .joined(separator: " ")
     }
 
+    /// Формирует компактный блок недавних реплик диалога, если KV-кэш модели был сброшен (`nPast == 0`),
+    /// чтобы модель никогда не теряла нить разговора при перезагрузке или смене режима Web/RAG.
+    private func buildFallbackDialogueHistory(excluding currentText: String) -> String {
+        let validMessages = self.messages.filter { msg in
+            (msg.sender == .user || msg.sender == .system)
+            && !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !validMessages.isEmpty else { return "" }
+
+        var tail = Array(validMessages.suffix(7))
+        if let last = tail.last, last.sender == .user,
+           last.text.trimmingCharacters(in: .whitespacesAndNewlines) == currentText.trimmingCharacters(in: .whitespacesAndNewlines) {
+            tail.removeLast()
+        }
+
+        let recentTurns = tail.suffix(6)
+        guard !recentTurns.isEmpty else { return "" }
+
+        let lines = recentTurns.map { msg -> String in
+            let role = (msg.sender == .user) ? "Пользователь" : "Ассистент"
+            let compactText = String(msg.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
+            return "\(role): \(compactText)"
+        }
+        return "История нашего текущего диалога:\n" + lines.joined(separator: "\n")
+    }
+
     public func Send(message in_text: String, append_user_message: Bool = true, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil, useRag: Bool = false, useWebSearch: Bool = false) async {
         self.AI_typing += 1
 
@@ -516,8 +542,8 @@ final class AIChatModel: ObservableObject {
         }
 
         var finalPromptText = in_text
-        var finalAttachment = attachment
-        var finalAttachmentType = attachment_type
+        let finalAttachment = attachment
+        let finalAttachmentType = attachment_type
 
         if useWebSearch {
             self.state = .webSearch
@@ -529,13 +555,18 @@ final class AIChatModel: ObservableObject {
             )
             if webResult.hasResults {
                 finalPromptText = webResult.prompt
-                finalAttachment = webResult.prompt
-                finalAttachmentType = "rag"
+            }
+        }
+
+        if (self.chat?.model?.nPast ?? 0) == 0 {
+            let historyBlock = buildFallbackDialogueHistory(excluding: in_text)
+            if !historyBlock.isEmpty {
+                finalPromptText = "\(historyBlock)\n\n\(finalPromptText)"
             }
         }
 
         if finalAttachment != nil, finalAttachmentType == "rag" {
-            let requestMessage = Message(sender: .user_rag, state: .typed, text: finalPromptText, tok_sec: 0, attachment: finalAttachment, attachment_type: finalAttachmentType)
+            let requestMessage = Message(sender: .user_rag, state: .typed, text: in_text, tok_sec: 0, attachment: finalAttachment, attachment_type: finalAttachmentType)
             self.messages.append(requestMessage)
         }
 
