@@ -110,7 +110,7 @@ enum WebSearchService {
             return ([], effectiveQuery)
         }
 
-        // Нейросетевое семантическое переранжирование: сравниваем исходный вопрос пользователя
+        // Нейросетевое семанческое переранжирование: сравниваем исходный вопрос пользователя
         // с каждым найденным абзацем через MultiQAMiniLMEmbeddings
         let reranked = await neuralRerank(
             userQuestion: trimmed,
@@ -164,8 +164,8 @@ enum WebSearchService {
                 keep = true
             case .adjective:
                 keep = token.first?.isUppercase == true || token.count >= 5
-            case .verb, .participle:
-                // Сохраняем смысловые глаголы действия («построено», «основан», «изобрел»), отсекая «расскажи», «скажи»
+            case .verb:
+                // Сохраняем смысловые глаголы и причастия («построено», «основан», «изобрел»), отсекая «расскажи», «скажи»
                 keep = token.count >= 6
             default:
                 keep = token.first?.isUppercase == true || token.contains("-")
