@@ -19,6 +19,7 @@ final class AIChatModel: ObservableObject {
         case loading
         case ragIndexLoading
         case ragSearch
+        case webSearch
         case completed
     }
 
@@ -64,6 +65,9 @@ final class AIChatModel: ObservableObject {
     @Published var cur_eval_token_num: Int = 0
     @Published var query_tokens_count: Int = 0
 
+    private static let defaultAntiHallucinationSystemPrompt =
+        "Ты точный и честный ИИ-ассистент. Отвечай строго по фактам на языке пользователя. Никогда не выдумывай цитаты, стихи, даты или имена: если точный ответ неизвестен, прямо сообщи об этом."
+
     public init() {
         LocalizationBundle.activate()
         let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
@@ -91,7 +95,7 @@ final class AIChatModel: ObservableObject {
         return false
     }
 
-    private func after_model_load(_ load_result: String, in_text: String, attachment: String? = nil, attachment_type: String? = nil) {
+    private func after_model_load(_ load_result: String, in_text: String, attachment: String? = nil, attachment_type: String? = nil, useWebSearch: Bool = false) {
         self.model_loading = false
         guard load_result == "[Done]", let chatModel = self.chat?.model, chatModel.context != nil else {
             self.finish_load(append_err_msg: true, msg_text: "Load Model Error: \(load_result)")
@@ -100,15 +104,25 @@ final class AIChatModel: ObservableObject {
 
         self.finish_load()
         var system_prompt: String? = nil
-        if !chatModel.contextParams.system_prompt.isEmpty, chatModel.nPast == 0 {
-            system_prompt = chatModel.contextParams.system_prompt + "\n"
+        if chatModel.nPast == 0 {
+            let effectiveSystemPrompt = chatModel.contextParams.system_prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? Self.defaultAntiHallucinationSystemPrompt
+                : chatModel.contextParams.system_prompt
+            system_prompt = effectiveSystemPrompt + "\n"
             if !self.messages.isEmpty {
-                self.messages[self.messages.endIndex - 1].header = chatModel.contextParams.system_prompt
+                self.messages[self.messages.endIndex - 1].header = effectiveSystemPrompt
             }
         }
         chatModel.parse_skip_tokens()
         Task {
-            await self.Send(message: in_text, append_user_message: false, system_prompt: system_prompt, attachment: attachment, attachment_type: attachment_type)
+            await self.Send(
+                message: in_text,
+                append_user_message: false,
+                system_prompt: system_prompt,
+                attachment: attachment,
+                attachment_type: attachment_type,
+                useWebSearch: useWebSearch
+            )
         }
     }
 
@@ -234,7 +248,7 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
-    public func load_model_by_chat_name(_ chat_name: String, in_text: String, attachment: String? = nil, attachment_type: String? = nil) -> Bool? {
+    public func load_model_by_chat_name(_ chat_name: String, in_text: String, attachment: String? = nil, attachment_type: String? = nil, useWebSearch: Bool = false) -> Bool? {
         self.model_loading = true
 
         if self.chat?.model?.contextParams.save_load_state == true {
@@ -246,7 +260,7 @@ final class AIChatModel: ObservableObject {
         }
         self.chat?.model?.modelLoadCompleteCallback = { load_result in
             self.chat?.model?.evalCallback = self.eval_callback
-            self.after_model_load(load_result, in_text: in_text, attachment: attachment, attachment_type: attachment_type)
+            self.after_model_load(load_result, in_text: in_text, attachment: attachment, attachment_type: attachment_type, useWebSearch: useWebSearch)
         }
         self.chat?.loadModel()
 
@@ -432,7 +446,7 @@ final class AIChatModel: ObservableObject {
         ragIndexLoaded = true
     }
 
-    public func GenerateRagLLMQuery(_ inputText: String, _ searchResultsCount: Int, _ ragURL: URL, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil) {
+    public func GenerateRagLLMQuery(_ inputText: String, _ searchResultsCount: Int, _ ragURL: URL, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil, useWebSearch: Bool = false) {
         Task {
             if !self.ragIndexLoaded {
                 await self.LoadRAGIndex(ragURL: ragURL)
@@ -448,12 +462,13 @@ final class AIChatModel: ObservableObject {
                 system_prompt: system_prompt,
                 attachment: results.isEmpty ? attachment : llmPrompt,
                 attachment_type: results.isEmpty ? attachment_type : "rag",
-                useRag: false
+                useRag: false,
+                useWebSearch: useWebSearch
             )
         }
     }
 
-    public func Send(message in_text: String, append_user_message: Bool = true, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil, useRag: Bool = false) async {
+    public func Send(message in_text: String, append_user_message: Bool = true, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil, useRag: Bool = false, useWebSearch: Bool = false) async {
         self.AI_typing += 1
 
         if append_user_message {
@@ -469,7 +484,7 @@ final class AIChatModel: ObservableObject {
 
         if useRag {
             self.state = .ragIndexLoading
-            self.GenerateRagLLMQuery(in_text, self.ragTop, self.ragUrl, system_prompt: system_prompt, attachment: attachment, attachment_type: attachment_type)
+            self.GenerateRagLLMQuery(in_text, self.ragTop, self.ragUrl, system_prompt: system_prompt, attachment: attachment, attachment_type: attachment_type, useWebSearch: useWebSearch)
             return
         }
 
@@ -477,14 +492,28 @@ final class AIChatModel: ObservableObject {
             self.state = .loading
             title_backup = Title
             Title = "loading..."
-            if self.load_model_by_chat_name(self.chat_name, in_text: in_text, attachment: attachment, attachment_type: attachment_type) == nil {
+            if self.load_model_by_chat_name(self.chat_name, in_text: in_text, attachment: attachment, attachment_type: attachment_type, useWebSearch: useWebSearch) == nil {
                 finish_load(append_err_msg: true, msg_text: "Model load error")
             }
             return
         }
 
-        if attachment != nil, attachment_type == "rag" {
-            let requestMessage = Message(sender: .user_rag, state: .typed, text: in_text, tok_sec: 0, attachment: attachment, attachment_type: attachment_type)
+        var finalPromptText = in_text
+        var finalAttachment = attachment
+        var finalAttachmentType = attachment_type
+
+        if useWebSearch {
+            self.state = .webSearch
+            let webResult = await WebSearchService.searchAndBuildPrompt(query: in_text, maxResults: 3)
+            if webResult.hasResults {
+                finalPromptText = webResult.prompt
+                finalAttachment = webResult.prompt
+                finalAttachmentType = "rag"
+            }
+        }
+
+        if finalAttachment != nil, finalAttachmentType == "rag" {
+            let requestMessage = Message(sender: .user_rag, state: .typed, text: finalPromptText, tok_sec: 0, attachment: finalAttachment, attachment_type: finalAttachmentType)
             self.messages.append(requestMessage)
         }
 
@@ -505,14 +534,14 @@ final class AIChatModel: ObservableObject {
         InferenceDiagnosticsManager.shared.beginSession(
             chatName: self.chat_name,
             modelName: self.model_name,
-            promptText: in_text,
+            promptText: finalPromptText,
             systemPrompt: system_prompt,
             contextParams: self.chat?.model?.contextParams,
             sampleParams: self.chat?.model?.sampleParams
         )
-        let img_real_path = get_path_by_short_name(attachment ?? "unknown", dest: "cache/images")
+        let img_real_path = get_path_by_short_name(finalAttachment ?? "unknown", dest: "cache/images")
         self.start_predicting_time = DispatchTime.now()
-        self.chat?.conversation(in_text, { str, time in
+        self.chat?.conversation(finalPromptText, { str, time in
             _ = self.process_predicted_str(str, time, &message)
         }, { _, _ in }, { final_str in
             self.finish_completion(final_str, &message)
