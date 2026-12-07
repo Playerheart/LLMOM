@@ -169,7 +169,10 @@ public struct LLMTextInput: View {
                         Spacer()
 
                         Button {
-                            isImportingRagDoc = true
+                            isAttachmentPopoverPresented = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                                isImportingRagDoc = true
+                            }
                         } label: {
                             Label("rag.banner.addFile", systemImage: "plus.circle.fill")
                                 .font(.caption.weight(.medium))
@@ -254,24 +257,38 @@ public struct LLMTextInput: View {
     }
 
     public var body: some View {
-        VStack(spacing: 4) {
-            activeToolsBanner
+        ZStack {
+            Color.clear
+                .frame(width: 0, height: 0)
+                .fileImporter(
+                    isPresented: $isImportingRagDoc,
+                    allowedContentTypes: ragAllowedContentTypes,
+                    allowsMultipleSelection: false
+                ) { result in
+                    if let url = try? result.get().first {
+                        quickImportRagDocument(from: url)
+                    }
+                }
 
-            HStack(alignment: .bottom, spacing: 8) {
-                selectedImageThumbnail
+            VStack(spacing: 4) {
+                activeToolsBanner
 
-                attachButton
-                    .padding(.bottom, 6)
+                HStack(alignment: .bottom, spacing: 8) {
+                    selectedImageThumbnail
 
-                textInputCapsule
+                    attachButton
+                        .padding(.bottom, 6)
 
-                sendButton
-                    .disabled(disable_send())
-                    .padding(.bottom, 6)
+                    textInputCapsule
+
+                    sendButton
+                        .disabled(disable_send())
+                        .padding(.bottom, 6)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 6)
-            .padding(.bottom, 10)
         }
         .background(.thinMaterial)
         .background {
@@ -294,15 +311,6 @@ public struct LLMTextInput: View {
         .onChange(of: aiChatModel.chat_name) { _ in
             if enableRAG {
                 refreshRagFilesList()
-            }
-        }
-        .fileImporter(
-            isPresented: $isImportingRagDoc,
-            allowedContentTypes: ragAllowedContentTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            if let url = try? result.get().first {
-                quickImportRagDocument(from: url)
             }
         }
     }
