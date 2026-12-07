@@ -21,8 +21,6 @@ private var folderTextMetadata: [[String: String]]?
 var files = Files()
 
 /// Единый список разрешённых UTTypes для выбора документов, логов и исходников в iOS/macOS.
-/// Важно: НЕ включать `.item` и `.data`, так как в iOS UIDocumentPickerViewController
-/// наличие базового `.item` вместе с конкретными типами делает PDF и TXT недоступными (серыми).
 public let ragAllowedContentTypes: [UTType] = {
     var types: [UTType] = [
         .pdf,
@@ -44,8 +42,8 @@ public let ragAllowedContentTypes: [UTType] = {
     return types
 }()
 
-/// Копирует выбранный пользователем файл в песочницу чата и гарантирует расширение,
-/// которое умеет читать SimilaritySearchKit (для `.log` и др. добавляет `.txt`).
+/// Безопасно копирует выбранный пользователем файл (включая iCloud Drive и сторонние провайдеры «Файлов»)
+/// через NSFileCoordinator в песочницу чата.
 public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: String) -> URL? {
     let hasAccess = selectedFile.startAccessingSecurityScopedResource()
     defer {
@@ -69,6 +67,27 @@ public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: Str
     }
 
     let destinationFile = destinationDir.appendingPathComponent(targetName)
+
+    var coordinatedError: NSError?
+    var copiedURL: URL?
+    let coordinator = NSFileCoordinator()
+    coordinator.coordinate(readingItemAt: selectedFile, options: [.withoutChanges], error: &coordinatedError) { actualURL in
+        do {
+            if FileManager.default.fileExists(atPath: destinationFile.path) {
+                try FileManager.default.removeItem(at: destinationFile)
+            }
+            try FileManager.default.copyItem(at: actualURL, to: destinationFile)
+            copiedURL = destinationFile
+        } catch {
+            print("RAG copyDocument coordinated error: \(error.localizedDescription)")
+        }
+    }
+
+    if let result = copiedURL {
+        return result
+    }
+
+    // Прямой fallback, если NSFileCoordinator не потребовался
     do {
         if FileManager.default.fileExists(atPath: destinationFile.path) {
             try FileManager.default.removeItem(at: destinationFile)
@@ -76,7 +95,7 @@ public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: Str
         try FileManager.default.copyItem(at: selectedFile, to: destinationFile)
         return destinationFile
     } catch {
-        print("RAG copyDocument error: \(error.localizedDescription)")
+        print("RAG copyDocument fallback error: \(error.localizedDescription)")
         return nil
     }
 }
