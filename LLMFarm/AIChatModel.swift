@@ -433,7 +433,7 @@ final class AIChatModel: ObservableObject {
         }
     }
 
-    public func finish_completion(_ final_str: String, _ message: inout Message) {
+    public func finish_completion(_ final_str: String, _ message: inout Message, sourcesFooter: String = "") {
         self.cur_t_name = ""
         self.load_progress = 0
         self.AI_typing = 0
@@ -443,13 +443,17 @@ final class AIChatModel: ObservableObject {
             if !self.answerStarted && !self.thinkBuffer.isEmpty && !self.isThinking {
                 message.text += self.thinkBuffer
             }
+            let pureAnswerForMemory = message.text
+            if !sourcesFooter.isEmpty && !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                message.text = message.text.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + sourcesFooter
+            }
             message.tok_sec = self.tok_sec != 0 ? self.tok_sec : Double(self.numberOfTokens) / self.total_sec
             message.state = .predicted(totalSecond: self.total_sec)
             update_last_message(&message, force: true)
-            if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: message.text)
+            if !pureAnswerForMemory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: pureAnswerForMemory)
             }
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: true)
+            VoiceAssistantManager.shared.appendStreamingText(pureAnswerForMemory, messageID: message.id, isFinal: true)
         }
         self.predicting = false
         self.numberOfTokens = 0
@@ -471,7 +475,7 @@ final class AIChatModel: ObservableObject {
         ragIndexLoaded = true
     }
 
-    // MARK: - Нативная сборка контекста (без дублирования KV-кэша и без отказов при неполном поиске)
+    // MARK: - Сборка контекста и нейросетевого поиска
 
     private func trimToSentenceBoundary(_ text: String, maxChars: Int) -> String {
         guard text.count > maxChars else { return text }
@@ -483,7 +487,35 @@ final class AIChatModel: ObservableObject {
         return slice + "…"
     }
 
-    public func Send(message in_text: String, append_user_message: Bool = true, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil, useRag: Bool = false, useWebSearch: Bool = false) async {
+    private func buildSourcesFooter(query: String, snippets: [WebSearchSnippet]) -> String {
+        guard !snippets.isEmpty else { return "" }
+        var seenURLs: Set<String> = []
+        var links: [String] = []
+        for item in snippets {
+            let key = item.url.isEmpty ? item.title : item.url
+            if seenURLs.contains(key) { continue }
+            seenURLs.insert(key)
+            let safeTitle = item.title
+                .replacingOccurrences(of: "[", with: "(")
+                .replacingOccurrences(of: "]", with: ")")
+            if !item.url.isEmpty {
+                links.append("[\(safeTitle) — \(item.source)](\(item.url))")
+            } else {
+                links.append("\(safeTitle) (\(item.source))")
+            }
+        }
+        return "*🔍 Поиск: «\(query)» • Источники: \(links.joined(separator: " · "))*"
+    }
+
+    public func Send(
+        message in_text: String,
+        append_user_message: Bool = true,
+        system_prompt: String? = nil,
+        attachment: String? = nil,
+        attachment_type: String? = nil,
+        useRag: Bool = false,
+        useWebSearch: Bool = false
+    ) async {
         self.AI_typing += 1
 
         if append_user_message {
@@ -516,12 +548,12 @@ final class AIChatModel: ObservableObject {
         }
 
         let ctxTokens = Int(self.chat?.model?.contextParams.context ?? 4096)
-        let externalSourcesBudgetChars = max(1400, Int(Double(ctxTokens) * 2.5 * 0.45))
+        let externalSourcesBudgetChars = max(1400, Int(Double(ctxTokens) * 2.5 * 0.40))
 
         var ragChunks: [String] = []
         var webSnippets: [WebSearchSnippet] = []
+        var sourcesFooter = ""
 
-        // 1. Локальный поиск по документам (RAG)
         if useRag {
             if !self.ragIndexLoaded {
                 self.state = .ragIndexLoading
@@ -539,8 +571,7 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        // 2. Поиск в интернете (WebSearch)
-        if useWebSearch {
+        if useWebSearch && WebSearchService.shouldSearchWeb(for: in_text) {
             self.state = .webSearch
             let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: in_text)
             let searchOutcome = await WebSearchService.searchSnippets(
@@ -549,17 +580,14 @@ final class AIChatModel: ObservableObject {
                 maxResults: 3
             )
             webSnippets = searchOutcome.snippets
+            sourcesFooter = buildSourcesFooter(query: searchOutcome.effectiveQuery, snippets: webSnippets)
         }
 
-        // 3. Восстанавливаем историю из памяти ТОЛЬКО при холодном старте (nPast == 0),
-        // когда KV-кэш ещё пуст. В активной сессии llama.cpp уже держит диалог в KV-кэше!
         let nPast = self.chat?.model?.nPast ?? 0
         let coldStartHistory = (nPast == 0)
             ? ChatMemoryManager.shared.buildColdStartDialogueBlock(for: self.chat_name, excluding: in_text)
             : ""
 
-        // 4. Сборка чистого промпта: внешние материалы выступают как дополнительная справка,
-        // а не как жёсткий ограничитель собственных знаний модели.
         var referenceBlocks: [String] = []
         if !ragChunks.isEmpty {
             referenceBlocks.append("Фрагменты из прикреплённых файлов:\n" + ragChunks.joined(separator: "\n\n"))
@@ -568,7 +596,7 @@ final class AIChatModel: ObservableObject {
             let webFormatted = webSnippets.enumerated().map { idx, item in
                 "[\(idx + 1)] \(item.title) (\(item.source))\n\(item.snippet)"
             }.joined(separator: "\n\n")
-            referenceBlocks.append("Справка из интернета:\n" + webFormatted)
+            referenceBlocks.append("Проверенные факты из сети:\n" + webFormatted)
         }
 
         let trimmedReferences = trimToSentenceBoundary(
@@ -582,7 +610,7 @@ final class AIChatModel: ObservableObject {
         }
         if !trimmedReferences.isEmpty {
             promptParts.append("""
-            Дополнительные материалы для справки (используй точные факты и даты из них, если они относятся к вопросу; если в справке нет нужных сведений, отвечай на основе своих знаний и контекста диалога):
+            Справочные данные для ответа (опирайся на точные даты, цифры и факты из этой справки; если в ней нет части деталей, органично дополни ответ из своих знаний):
             \(trimmedReferences)
             """)
         }
@@ -623,12 +651,13 @@ final class AIChatModel: ObservableObject {
             contextParams: self.chat?.model?.contextParams,
             sampleParams: self.chat?.model?.sampleParams
         )
+
         let img_real_path = get_path_by_short_name(attachment ?? "unknown", dest: "cache/images")
         self.start_predicting_time = DispatchTime.now()
         self.chat?.conversation(finalPromptText, { str, time in
             _ = self.process_predicted_str(str, time, &message)
         }, { _, _ in }, { final_str in
-            self.finish_completion(final_str, &message)
+            self.finish_completion(final_str, &message, sourcesFooter: sourcesFooter)
         }, system_prompt: system_prompt, img_path: img_real_path)
     }
 }
