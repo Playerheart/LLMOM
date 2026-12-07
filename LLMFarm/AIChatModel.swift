@@ -38,6 +38,7 @@ final class AIChatModel: ObservableObject {
     private var state_dump_path: String = ""
     private var title_backup = ""
     private var messages_lock = NSLock()
+    private var lastContextModeSignature: String = "offline"
 
     public var ragUrl: URL
     private var ragTop: Int = 3
@@ -95,7 +96,14 @@ final class AIChatModel: ObservableObject {
         return false
     }
 
-    private func after_model_load(_ load_result: String, in_text: String, attachment: String? = nil, attachment_type: String? = nil, useWebSearch: Bool = false) {
+    private func after_model_load(
+        _ load_result: String,
+        in_text: String,
+        attachment: String? = nil,
+        attachment_type: String? = nil,
+        useRag: Bool = false,
+        useWebSearch: Bool = false
+    ) {
         self.model_loading = false
         guard load_result == "[Done]", let chatModel = self.chat?.model, chatModel.context != nil else {
             self.finish_load(append_err_msg: true, msg_text: "Load Model Error: \(load_result)")
@@ -118,6 +126,7 @@ final class AIChatModel: ObservableObject {
                 system_prompt: system_prompt,
                 attachment: attachment,
                 attachment_type: attachment_type,
+                useRag: useRag,
                 useWebSearch: useWebSearch
             )
         }
@@ -152,9 +161,11 @@ final class AIChatModel: ObservableObject {
             self.messages = []
         }
         messages_lock.unlock()
+        ChatMemoryManager.shared.syncFromMessagesIfNeeded(chatName: self.chat_name, messages: self.messages)
         self.state_dump_path = get_state_path_by_chat_name(chat_name) ?? ""
         ResetRAGUrl()
         self.ragIndexLoaded = false
+        self.lastContextModeSignature = "offline"
         self.AI_typing = -Int.random(in: 0..<100000)
     }
 
@@ -163,7 +174,6 @@ final class AIChatModel: ObservableObject {
         chat_config["mlock"] = false as AnyObject
         #endif
 
-        // Исключаем двойное оборачивание промпта (ручной prompt_format + auto_chat_template)
         let fmt = (chat_config["prompt_format"] as? String) ?? ""
         let trimmedFmt = fmt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedFmt.isEmpty && trimmedFmt != "{{prompt}}" {
@@ -245,7 +255,14 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
-    public func load_model_by_chat_name(_ chat_name: String, in_text: String, attachment: String? = nil, attachment_type: String? = nil, useWebSearch: Bool = false) -> Bool? {
+    public func load_model_by_chat_name(
+        _ chat_name: String,
+        in_text: String,
+        attachment: String? = nil,
+        attachment_type: String? = nil,
+        useRag: Bool = false,
+        useWebSearch: Bool = false
+    ) -> Bool? {
         self.model_loading = true
 
         if self.chat?.model?.contextParams.save_load_state == true {
@@ -257,7 +274,14 @@ final class AIChatModel: ObservableObject {
         }
         self.chat?.model?.modelLoadCompleteCallback = { load_result in
             self.chat?.model?.evalCallback = self.eval_callback
-            self.after_model_load(load_result, in_text: in_text, attachment: attachment, attachment_type: attachment_type, useWebSearch: useWebSearch)
+            self.after_model_load(
+                load_result,
+                in_text: in_text,
+                attachment: attachment,
+                attachment_type: attachment_type,
+                useRag: useRag,
+                useWebSearch: useWebSearch
+            )
         }
         self.chat?.loadModel()
 
@@ -303,6 +327,9 @@ final class AIChatModel: ObservableObject {
                 messages[messages.endIndex - 1].state = .error
             }
             messages_lock.unlock()
+            if !last_message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: last_message.text)
+            }
             VoiceAssistantManager.shared.appendStreamingText(last_message.text, messageID: last_message.id, isFinal: true)
         }
         self.predicting = false
@@ -421,6 +448,9 @@ final class AIChatModel: ObservableObject {
             message.tok_sec = self.tok_sec != 0 ? self.tok_sec : Double(self.numberOfTokens) / self.total_sec
             message.state = .predicted(totalSecond: self.total_sec)
             update_last_message(&message, force: true)
+            if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: message.text)
+            }
             VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: true)
         }
         self.predicting = false
@@ -443,72 +473,39 @@ final class AIChatModel: ObservableObject {
         ragIndexLoaded = true
     }
 
-    public func GenerateRagLLMQuery(_ inputText: String, _ searchResultsCount: Int, _ ragURL: URL, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil, useWebSearch: Bool = false) {
-        Task {
-            if !self.ragIndexLoaded {
-                await self.LoadRAGIndex(ragURL: ragURL)
-            }
-            self.state = .ragSearch
-            let results = await searchIndexWithQuery(query: inputText, top: searchResultsCount) ?? []
-            let llmPrompt = results.isEmpty
-                ? inputText
-                : SimilarityIndex.exportLLMPrompt(query: inputText, results: results)
-            await self.Send(
-                message: llmPrompt,
-                append_user_message: false,
-                system_prompt: system_prompt,
-                attachment: results.isEmpty ? attachment : llmPrompt,
-                attachment_type: results.isEmpty ? attachment_type : "rag",
-                useRag: false,
-                useWebSearch: useWebSearch
-            )
-        }
+    // MARK: - Intent-роутинг и единый агрегатор источников (Память + RAG + Web)
+
+    /// Определяет, является ли сообщение разговорной/аналитической обработкой уже сказанного
+    /// (перевод, пересказ, объяснение смысла, сокращение), для которой не нужен новый поиск в сети/RAG.
+    private func isConversationalFollowUpOnly(_ query: String) -> Bool {
+        let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard lower.count <= 140 else { return false }
+
+        let analyticalMarkers = [
+            "смысл", "объясни", "переведи", "сократи", "перепиши", "подытожь", "резюме",
+            "что ты думаешь", "оцени", "проанализируй", "разбери", "эти строки", "этот текст",
+            "об этом", "почему так", "проще", "своими словами",
+            "explain", "translate", "summarize", "rewrite", "shorter", "what do you think", "these lines"
+        ]
+        let externalLookupMarkers = [
+            "найди", "поищи", "загугли", "в интернете", "в файле", "в документе",
+            "пришли", "цитат", "дата", "когда", "кто написал", "источник", "ссылк",
+            "search", "find", "lookup", "source", "quote", "when", "who wrote"
+        ]
+
+        let hasAnalytical = analyticalMarkers.contains { lower.contains($0) }
+        let hasLookup = externalLookupMarkers.contains { lower.contains($0) }
+        return hasAnalytical && !hasLookup
     }
 
-    /// Собирает краткий контекст из последних 3–4 реплик диалога (исключая текущее сообщение),
-    /// чтобы поисковик понимал отсылки вроде «Лисица» или «первый вариант».
-    private func recentDialogueSnippet(excluding currentText: String) -> String {
-        let validMessages = self.messages.filter { msg in
-            (msg.sender == .user || msg.sender == .system)
-            && !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func trimToSentenceBoundary(_ text: String, maxChars: Int) -> String {
+        guard text.count > maxChars else { return text }
+        let slice = String(text.prefix(maxChars))
+        if let lastDot = slice.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" || $0 == "\n" }),
+           slice.distance(from: slice.startIndex, to: lastDot) > maxChars / 2 {
+            return String(slice[...lastDot])
         }
-        guard !validMessages.isEmpty else { return "" }
-
-        var tail = Array(validMessages.suffix(5))
-        if let last = tail.last, last.sender == .user,
-           last.text.trimmingCharacters(in: .whitespacesAndNewlines) == currentText.trimmingCharacters(in: .whitespacesAndNewlines) {
-            tail.removeLast()
-        }
-
-        return tail.suffix(4)
-            .map { String($0.text.prefix(240)) }
-            .joined(separator: " ")
-    }
-
-    /// Формирует компактный блок недавних реплик диалога, если KV-кэш модели был сброшен (`nPast == 0`),
-    /// чтобы модель никогда не теряла нить разговора при перезагрузке или смене режима Web/RAG.
-    private func buildFallbackDialogueHistory(excluding currentText: String) -> String {
-        let validMessages = self.messages.filter { msg in
-            (msg.sender == .user || msg.sender == .system)
-            && !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard !validMessages.isEmpty else { return "" }
-
-        var tail = Array(validMessages.suffix(7))
-        if let last = tail.last, last.sender == .user,
-           last.text.trimmingCharacters(in: .whitespacesAndNewlines) == currentText.trimmingCharacters(in: .whitespacesAndNewlines) {
-            tail.removeLast()
-        }
-
-        let recentTurns = tail.suffix(6)
-        guard !recentTurns.isEmpty else { return "" }
-
-        let lines = recentTurns.map { msg -> String in
-            let role = (msg.sender == .user) ? "Пользователь" : "Ассистент"
-            let compactText = String(msg.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
-            return "\(role): \(compactText)"
-        }
-        return "История нашего текущего диалога:\n" + lines.joined(separator: "\n")
+        return slice + "…"
     }
 
     public func Send(message in_text: String, append_user_message: Bool = true, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil, useRag: Bool = false, useWebSearch: Bool = false) async {
@@ -517,6 +514,7 @@ final class AIChatModel: ObservableObject {
         if append_user_message {
             let requestMessage = Message(sender: .user, state: .typed, text: in_text, tok_sec: 0, attachment: attachment, attachment_type: attachment_type)
             self.messages.append(requestMessage)
+            ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
         }
 
         if self.chat == nil {
@@ -525,48 +523,118 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        if useRag {
-            self.state = .ragIndexLoading
-            self.GenerateRagLLMQuery(in_text, self.ragTop, self.ragUrl, system_prompt: system_prompt, attachment: attachment, attachment_type: attachment_type, useWebSearch: useWebSearch)
-            return
-        }
-
         if self.chat?.model?.context == nil {
             self.state = .loading
             title_backup = Title
             Title = "loading..."
-            if self.load_model_by_chat_name(self.chat_name, in_text: in_text, attachment: attachment, attachment_type: attachment_type, useWebSearch: useWebSearch) == nil {
+            if self.load_model_by_chat_name(
+                self.chat_name,
+                in_text: in_text,
+                attachment: attachment,
+                attachment_type: attachment_type,
+                useRag: useRag,
+                useWebSearch: useWebSearch
+            ) == nil {
                 finish_load(append_err_msg: true, msg_text: "Model load error")
             }
             return
         }
 
-        var finalPromptText = in_text
-        let finalAttachment = attachment
-        let finalAttachmentType = attachment_type
+        // Динамический бюджет символов под окно контекста устройства (~1 токен ≈ 2.6 символа для кириллицы)
+        let ctxTokens = Int(self.chat?.model?.contextParams.context ?? 4096)
+        let totalPromptBudgetChars = max(2400, Int(Double(ctxTokens) * 2.6 * 0.65))
+        let memoryBudgetChars = Int(Double(totalPromptBudgetChars) * 0.32)
+        let externalSourcesBudgetChars = Int(Double(totalPromptBudgetChars) * 0.52)
 
-        if useWebSearch {
+        let skipExternalLookup = isConversationalFollowUpOnly(in_text)
+        var ragChunks: [String] = []
+        var webSnippets: [WebSearchSnippet] = []
+        var webQueryUsed = ""
+
+        // 1. Локальный поиск по документам (RAG)
+        if useRag && !skipExternalLookup {
+            if !self.ragIndexLoaded {
+                self.state = .ragIndexLoading
+                await self.LoadRAGIndex(ragURL: self.ragUrl)
+            }
+            self.state = .ragSearch
+            let results = await searchIndexWithQuery(query: in_text, top: self.ragTop) ?? []
+            let relevantRag = results.filter { $0.score > 0.12 }
+            for (idx, item) in relevantRag.enumerated() {
+                let sourceName = item.metadata["source"] ?? "Документ"
+                let cleanChunk = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanChunk.isEmpty {
+                    ragChunks.append("[Файл \(idx + 1): \(sourceName)]\n\(cleanChunk)")
+                }
+            }
+        }
+
+        // 2. Поиск в интернете (WebSearch)
+        if useWebSearch && !skipExternalLookup {
             self.state = .webSearch
-            let dialogueCtx = recentDialogueSnippet(excluding: in_text)
-            let webResult = await WebSearchService.searchAndBuildPrompt(
+            let memoryCtx = ChatMemoryManager.shared.recentContextKeywords(for: self.chat_name, excluding: in_text)
+            let searchOutcome = await WebSearchService.searchSnippets(
                 query: in_text,
-                recentDialogueContext: dialogueCtx,
+                recentDialogueContext: memoryCtx,
                 maxResults: 3
             )
-            if webResult.hasResults {
-                finalPromptText = webResult.prompt
-            }
+            webSnippets = searchOutcome.snippets
+            webQueryUsed = searchOutcome.effectiveQuery
         }
 
-        if (self.chat?.model?.nPast ?? 0) == 0 {
-            let historyBlock = buildFallbackDialogueHistory(excluding: in_text)
-            if !historyBlock.isEmpty {
-                finalPromptText = "\(historyBlock)\n\n\(finalPromptText)"
-            }
+        // 3. Проверка режима и извлечение початовой памяти из ChatMemoryManager
+        let modeSignature = "\(useRag ? "rag1" : "rag0")_\(useWebSearch ? "web1" : "web0")"
+        let modeChanged = (modeSignature != lastContextModeSignature)
+        lastContextModeSignature = modeSignature
+
+        let nPast = self.chat?.model?.nPast ?? 0
+        let needFullDialogueInPrompt = (nPast == 0) || modeChanged || !ragChunks.isEmpty || !webSnippets.isEmpty
+        let memoryBlock = ChatMemoryManager.shared.buildPromptMemoryBlock(
+            for: self.chat_name,
+            excluding: in_text,
+            includeFullRecentTurns: needFullDialogueInPrompt,
+            maxChars: memoryBudgetChars
+        )
+
+        // 4. Единый плоский агрегатор источников: Память -> Файлы (RAG) -> Интернет (Web)
+        var sourceSections: [String] = []
+        if !ragChunks.isEmpty {
+            sourceSections.append("Фрагменты из прикреплённых файлов пользователя:\n" + ragChunks.joined(separator: "\n\n"))
+        }
+        if !webSnippets.isEmpty {
+            let webFormatted = webSnippets.enumerated().map { idx, item in
+                "[\(idx + 1)] \(item.title) (\(item.source))\nURL: \(item.url)\n\(item.snippet)"
+            }.joined(separator: "\n\n---\n\n")
+            sourceSections.append("Материалы из интернета (запрос: «\(webQueryUsed)»):\n" + webFormatted)
         }
 
-        if finalAttachment != nil, finalAttachmentType == "rag" {
-            let requestMessage = Message(sender: .user_rag, state: .typed, text: in_text, tok_sec: 0, attachment: finalAttachment, attachment_type: finalAttachmentType)
+        let trimmedExternal = trimToSentenceBoundary(
+            sourceSections.joined(separator: "\n\n====================\n\n"),
+            maxChars: externalSourcesBudgetChars
+        )
+
+        var finalPromptText = in_text
+        if !trimmedExternal.isEmpty {
+            finalPromptText = """
+            Используй контекст текущего чата и приведённые ниже проверенные источники.
+            Приоритет источников: 1) прикреплённые файлы пользователя; 2) материалы из интернета; 3) история чата.
+            Правила: опирайся строго на факты и цитаты из источников, не выдумывай отсутствующие строки или даты, отвечай на языке пользователя.
+
+            \(memoryBlock.isEmpty ? "" : "\(memoryBlock)\n\n")\(trimmedExternal)
+
+            Запрос пользователя: \(in_text)
+            """
+        } else if !memoryBlock.isEmpty && (nPast == 0 || modeChanged) {
+            finalPromptText = """
+            \(memoryBlock)
+
+            Запрос пользователя: \(in_text)
+            """
+        }
+
+        if !ragChunks.isEmpty {
+            let ragPreview = ragChunks.joined(separator: "\n\n---\n\n")
+            let requestMessage = Message(sender: .user_rag, state: .typed, text: in_text, tok_sec: 0, attachment: ragPreview, attachment_type: "rag")
             self.messages.append(requestMessage)
         }
 
@@ -592,7 +660,7 @@ final class AIChatModel: ObservableObject {
             contextParams: self.chat?.model?.contextParams,
             sampleParams: self.chat?.model?.sampleParams
         )
-        let img_real_path = get_path_by_short_name(finalAttachment ?? "unknown", dest: "cache/images")
+        let img_real_path = get_path_by_short_name(attachment ?? "unknown", dest: "cache/images")
         self.start_predicting_time = DispatchTime.now()
         self.chat?.conversation(finalPromptText, { str, time in
             _ = self.process_predicted_str(str, time, &message)
