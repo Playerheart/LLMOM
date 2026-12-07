@@ -557,7 +557,8 @@ struct InferenceDiagnosticSession: Identifiable, Codable {
     let systemPrompt: String
     let promptFormat: String
     let reversePrompts: [String]
-    let skipTokens: [String]
+    let skipTokens: String
+    let skipTokenIDs: [Int32]
     let addBosToken: Bool
     let addEosToken: Bool
     let parseSpecialTokens: Bool
@@ -618,6 +619,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
         let cfgTemplateName = (cfg["model_settings_template"] as? String) ?? ""
         let cfgEnableThinking = (cfg["enable_thinking"] as? Bool) ?? false
         let cfgKvCacheType = (cfg["kv_cache_type"] as? String) ?? "Q8_0"
+        let cfgSkipTokens = (cfg["skip_tokens"] as? String) ?? ""
 
         let session = InferenceDiagnosticSession(
             id: UUID(),
@@ -629,7 +631,8 @@ final class InferenceDiagnosticsManager: ObservableObject {
             systemPrompt: systemPrompt ?? contextParams?.system_prompt ?? "",
             promptFormat: cfgPromptFormat,
             reversePrompts: contextParams?.reverse_prompt ?? [],
-            skipTokens: contextParams?.skip_tokens ?? [],
+            skipTokens: cfgSkipTokens,
+            skipTokenIDs: contextParams?.skip_tokens ?? [],
             addBosToken: contextParams?.add_bos_token ?? true,
             addEosToken: contextParams?.add_eos_token ?? false,
             parseSpecialTokens: contextParams?.parse_special_tokens ?? true,
