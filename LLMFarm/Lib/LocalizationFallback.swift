@@ -618,6 +618,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
         let rawAutoChatTemplate = (cfg["auto_chat_template"] as? Bool) ?? true
         let cfgAutoChatTemplate = (trimmedFmt.isEmpty || trimmedFmt == "{{prompt}}") ? rawAutoChatTemplate : false
         let cfgBatchSize = (cfg["n_batch"] as? Int32) ?? Int32((cfg["n_batch"] as? Int) ?? 0)
+        let skipTokensList = contextParams?.skip_tokens.map { String($0) } ?? []
 
         let session = InferenceDiagnosticSession(
             id: UUID(),
@@ -628,7 +629,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
             systemPrompt: systemPrompt ?? contextParams?.system_prompt ?? "",
             promptFormat: cfgPromptFormat,
             reversePrompts: contextParams?.reverse_prompt ?? [],
-            skipTokens: contextParams?.skip_tokens ?? [],
+            skipTokens: skipTokensList,
             addBosToken: contextParams?.add_bos_token ?? true,
             addEosToken: contextParams?.add_eos_token ?? false,
             parseSpecialTokens: contextParams?.parse_special_tokens ?? true,
