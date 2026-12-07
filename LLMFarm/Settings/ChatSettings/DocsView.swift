@@ -88,6 +88,45 @@ struct DocsView: View {
         }
     }
 
+    private func handlePickedFiles(_ selectedFiles: [URL]) {
+        guard !selectedFiles.isEmpty else { return }
+        Task {
+            isIndexUpdatePopoverPresented = true
+            for selectedFile in selectedFiles {
+                importStatus = String(
+                    format: NSLocalizedString("docs.import.copying", comment: ""),
+                    selectedFile.lastPathComponent
+                )
+
+                guard let localSandboxURL = copyDocumentForRAG(from: selectedFile, toRelativeDir: dir) else {
+                    continue
+                }
+
+                addButtonIcon = "checkmark.circle.fill"
+                delayIconChange()
+                importStatus = String(
+                    format: NSLocalizedString("docs.import.addingToIndex", comment: ""),
+                    localSandboxURL.lastPathComponent
+                )
+                docsPreviews = getFileListByExts(dir: dir, exts: targetExts) ?? []
+                await addFileToIndex(
+                    fileURL: localSandboxURL,
+                    ragURL: ragUrl,
+                    currentModel: currentModel,
+                    comparisonAlgorithm: comparisonAlgorithm,
+                    chunkMethod: chunkMethod,
+                    customChunkSize: chunkSize,
+                    customChunkOverlap: chunkOverlap
+                )
+                importStatus = String(
+                    format: NSLocalizedString("docs.import.done", comment: ""),
+                    localSandboxURL.lastPathComponent
+                )
+            }
+            isIndexUpdatePopoverPresented = false
+        }
+    }
+
     var body: some View {
         GroupBox(label: Text("docs.section.title").lineLimit(2)) {
             VStack(spacing: 12) {
@@ -161,52 +200,30 @@ struct DocsView: View {
             .onAppear {
                 docsPreviews = getFileListByExts(dir: dir, exts: targetExts) ?? []
             }
+#if os(iOS)
+            .sheet(isPresented: $isImporting) {
+                RAGDocumentPickerView(
+                    onPickURLs: { urls in
+                        isImporting = false
+                        handlePickedFiles(urls)
+                    },
+                    onCancel: {
+                        isImporting = false
+                    }
+                )
+                .ignoresSafeArea()
+            }
+#else
             .fileImporter(
                 isPresented: $isImporting,
                 allowedContentTypes: ragAllowedContentTypes,
-                allowsMultipleSelection: false
+                allowsMultipleSelection: true
             ) { result in
-                Task {
-                    do {
-                        guard let selectedFile: URL = try result.get().first else { return }
-                        isIndexUpdatePopoverPresented = true
-                        importStatus = String(
-                            format: NSLocalizedString("docs.import.copying", comment: ""),
-                            selectedFile.lastPathComponent
-                        )
-
-                        guard let localSandboxURL = copyDocumentForRAG(from: selectedFile, toRelativeDir: dir) else {
-                            isIndexUpdatePopoverPresented = false
-                            return
-                        }
-
-                        addButtonIcon = "checkmark.circle.fill"
-                        delayIconChange()
-                        importStatus = String(
-                            format: NSLocalizedString("docs.import.addingToIndex", comment: ""),
-                            localSandboxURL.lastPathComponent
-                        )
-                        docsPreviews = getFileListByExts(dir: dir, exts: targetExts) ?? []
-                        await addFileToIndex(
-                            fileURL: localSandboxURL,
-                            ragURL: ragUrl,
-                            currentModel: currentModel,
-                            comparisonAlgorithm: comparisonAlgorithm,
-                            chunkMethod: chunkMethod,
-                            customChunkSize: chunkSize,
-                            customChunkOverlap: chunkOverlap
-                        )
-                        importStatus = String(
-                            format: NSLocalizedString("docs.import.done", comment: ""),
-                            localSandboxURL.lastPathComponent
-                        )
-                        isIndexUpdatePopoverPresented = false
-                    } catch {
-                        isIndexUpdatePopoverPresented = false
-                        print("Unable to read file contents: \(error.localizedDescription)")
-                    }
+                if case .success(let urls) = result {
+                    handlePickedFiles(urls)
                 }
             }
+#endif
         }
         .padding(.bottom, 12)
         .sheet(isPresented: $isIndexUpdatePopoverPresented) {
