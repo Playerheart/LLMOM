@@ -32,6 +32,8 @@
 "chat.clear.button.clear" = "Очистить";
 "chat.clear.message" = "Вся история сообщений в этом чате будет удалена.";
 "chat.rag.toggle" = "Поиск по документам (RAG)";
+"chat.webSearch.toggle" = "Поиск в сети (Web)";
+"chat.webSearch.active" = "Поиск в интернете включён";
 "chat.attach.image" = "Прикрепить фото";
 
 /* --- Выноска RAG в чате --- */
