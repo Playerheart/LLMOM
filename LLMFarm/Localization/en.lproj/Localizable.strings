@@ -32,6 +32,8 @@
 "chat.clear.button.clear" = "Clear";
 "chat.clear.message" = "The message history will be cleared.";
 "chat.rag.toggle" = "Document Search (RAG)";
+"chat.webSearch.toggle" = "Web Search";
+"chat.webSearch.active" = "Web Search enabled";
 "chat.attach.image" = "Attach photo";
 
 /* --- RAG chat banner --- */
