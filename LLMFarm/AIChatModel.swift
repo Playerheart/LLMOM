@@ -66,7 +66,7 @@ final class AIChatModel: ObservableObject {
     @Published var query_tokens_count: Int = 0
 
     private static let defaultAntiHallucinationSystemPrompt =
-        "Ты точный и честный ИИ-ассистент. Отвечай строго по фактам на языке пользователя. Никогда не выдумывай цитаты, стихи, даты или имена: если точный ответ неизвестен, прямо сообщи об этом."
+        "Ты точный и честный ИИ-ассистент. Внимательно учитывай историю нашего диалога и отвечай строго по фактам на языке пользователя. Никогда не выдумывай цитаты, стихи, даты или имена: если точный ответ неизвестен, прямо сообщи об этом."
 
     public init() {
         LocalizationBundle.activate()
@@ -109,9 +109,6 @@ final class AIChatModel: ObservableObject {
                 ? Self.defaultAntiHallucinationSystemPrompt
                 : chatModel.contextParams.system_prompt
             system_prompt = effectiveSystemPrompt + "\n"
-            if !self.messages.isEmpty {
-                self.messages[self.messages.endIndex - 1].header = effectiveSystemPrompt
-            }
         }
         chatModel.parse_skip_tokens()
         Task {
@@ -468,6 +465,26 @@ final class AIChatModel: ObservableObject {
         }
     }
 
+    /// Собирает краткий контекст из последних 3–4 реплик диалога (исключая текущее сообщение),
+    /// чтобы поисковик понимал отсылки вроде «Лисица» или «первый вариант».
+    private func recentDialogueSnippet(excluding currentText: String) -> String {
+        let validMessages = self.messages.filter { msg in
+            (msg.sender == .user || msg.sender == .system)
+            && !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !validMessages.isEmpty else { return "" }
+
+        var tail = Array(validMessages.suffix(5))
+        if let last = tail.last, last.sender == .user,
+           last.text.trimmingCharacters(in: .whitespacesAndNewlines) == currentText.trimmingCharacters(in: .whitespacesAndNewlines) {
+            tail.removeLast()
+        }
+
+        return tail.suffix(4)
+            .map { String($0.text.prefix(240)) }
+            .joined(separator: " ")
+    }
+
     public func Send(message in_text: String, append_user_message: Bool = true, system_prompt: String? = nil, attachment: String? = nil, attachment_type: String? = nil, useRag: Bool = false, useWebSearch: Bool = false) async {
         self.AI_typing += 1
 
@@ -504,7 +521,12 @@ final class AIChatModel: ObservableObject {
 
         if useWebSearch {
             self.state = .webSearch
-            let webResult = await WebSearchService.searchAndBuildPrompt(query: in_text, maxResults: 3)
+            let dialogueCtx = recentDialogueSnippet(excluding: in_text)
+            let webResult = await WebSearchService.searchAndBuildPrompt(
+                query: in_text,
+                recentDialogueContext: dialogueCtx,
+                maxResults: 3
+            )
             if webResult.hasResults {
                 finalPromptText = webResult.prompt
                 finalAttachment = webResult.prompt
