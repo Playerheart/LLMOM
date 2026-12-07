@@ -15,22 +15,40 @@ struct WebSearchSnippet: Identifiable {
 
 enum WebSearchService {
 
-    /// Выполняет поиск в интернете (Wikisource + Wikipedia API + DuckDuckGo) с учётом контекста диалога
-    /// и формирует структурированный блок источников для локальной LLM.
-    static func searchAndBuildPrompt(
+    private struct CachedSearchEntry {
+        let snippets: [WebSearchSnippet]
+        let effectiveQuery: String
+        let timestamp: Date
+    }
+
+    private static var cache: [String: CachedSearchEntry] = [:]
+    private static let cacheTTLSeconds: TimeInterval = 900 // 15 минут
+
+    static func clearCache() {
+        cache.removeAll()
+    }
+
+    /// Выполняет поиск в интернете (Wikisource + Wikipedia API + DuckDuckGo) с учётом контекста диалога,
+    /// фильтрацией нерелевантных статей и сессионным кэшированием.
+    static func searchSnippets(
         query: String,
         recentDialogueContext: String = "",
         maxResults: Int = 3
-    ) async -> (prompt: String, hasResults: Bool) {
+    ) async -> (snippets: [WebSearchSnippet], effectiveQuery: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return (query, false)
+            return ([], query)
         }
 
         let effectiveSearchQuery = buildContextualSearchQuery(
             currentQuery: trimmed,
             recentDialogueContext: recentDialogueContext
         )
+
+        let cacheKey = effectiveSearchQuery.lowercased()
+        if let cached = cache[cacheKey], Date().timeIntervalSince(cached.timestamp) < cacheTTLSeconds {
+            return (Array(cached.snippets.prefix(maxResults)), cached.effectiveQuery)
+        }
 
         let combinedLangCheck = trimmed + " " + recentDialogueContext
         let isCyrillic = combinedLangCheck.range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
@@ -46,38 +64,94 @@ enum WebSearchService {
         let d = await ddgResults
 
         combined.append(contentsOf: ws)
-        for item in w where combined.count < maxResults + 1 {
+        for item in w where combined.count < maxResults + 2 {
             if !combined.contains(where: { $0.title.lowercased() == item.title.lowercased() }) {
                 combined.append(item)
             }
         }
-        for item in d where combined.count < maxResults + 1 {
+        for item in d where combined.count < maxResults + 2 {
             if !combined.contains(where: { $0.title.lowercased() == item.title.lowercased() }) {
                 combined.append(item)
             }
         }
 
-        let topSnippets = Array(combined.prefix(maxResults))
+        // Фильтр релевантности: оставляем только статьи, где встречается хотя бы одно значимое слово запроса
+        let filtered = filterRelevantSnippets(combined, query: effectiveSearchQuery)
+        let topSnippets = Array(filtered.prefix(maxResults))
+
+        if !topSnippets.isEmpty {
+            cache[cacheKey] = CachedSearchEntry(
+                snippets: topSnippets,
+                effectiveQuery: effectiveSearchQuery,
+                timestamp: Date()
+            )
+        }
+
+        return (topSnippets, effectiveSearchQuery)
+    }
+
+    /// Обратная совместимость: поиск и сборка промпта в одном вызове.
+    static func searchAndBuildPrompt(
+        query: String,
+        recentDialogueContext: String = "",
+        maxResults: Int = 3
+    ) async -> (prompt: String, hasResults: Bool) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (topSnippets, effectiveSearchQuery) = await searchSnippets(
+            query: trimmed,
+            recentDialogueContext: recentDialogueContext,
+            maxResults: maxResults
+        )
         guard !topSnippets.isEmpty else {
             return (query, false)
         }
 
-        var contextBlocks: [String] = []
-        let contextBlocksJoined = contextBlocks.joined(separator: "\n\n---\n\n")
+        let contextBlocks = topSnippets.enumerated().map { idx, item in
+            """
+            [\(idx + 1)] \(item.title) (\(item.source))
+            URL: \(item.url)
+            \(item.snippet)
+            """
+        }
+
         let groundedPrompt = """
         Учитывай историю нашего текущего диалога и приведённые ниже материалы из интернета (поисковый запрос: «\(effectiveSearchQuery)»).
         Правила:
-        1. Связывай текущий запрос пользователя с предыдущими сообщениями в диалоге (если пользователь выбирает вариант из твоего прошлого ответа, отвечай именно по этой теме).
+        1. Связывай текущий запрос пользователя с предыдущими сообщениями в диалоге.
         2. Опирайся на факты и тексты из источников ниже, не выдумывая цитат или дат.
         3. Отвечай на языке пользователя.
 
         Материалы из интернета:
-        \(contextBlocksJoined)
+        \(contextBlocks.joined(separator: "\n\n---\n\n"))
 
         Сообщение пользователя: \(trimmed)
         """
 
         return (groundedPrompt, true)
+    }
+
+    /// Отсеивает «мусорные» статьи из выдачи, в которых нет ни одного значимого термина из поискового запроса.
+    private static func filterRelevantSnippets(_ snippets: [WebSearchSnippet], query: String) -> [WebSearchSnippet] {
+        let keywords = query
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .map { $0.lowercased() }
+            .filter { $0.count >= 3 }
+
+        guard !keywords.isEmpty else { return snippets }
+
+        // Для русского языка сравниваем по основе (первые 4-5 символов), чтобы учитывать падежи («Пушкин» / «Пушкина»)
+        let stems = keywords.map { word -> String in
+            if word.count >= 6 { return String(word.prefix(5)) }
+            if word.count >= 4 { return String(word.prefix(4)) }
+            return word
+        }
+
+        let relevant = snippets.filter { item in
+            let haystack = "\(item.title) \(item.snippet)".lowercased()
+            return stems.contains { stem in haystack.contains(stem) }
+        }
+
+        return relevant
     }
 
     /// Очищает запрос от командных и разговорных слов и при необходимости добавляет
@@ -90,6 +164,7 @@ enum WebSearchService {
             "какой", "какая", "какие", "любое", "любой", "текст", "стих", "стихи",
             "источниках", "интернета", "вопрос", "пользователя", "правила", "информацию",
             "уточните", "помочь", "вариантах", "сборнике", "стихотворения", "стихотворение",
+            "перечисли", "названия", "самые", "популярные", "написано",
             "hello", "please", "tell", "about", "what", "which", "would", "could", "send", "full", "yes", "do", "it"
         ]
 
@@ -131,6 +206,10 @@ enum WebSearchService {
             return coreCurrentQuery
         }
 
+        if cleanCurrentWords.isEmpty {
+            return uniqueKeywords.joined(separator: " ")
+        }
+
         return "\(uniqueKeywords.joined(separator: " ")) \(coreCurrentQuery)"
     }
 
@@ -166,7 +245,7 @@ enum WebSearchService {
                 let encodedTitle = title.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? title
                 let pageURL = "https://\(lang).wikisource.org/wiki/\(encodedTitle)"
 
-                if results.isEmpty, let fullText = await fetchMediaWikiPlainExtract(host: "\(lang).wikisource.org", title: title, maxChars: 2200), !fullText.isEmpty {
+                if results.isEmpty, let fullText = await fetchMediaWikiPlainExtract(host: "\(lang).wikisource.org", title: title, maxChars: 1800), !fullText.isEmpty {
                     results.append(WebSearchSnippet(
                         title: title,
                         snippet: fullText,
@@ -299,7 +378,7 @@ enum WebSearchService {
                 return nil
             }
             let trimmed = extract.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.count > 900 ? String(trimmed.prefix(900)) + "…" : trimmed
+            return trimmed.count > 850 ? String(trimmed.prefix(850)) + "…" : trimmed
         } catch {
             return nil
         }
