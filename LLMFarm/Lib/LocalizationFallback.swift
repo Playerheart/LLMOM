@@ -4,7 +4,9 @@
 //
 
 import Foundation
+import SwiftUI
 import ObjectiveC
+import llmfarm_core
 
 final class LocalizationBundle: Bundle, @unchecked Sendable {
 
@@ -539,4 +541,205 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "message.copy.code": "Copy code",
         "message.copied.code": "Code copied"
     ]
+}
+
+// ============================================================================
+// MARK: - Inference Diagnostics & Loop Detector
+// ============================================================================
+
+struct InferenceDiagnosticSession: Identifiable, Codable {
+    let id: UUID
+    let timestamp: Date
+    let chatName: String
+    let modelName: String
+    let promptText: String
+    let systemPrompt: String
+    let promptFormat: String
+    let reversePrompts: [String]
+    let skipTokens: [String]
+    let addBosToken: Bool
+    let addEosToken: Bool
+    let parseSpecialTokens: Bool
+    let autoChatTemplate: Bool
+    let contextLength: Int32
+    let batchSize: Int32
+    let predictLimit: Int32
+    let temp: Float
+    let topK: Int32
+    let topP: Float
+    let minP: Float
+    let repeatPenalty: Float
+    let repeatLastN: Int32
+    let mirostat: Int32
+    let flashAttn: Bool
+    let useMetal: Bool
+
+    var totalTokens: Int = 0
+    var durationSec: Double = 0
+    var tokensPerSec: Double = 0
+    var stopReason: String = "In progress"
+    var loopDetected: Bool = false
+    var loopPattern: String = ""
+    var firstTokensSample: String = ""
+    var lastTokensSample: String = ""
+    var fullRawOutput: String = ""
+}
+
+@MainActor
+final class InferenceDiagnosticsManager: ObservableObject {
+    static let shared = InferenceDiagnosticsManager()
+
+    @Published private(set) var sessions: [InferenceDiagnosticSession] = []
+    @Published var autoStopOnLoop: Bool = false
+
+    private var activeSession: InferenceDiagnosticSession?
+    private var recentTokens: [String] = []
+    private let maxStoredSessions = 30
+
+    private init() {}
+
+    func beginSession(
+        chatName: String,
+        modelName: String,
+        promptText: String,
+        systemPrompt: String?,
+        contextParams: ModelAndContextParams?,
+        sampleParams: ModelSampleParams?
+    ) {
+        recentTokens.removeAll(keepingCapacity: true)
+
+        let session = InferenceDiagnosticSession(
+            id: UUID(),
+            timestamp: Date(),
+            chatName: chatName,
+            modelName: modelName,
+            promptText: promptText,
+            systemPrompt: systemPrompt ?? contextParams?.system_prompt ?? "",
+            promptFormat: contextParams?.prompt_format ?? "",
+            reversePrompts: contextParams?.reverse_prompt ?? [],
+            skipTokens: contextParams?.skip_tokens ?? [],
+            addBosToken: contextParams?.add_bos_token ?? true,
+            addEosToken: contextParams?.add_eos_token ?? false,
+            parseSpecialTokens: contextParams?.parse_special_tokens ?? true,
+            autoChatTemplate: contextParams?.auto_chat_template ?? true,
+            contextLength: contextParams?.context ?? 0,
+            batchSize: contextParams?.n_batch ?? 0,
+            predictLimit: contextParams?.n_predict ?? 0,
+            temp: sampleParams?.temp ?? 0,
+            topK: sampleParams?.top_k ?? 0,
+            topP: sampleParams?.top_p ?? 0,
+            minP: sampleParams?.min_p ?? 0,
+            repeatPenalty: sampleParams?.repeat_penalty ?? 1.0,
+            repeatLastN: sampleParams?.repeat_last_n ?? 0,
+            mirostat: sampleParams?.mirostat ?? 0,
+            flashAttn: contextParams?.flash_attn ?? false,
+            useMetal: contextParams?.use_metal ?? false
+        )
+        activeSession = session
+    }
+
+    @discardableResult
+    func recordToken(_ token: String) -> Bool {
+        guard var session = activeSession else { return false }
+        session.totalTokens += 1
+
+        if session.totalTokens <= 40 {
+            session.firstTokensSample += token
+        }
+        session.fullRawOutput += token
+        if session.fullRawOutput.count > 4000 {
+            session.lastTokensSample = String(session.fullRawOutput.suffix(1200))
+        } else {
+            session.lastTokensSample = session.fullRawOutput
+        }
+
+        recentTokens.append(token)
+        if recentTokens.count > 96 {
+            recentTokens.removeFirst(recentTokens.count - 96)
+        }
+
+        if !session.loopDetected && recentTokens.count >= 48 {
+            if let pattern = detectRepetitionLoop(in: recentTokens) {
+                session.loopDetected = true
+                session.loopPattern = pattern
+            }
+        }
+
+        activeSession = session
+        return session.loopDetected && autoStopOnLoop
+    }
+
+    func finishSession(reason: String, durationSec: Double) {
+        guard var session = activeSession else { return }
+        session.durationSec = max(durationSec, 0.001)
+        session.tokensPerSec = Double(session.totalTokens) / session.durationSec
+        if session.loopDetected && !reason.contains("Loop") {
+            session.stopReason = "\(reason) [Loop detected]"
+        } else {
+            session.stopReason = reason
+        }
+
+        sessions.insert(session, at: 0)
+        if sessions.count > maxStoredSessions {
+            sessions.removeLast(sessions.count - maxStoredSessions)
+        }
+        activeSession = nil
+        recentTokens.removeAll()
+    }
+
+    func clearLogs() {
+        sessions.removeAll()
+        activeSession = nil
+        recentTokens.removeAll()
+    }
+
+    private func detectRepetitionLoop(in tokens: [String]) -> String? {
+        for period in 4...24 {
+            if tokens.count >= period * 3 {
+                let tail1 = tokens.suffix(period)
+                let tail2 = tokens.dropLast(period).suffix(period)
+                let tail3 = tokens.dropLast(period * 2).suffix(period)
+                if Array(tail1) == Array(tail2) && Array(tail2) == Array(tail3) {
+                    let phrase = tail1.joined()
+                        .replacingOccurrences(of: "\n", with: "\\n")
+                    if !phrase.trimmingCharacters(in: .whitespaces).isEmpty {
+                        return String(phrase.prefix(140))
+                    }
+                }
+            }
+        }
+
+        if tokens.count >= 64 {
+            let window = Array(tokens.suffix(64))
+            let uniqueCount = Set(window).count
+            if uniqueCount <= 10 {
+                let sample = window.suffix(24).joined()
+                    .replacingOccurrences(of: "\n", with: "\\n")
+                return "Low diversity (\(uniqueCount)/64 unique): \(sample.prefix(120))"
+            }
+        }
+
+        return nil
+    }
+
+    func exportReportFileURL() -> URL? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+
+        let payload = sessions.isEmpty ? (activeSession.map { [$0] } ?? []) : sessions
+        guard let data = try? encoder.encode(payload) else { return nil }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let stamp = formatter.string(from: Date())
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LLMFarm_Diagnostics_\(stamp).json")
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }
 }
