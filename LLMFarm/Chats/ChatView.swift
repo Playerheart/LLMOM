@@ -28,12 +28,13 @@ struct ChatView: View {
     @State private var clearChatAlert = false
     @State private var autoScroll = true
     @State private var enableRAG = false
+    @State private var enableWebSearch = false
 
     @FocusState var focusedField: Field?
 
     private var isWorking: Bool {
         switch aiChatModel.state {
-        case .loading, .ragIndexLoading, .ragSearch:
+        case .loading, .ragIndexLoading, .ragSearch, .webSearch:
             return true
         default:
             return false
@@ -48,6 +49,8 @@ struct ChatView: View {
             return NSLocalizedString("chat.status.ragIndexLoading", comment: "")
         case .ragSearch:
             return NSLocalizedString("chat.status.ragSearch", comment: "")
+        case .webSearch:
+            return NSLocalizedString("chat.status.webSearch", comment: "")
         default:
             return ""
         }
@@ -297,7 +300,8 @@ struct ChatView: View {
                 show_attachment_btn: self.aiChatModel.is_mmodal,
                 focusedField: $focusedField,
                 auto_scroll: $autoScroll,
-                enableRAG: $enableRAG
+                enableRAG: $enableRAG,
+                enableWebSearch: $enableWebSearch
             )
             .environmentObject(aiChatModel)
             .disabled(self.aiChatModel.chat_name.isEmpty)
