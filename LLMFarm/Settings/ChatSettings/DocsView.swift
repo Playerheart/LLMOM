@@ -88,38 +88,6 @@ struct DocsView: View {
         }
     }
 
-    private func importDocument(from selectedFile: URL) -> URL? {
-        let hasAccess = selectedFile.startAccessingSecurityScopedResource()
-        defer {
-            if hasAccess {
-                selectedFile.stopAccessingSecurityScopedResource()
-            }
-        }
-        guard let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        let destinationDir = documentsPath.appendingPathComponent(dir)
-        try? FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
-
-        var targetName = selectedFile.lastPathComponent
-        let ext = selectedFile.pathExtension.lowercased()
-        if ext.isEmpty || !targetExts.contains("." + ext) {
-            targetName += ".txt"
-        }
-
-        let destinationFile = destinationDir.appendingPathComponent(targetName)
-        do {
-            if FileManager.default.fileExists(atPath: destinationFile.path) {
-                try FileManager.default.removeItem(at: destinationFile)
-            }
-            try FileManager.default.copyItem(at: selectedFile, to: destinationFile)
-            return destinationFile
-        } catch {
-            print("DocsView import error: \(error.localizedDescription)")
-            return nil
-        }
-    }
-
     var body: some View {
         GroupBox(label: Text("docs.section.title").lineLimit(2)) {
             VStack(spacing: 12) {
@@ -195,7 +163,7 @@ struct DocsView: View {
             }
             .fileImporter(
                 isPresented: $isImporting,
-                allowedContentTypes: [.item],
+                allowedContentTypes: ragAllowedContentTypes,
                 allowsMultipleSelection: false
             ) { result in
                 Task {
@@ -207,7 +175,7 @@ struct DocsView: View {
                             selectedFile.lastPathComponent
                         )
 
-                        guard let localSandboxURL = importDocument(from: selectedFile) else {
+                        guard let localSandboxURL = copyDocumentForRAG(from: selectedFile, toRelativeDir: dir) else {
                             isIndexUpdatePopoverPresented = false
                             return
                         }
