@@ -82,8 +82,8 @@ struct ChatSettingsView: View {
     @State private var parse_special_tokens: Bool = true
     @State private var auto_chat_template: Bool = true
 
-    @State private var model_temp: Float = 0.55
-    @State private var model_top_k: Int32 = 20
+    @State private var model_temp: Float = 0.65
+    @State private var model_top_k: Int32 = 40
     @State private var model_top_p: Float = 0.9
     @State private var model_min_p: Float = 0.05
     @State private var model_repeat_last_n: Int32 = 128
@@ -291,7 +291,6 @@ struct ChatSettingsView: View {
         model_temp = template.temp
         model_top_k = template.top_k
         model_top_p = template.top_p
-        model_min_p = template.min_p
         model_repeat_penalty = template.repeat_penalty
         model_repeat_last_n = template.repeat_last_n
         reverse_prompt = template.reverse_prompt
@@ -304,7 +303,8 @@ struct ChatSettingsView: View {
         add_bos_token = template.add_bos_token
         add_eos_token = template.add_eos_token
         parse_special_tokens = template.parse_special_tokens
-        auto_chat_template = template.auto_chat_template
+        let trimmedFmt = template.prompt_format.trimmingCharacters(in: .whitespacesAndNewlines)
+        auto_chat_template = (trimmedFmt.isEmpty || trimmedFmt == "{{prompt}}")
         mmap = template.mmap
         #if os(iOS)
         mlock = false
@@ -314,12 +314,13 @@ struct ChatSettingsView: View {
         tfs_z = template.tfs_z
         typical_p = template.typical_p
         flash_attn = template.flash_attn
-        kv_cache_type = template.kv_cache_type
         skip_tokens = template.skip_tokens
         run_after_delay(delay: 1200) { applying_template = false }
     }
 
     func get_chat_options_dict(is_template: Bool = false) -> Dictionary<String, Any> {
+        let trimmedFmt = prompt_format.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAutoTemplate = (trimmedFmt.isEmpty || trimmedFmt == "{{prompt}}") ? auto_chat_template : false
         var options: Dictionary<String, Any> = [
             "model": model_file_path,
             "model_settings_template": chat_settings_template.template_name,
@@ -355,7 +356,7 @@ struct ChatSettingsView: View {
             "add_bos_token": add_bos_token,
             "add_eos_token": add_eos_token,
             "parse_special_tokens": parse_special_tokens,
-            "auto_chat_template": auto_chat_template,
+            "auto_chat_template": resolvedAutoTemplate,
             "flash_attn": flash_attn,
             "kv_cache_type": kv_cache_type,
             "save_load_state": save_load_state,
