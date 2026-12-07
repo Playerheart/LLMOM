@@ -27,28 +27,23 @@ enum WebSearchService {
 
     private static var cache: [String: CachedSearchEntry] = [:]
     private static let cacheTTLSeconds: TimeInterval = 900
-
-    /// Ленивый экземпляр нейросетевой QA-модели эмбеддингов (уже встроена в приложение)
-    /// для семантического переранжирования найденных веб-абзацев.
     private static let qaEmbedder = MultiQAMiniLMEmbeddings()
 
     static func clearCache() {
         cache.removeAll()
     }
 
-    /// Проверяет, нужен ли для данного запроса выход в интернет (быстрый Intent Router).
+    /// Быстрый маршрутизатор: отсекает чисто генеративные задачи (код, перевод, рерайт) и разговорные уточнения.
     static func shouldSearchWeb(for query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return false }
         let lower = trimmed.lowercased()
 
-        // Явные команды пользователя
         let explicitSearchTriggers = ["найди", "поищи", "загугли", "в интернете", "в сети", "search", "google", "википед"]
         if explicitSearchTriggers.contains(where: { lower.contains($0) }) {
             return true
         }
 
-        // Задачи, которые решаются самой моделью без интернета (код, перевод, стилистика, простая математика)
         let pureGenerationPrefixes = [
             "напиши код", "исправь код", "напиши функцию", "переведи", "сократи текст",
             "перепиши", "придумай", "сочини", "write code", "translate", "fix this code"
@@ -61,12 +56,12 @@ enum WebSearchService {
     }
 
     /// Главный поисковый конвейер (уровень Google Search Grounding):
-    /// 1. Query Rewriting с учётом темы диалога (`topicHint`)
+    /// 1. Query Rewriting + исправление опечаток через Wikipedia OpenSearch/Search Suggestion
     /// 2. Параллельный сбор кандидатов:
-    ///    - Wikidata Knowledge Graph (структурированные факты: даты, высота, авторы, локации)
-    ///    - Wikipedia (полные статьи + нарезка на смысловые чанки)
+    ///    - Wikidata Knowledge Graph (структурированные факты: даты, высота, авторы)
+    ///    - Wikipedia (вводный абзац + ключевые разделы статьи)
     ///    - DuckDuckGo Web Search
-    /// 3. Neural Semantic Reranking через `MultiQAMiniLMEmbeddings` (вопрос <-> абзац)
+    /// 3. Neural Semantic Reranking через `MultiQAMiniLMEmbeddings` с приоритетом вводного определения
     static func searchSnippets(
         query: String,
         topicHint: String = "",
@@ -77,21 +72,23 @@ enum WebSearchService {
             return ([], query)
         }
 
-        let effectiveQuery = buildCleanSearchQuery(currentQuery: trimmed, topicHint: topicHint)
-        let cacheKey = "\(effectiveQuery.lowercased())|\(trimmed.lowercased())"
+        let rawCleanQuery = buildCleanSearchQuery(currentQuery: trimmed, topicHint: topicHint)
+        let isCyrillic = (trimmed + " " + topicHint).range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
+        let primaryLang = isCyrillic ? "ru" : "en"
+
+        // Шаг 1: Исправляем опечатки и нормализуем запрос («биг бэн» -> «Биг-Бен») через подсказки Wikipedia
+        let resolvedQuery = await resolveCanonicalSearchQuery(rawCleanQuery, lang: primaryLang)
+
+        let cacheKey = "\(resolvedQuery.lowercased())|\(trimmed.lowercased())"
         if let cached = cache[cacheKey], Date().timeIntervalSince(cached.timestamp) < cacheTTLSeconds {
             return (Array(cached.snippets.prefix(maxResults)), cached.effectiveQuery)
         }
 
-        let isCyrillic = (trimmed + " " + topicHint).range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
-        let primaryLang = isCyrillic ? "ru" : "en"
-
-        // Выделяем главную сущность для Wikidata Knowledge Graph (например, "Биг-Бен")
-        let entityQuery = extractPrimaryEntityQuery(from: effectiveQuery, topicHint: topicHint)
+        let entityQuery = extractPrimaryEntityQuery(from: resolvedQuery, topicHint: topicHint)
 
         async let kgTask = fetchWikidataKnowledgeCard(entityQuery: entityQuery, lang: primaryLang)
-        async let wikiTask = searchWikipediaPassages(query: effectiveQuery, lang: primaryLang, maxArticles: 2)
-        async let webTask = searchDuckDuckGoWeb(query: effectiveQuery, limit: 4)
+        async let wikiTask = searchWikipediaPassages(query: resolvedQuery, lang: primaryLang, maxArticles: 2)
+        async let webTask = searchDuckDuckGoWeb(query: resolvedQuery, limit: 4)
 
         var candidates: [WebSearchSnippet] = []
         if let kgCard = await kgTask {
@@ -100,20 +97,18 @@ enum WebSearchService {
         candidates.append(contentsOf: await wikiTask)
         candidates.append(contentsOf: await webTask)
 
-        // Если на русском языке кандидатов мало или они слабые, делаем кросс-языковой запрос в EN Wikipedia
         if isCyrillic && candidates.count < 2 {
-            let enWiki = await searchWikipediaPassages(query: effectiveQuery, lang: "en", maxArticles: 1)
+            let enWiki = await searchWikipediaPassages(query: resolvedQuery, lang: "en", maxArticles: 1)
             candidates.append(contentsOf: enWiki)
         }
 
         guard !candidates.isEmpty else {
-            return ([], effectiveQuery)
+            return ([], resolvedQuery)
         }
 
-        // Нейросетевое семанческое переранжирование: сравниваем исходный вопрос пользователя
-        // с каждым найденным абзацем через MultiQAMiniLMEmbeddings
         let reranked = await neuralRerank(
             userQuestion: trimmed,
+            resolvedQuery: resolvedQuery,
             topicHint: topicHint,
             candidates: candidates
         )
@@ -122,15 +117,15 @@ enum WebSearchService {
         if !topSnippets.isEmpty {
             cache[cacheKey] = CachedSearchEntry(
                 snippets: topSnippets,
-                effectiveQuery: effectiveQuery,
+                effectiveQuery: resolvedQuery,
                 timestamp: Date()
             )
         }
 
-        return (topSnippets, effectiveQuery)
+        return (topSnippets, resolvedQuery)
     }
 
-    // MARK: - 1. Query Rewriting & Entity Resolution
+    // MARK: - 1. Query Rewriting & Spell-Correction (Did-You-Mean)
 
     private static func buildCleanSearchQuery(currentQuery: String, topicHint: String) -> String {
         let lower = currentQuery.lowercased()
@@ -139,9 +134,10 @@ enum WebSearchService {
         let stopWords: Set<String> = [
             "что", "такое", "значит", "означает", "каком", "какой", "какая", "какие", "каков",
             "когда", "где", "почему", "зачем", "сколько", "расскажи", "скажи", "напиши",
-            "пришли", "найди", "поищи", "подробно", "кратко", "слово", "слова", "здание",
-            "здания", "объект", "это", "этот", "эта", "эти", "того", "этого", "нём", "нем",
-            "ней", "них", "его", "её", "их", "пожалуйста", "можешь", "подскажи",
+            "пришли", "найди", "поищи", "подробно", "кратко", "немного", "понятно", "непонятно",
+            "слово", "слова", "здание", "здания", "объект", "это", "этот", "эта", "эти",
+            "того", "этого", "нём", "нем", "ней", "них", "его", "её", "их", "пожалуйста",
+            "можешь", "подскажи", "происхождении", "происхождение",
             "what", "does", "mean", "which", "where", "when", "tell", "about", "word", "building"
         ]
 
@@ -163,9 +159,8 @@ enum WebSearchService {
             case .noun, .otherWord, .number:
                 keep = true
             case .adjective:
-                keep = token.first?.isUppercase == true || token.count >= 5
+                keep = token.first?.isUppercase == true || token.count >= 4
             case .verb:
-                // Сохраняем смысловые глаголы и причастия («построено», «основан», «изобрел»), отсекая «расскажи», «скажи»
                 keep = token.count >= 6
             default:
                 keep = token.first?.isUppercase == true || token.contains("-")
@@ -184,7 +179,7 @@ enum WebSearchService {
             "this word", "about it", "this building", "what year was it"
         ]
         let needsTopicContext = anaphoraMarkers.contains { lower.contains($0) }
-            || !keywords.contains(where: { $0.first?.isUppercase == true || $0.contains("-") })
+            || keywords.isEmpty
 
         if needsTopicContext && !cleanTopic.isEmpty {
             let topicLower = cleanTopic.lowercased()
@@ -197,12 +192,62 @@ enum WebSearchService {
         return keywords.isEmpty ? currentQuery : keywords.prefix(5).joined(separator: " ")
     }
 
+    /// Использует Wikipedia Search API (`srsuggest`) для исправления опечаток и фонетических ошибок
+    /// («биг бэн» -> «Биг-Бен», «эйфелева» -> «Эйфелева башня»).
+    private static func resolveCanonicalSearchQuery(_ query: String, lang: String) async -> String {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return trimmed }
+
+        var components = URLComponents(string: "https://\(lang).wikipedia.org/w/api.php")
+        components?.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(name: "list", value: "search"),
+            URLQueryItem(name: "srsearch", value: trimmed),
+            URLQueryItem(name: "srinfo", value: "suggestion"),
+            URLQueryItem(name: "srlimit", value: "1"),
+            URLQueryItem(name: "utf8", value: "1"),
+            URLQueryItem(name: "format", value: "json")
+        ]
+
+        guard let url = components?.url else { return trimmed }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.0
+        req.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let queryDict = json["query"] as? [String: Any] else {
+                return trimmed
+            }
+
+            // 1. Если Wikipedia предложила исправление опечатки (`suggestion`), принимаем его
+            if let searchInfo = queryDict["searchinfo"] as? [String: Any],
+               let suggestion = searchInfo["suggestion"] as? String,
+               !suggestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            // 2. Если запрос из 1–2 слов почти совпадает с заголовком топовой статьи (напр. "биг бэн" -> "Биг-Бен")
+            if let results = queryDict["search"] as? [[String: Any]],
+               let firstTitle = results.first?["title"] as? String {
+                let normQuery = trimmed.lowercased().replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "э", with: "е")
+                let normTitle = firstTitle.lowercased().replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "э", with: "е")
+                if normQuery == normTitle {
+                    return firstTitle
+                }
+            }
+        } catch {
+            return trimmed
+        }
+        return trimmed
+    }
+
     private static func extractPrimaryEntityQuery(from effectiveQuery: String, topicHint: String) -> String {
         let cleanTopic = topicHint.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanTopic.isEmpty {
             return cleanTopic
         }
-        // Берём слова с заглавной буквы или первые 2–3 ключевых слова
         let words = effectiveQuery.split(separator: " ").map(String.init)
         let capitalized = words.filter { $0.first?.isUppercase == true || $0.contains("-") }
         if !capitalized.isEmpty {
@@ -211,7 +256,7 @@ enum WebSearchService {
         return words.prefix(3).joined(separator: " ")
     }
 
-    // MARK: - 2. Wikidata Knowledge Graph (структурированные факты: даты, размеры, авторы)
+    // MARK: - 2. Wikidata Knowledge Graph
 
     private static func fetchWikidataKnowledgeCard(entityQuery: String, lang: String) async -> WebSearchSnippet? {
         let trimmed = entityQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -244,6 +289,13 @@ enum WebSearchService {
             let label = (top["label"] as? String) ?? trimmed
             let desc = (top["description"] as? String) ?? ""
 
+            // Проверяем, что найденная сущность не является случайной аббревиатурой (напр. "БиГ" = Босния и Герцеговина)
+            let normQuery = trimmed.lowercased().replacingOccurrences(of: "-", with: " ")
+            let normLabel = label.lowercased().replacingOccurrences(of: "-", with: " ")
+            if normQuery.count >= 5 && normLabel.count >= 5 && !normLabel.contains(normQuery.prefix(4)) && !normQuery.contains(normLabel.prefix(4)) {
+                return nil
+            }
+
             var entityComps = URLComponents(string: "https://www.wikidata.org/w/api.php")
             entityComps?.queryItems = [
                 URLQueryItem(name: "action", value: "wbgetentities"),
@@ -269,9 +321,6 @@ enum WebSearchService {
                 factLines.append("Описание: \(desc).")
             }
 
-            // Ключевые свойства Knowledge Graph:
-            // P571 = дата основания/постройки, P580 = начало, P582 = окончание, P1619 = официальное открытие
-            // P2048 = высота, P2043 = длина, P2046 = площадь, P1082 = население, P569 = дата рождения, P570 = дата смерти
             let trackedProps: [(pid: String, title: String)] = [
                 ("P571", "Дата создания / постройки"),
                 ("P1619", "Официальное открытие"),
@@ -298,7 +347,7 @@ enum WebSearchService {
                 snippet: factLines.joined(separator: "\n"),
                 url: "https://www.wikidata.org/wiki/\(qid)",
                 source: "Wikidata KG",
-                relevanceScore: 0.92
+                relevanceScore: 0.88
             )
         } catch {
             return nil
@@ -315,7 +364,6 @@ enum WebSearchService {
         }
 
         if type == "time", let valDict = datavalue["value"] as? [String: Any], let timeStr = valDict["time"] as? String {
-            // Формат Wikidata: "+1859-05-31T00:00:00Z"
             let cleaned = timeStr.trimmingCharacters(in: CharacterSet(charactersIn: "+"))
             if let tIdx = cleaned.firstIndex(of: "T") {
                 let datePart = String(cleaned[..<tIdx])
@@ -341,7 +389,7 @@ enum WebSearchService {
         return nil
     }
 
-    // MARK: - 3. Wikipedia Full-Text Chunking (все абзацы статьи идут на нейросетевой отбор)
+    // MARK: - 3. Wikipedia Full-Text Chunking (с гарантированным захватом вводного абзаца)
 
     private static func searchWikipediaPassages(query: String, lang: String, maxArticles: Int) async -> [WebSearchSnippet] {
         var components = URLComponents(string: "https://\(lang).wikipedia.org/w/api.php")
@@ -368,7 +416,7 @@ enum WebSearchService {
             }
 
             var candidates: [WebSearchSnippet] = []
-            for item in searchArray.prefix(maxArticles) {
+            for (articleIdx, item) in searchArray.prefix(maxArticles).enumerated() {
                 guard let title = item["title"] as? String else { continue }
                 let encodedTitle = title.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? title
                 let articleURL = "https://\(lang).wikipedia.org/wiki/\(encodedTitle)"
@@ -377,17 +425,19 @@ enum WebSearchService {
                     let paragraphs = fullText
                         .components(separatedBy: "\n")
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { $0.count >= 50 && !$0.hasPrefix("=") }
+                        .filter { $0.count >= 45 && !$0.hasPrefix("=") }
 
-                    // Берём вводный абзац + до 14 ключевых абзацев статьи, чтобы нейросеть сама выбрала лучший
-                    for p in paragraphs.prefix(15) {
-                        let clipped = p.count > 550 ? String(p.prefix(550)) + "…" : p
+                    for (pIdx, p) in paragraphs.prefix(15).enumerated() {
+                        let clipped = p.count > 600 ? String(p.prefix(600)) + "…" : p
+                        // Вводный абзац (pIdx == 0) главной статьи получает стартовый бонус,
+                        // чтобы модель всегда знала базовое определение объекта
+                        let leadBoost: Float = (articleIdx == 0 && pIdx == 0) ? 0.14 : 0.0
                         candidates.append(WebSearchSnippet(
                             title: title,
                             snippet: clipped,
                             url: articleURL,
                             source: "Wikipedia (\(lang.uppercased()))",
-                            relevanceScore: 0.0
+                            relevanceScore: leadBoost
                         ))
                     }
                 } else {
@@ -533,15 +583,16 @@ enum WebSearchService {
         return link
     }
 
-    // MARK: - 5. Neural Semantic Reranker (MultiQAMiniLMEmbeddings + Cosine Similarity)
+    // MARK: - 5. Neural Semantic Reranker (MultiQAMiniLMEmbeddings + Lead Priority)
 
     private static func neuralRerank(
         userQuestion: String,
+        resolvedQuery: String,
         topicHint: String,
         candidates: [WebSearchSnippet]
     ) async -> [WebSearchSnippet] {
         let contextualQuestion = topicHint.isEmpty
-            ? userQuestion
+            ? "\(resolvedQuery): \(userQuestion)"
             : "\(topicHint): \(userQuestion)"
 
         let questionEmbedding = await qaEmbedder.encode(sentence: contextualQuestion)
@@ -560,14 +611,15 @@ enum WebSearchService {
             if let qEmb = questionEmbedding,
                let pEmb = await qaEmbedder.encode(sentence: passageText) {
                 let cosine = cosineSimilarity(qEmb, pEmb)
-                // Wikidata Knowledge Card сохраняет базовый приоритет + семантический вклад
-                simScore = item.source == "Wikidata KG"
-                    ? max(cosine + 0.15, 0.72)
-                    : cosine
+                if item.source == "Wikidata KG" {
+                    simScore = max(cosine + 0.12, 0.70)
+                } else {
+                    // Добавляем item.relevanceScore (leadBoost для вводного абзаца главной статьи)
+                    simScore = cosine + item.relevanceScore
+                }
             }
 
-            // Отсекаем явный шум, не имеющий смысловой связи с вопросом
-            if simScore >= 0.34 {
+            if simScore >= 0.36 {
                 scored.append(WebSearchSnippet(
                     title: item.title,
                     snippet: item.snippet,
@@ -578,7 +630,6 @@ enum WebSearchService {
             }
         }
 
-        // Сортируем по семантической близости, но стараемся не брать 3 куска только из одной статьи, если есть другие хорошие
         let sorted = scored.sorted { $0.relevanceScore > $1.relevanceScore }
         var finalSelection: [WebSearchSnippet] = []
         var perTitleCount: [String: Int] = [:]
