@@ -291,6 +291,10 @@ final class AIChatModel: ObservableObject {
         self.action_button_icon = "paperplane"
         self.AI_typing = 0
         self.resetThinkingState()
+        InferenceDiagnosticsManager.shared.finishSession(
+            reason: is_error ? "Error / Aborted" : "Stopped (stop_word or user)",
+            durationSec: self.total_sec
+        )
         self.save_chat_history_and_state()
         if is_error {
             self.chat = nil
@@ -319,6 +323,11 @@ final class AIChatModel: ObservableObject {
         }
 
         self.numberOfTokens += 1
+        let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
+        if shouldBreakLoop {
+            self.stop_predict()
+            return false
+        }
 
         if self.answerStarted {
             message.state = .predicting
@@ -400,6 +409,10 @@ final class AIChatModel: ObservableObject {
         if final_str.hasPrefix("[Error]") {
             self.messages.append(Message(sender: .system, state: .error, text: "Eval \(final_str)", tok_sec: 0))
         }
+        InferenceDiagnosticsManager.shared.finishSession(
+            reason: final_str.isEmpty ? "Completed (EOS)" : "Completed: \(final_str)",
+            durationSec: self.total_sec
+        )
         self.resetThinkingState()
         self.save_chat_history_and_state()
     }
@@ -480,6 +493,14 @@ final class AIChatModel: ObservableObject {
         self.total_sec = 0.0
         self.predicting = true
         self.action_button_icon = "stop.circle"
+        InferenceDiagnosticsManager.shared.beginSession(
+            chatName: self.chat_name,
+            modelName: self.model_name,
+            promptText: in_text,
+            systemPrompt: system_prompt,
+            contextParams: self.chat?.model?.contextParams,
+            sampleParams: self.chat?.model?.sampleParams
+        )
         let img_real_path = get_path_by_short_name(attachment ?? "unknown", dest: "cache/images")
         self.start_predicting_time = DispatchTime.now()
         self.chat?.conversation(in_text, { str, time in
