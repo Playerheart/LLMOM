@@ -63,16 +63,7 @@ enum WebSearchService {
         }
 
         var contextBlocks: [String] = []
-        for (idx, item) in topSnippets.enumerated() {
-            var block = "[\(idx + 1)] \(item.title) (\(item.source))"
-            if !item.url.isEmpty {
-                block += "\nURL: \(item.url)"
-            }
-            block += "\n\(item.snippet)"
-            contextBlocks.append(block)
-        }
-
-        let sourcesText = contextBlocks.joined(separator: "\n\n---\n\n")
+        let contextBlocksJoined = contextBlocks.joined(separator: "\n\n---\n\n")
         let groundedPrompt = """
         Учитывай историю нашего текущего диалога и приведённые ниже материалы из интернета (поисковый запрос: «\(effectiveSearchQuery)»).
         Правила:
@@ -81,7 +72,7 @@ enum WebSearchService {
         3. Отвечай на языке пользователя.
 
         Материалы из интернета:
-        \(sourcesText)
+        \(contextBlocksJoined)
 
         Сообщение пользователя: \(trimmed)
         """
@@ -89,32 +80,41 @@ enum WebSearchService {
         return (groundedPrompt, true)
     }
 
-    /// Если сообщение пользователя короткое (например, выбор пункта «Лисица» из прошлого ответа),
-    /// добавляет ключевые слова из недавнего контекста диалога для точного веб-поиска.
+    /// Очищает запрос от командных и разговорных слов и при необходимости добавляет
+    /// ключевые слова из недавнего контекста диалога для точного веб-поиска.
     private static func buildContextualSearchQuery(currentQuery: String, recentDialogueContext: String) -> String {
-        let words = currentQuery
+        let commandStopWords: Set<String> = [
+            "привет", "здравствуйте", "спасибо", "пожалуйста", "скажи", "расскажи",
+            "напиши", "покажи", "найди", "пришли", "полностью", "сделай", "это",
+            "да", "нет", "его", "её", "их", "мне", "нам", "про", "об", "о",
+            "какой", "какая", "какие", "любое", "любой", "текст", "стих", "стихи",
+            "источниках", "интернета", "вопрос", "пользователя", "правила", "информацию",
+            "уточните", "помочь", "вариантах", "сборнике", "стихотворения", "стихотворение",
+            "hello", "please", "tell", "about", "what", "which", "would", "could", "send", "full", "yes", "do", "it"
+        ]
+
+        let rawWords = currentQuery
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
 
-        guard words.count <= 4, !recentDialogueContext.isEmpty else {
-            return currentQuery
+        let cleanCurrentWords = rawWords.filter { word in
+            let lower = word.lowercased()
+            return lower.count >= 2 && !commandStopWords.contains(lower)
         }
 
-        let stopWords: Set<String> = [
-            "привет", "здравствуйте", "спасибо", "пожалуйста", "скажи", "расскажи",
-            "напиши", "покажи", "найди", "какой", "какая", "какие", "любое", "любой",
-            "источниках", "интернета", "вопрос", "пользователя", "правила", "информацию",
-            "уточните", "помочь", "вариантах", "сборнике", "стихотворения", "стихотворение",
-            "hello", "please", "tell", "about", "what", "which", "would", "could"
-        ]
+        let coreCurrentQuery = cleanCurrentWords.isEmpty ? currentQuery : cleanCurrentWords.joined(separator: " ")
+
+        guard cleanCurrentWords.count <= 3, !recentDialogueContext.isEmpty else {
+            return coreCurrentQuery
+        }
 
         let contextWords = recentDialogueContext
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { word in
                 let lower = word.lowercased()
                 return lower.count >= 4
-                    && !stopWords.contains(lower)
-                    && !words.contains(where: { $0.lowercased() == lower })
+                    && !commandStopWords.contains(lower)
+                    && !cleanCurrentWords.contains(where: { $0.lowercased() == lower })
             }
 
         var uniqueKeywords: [String] = []
@@ -122,16 +122,16 @@ enum WebSearchService {
             if !uniqueKeywords.contains(where: { $0.lowercased() == w.lowercased() }) {
                 uniqueKeywords.append(w)
             }
-            if uniqueKeywords.count >= 4 {
+            if uniqueKeywords.count >= 3 {
                 break
             }
         }
 
         guard !uniqueKeywords.isEmpty else {
-            return currentQuery
+            return coreCurrentQuery
         }
 
-        return "\(uniqueKeywords.joined(separator: " ")) \(currentQuery)"
+        return "\(uniqueKeywords.joined(separator: " ")) \(coreCurrentQuery)"
     }
 
     // MARK: - Wikisource API (полные тексты стихов, книг и первоисточников)
@@ -166,7 +166,7 @@ enum WebSearchService {
                 let encodedTitle = title.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? title
                 let pageURL = "https://\(lang).wikisource.org/wiki/\(encodedTitle)"
 
-                if results.isEmpty, let fullText = await fetchMediaWikiPlainExtract(host: "\(lang).wikisource.org", title: title, maxChars: 1400), !fullText.isEmpty {
+                if results.isEmpty, let fullText = await fetchMediaWikiPlainExtract(host: "\(lang).wikisource.org", title: title, maxChars: 2200), !fullText.isEmpty {
                     results.append(WebSearchSnippet(
                         title: title,
                         snippet: fullText,
