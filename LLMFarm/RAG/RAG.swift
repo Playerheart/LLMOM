@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import UniformTypeIdentifiers
 import SimilaritySearchKit
 import SimilaritySearchKitDistilbert
 import SimilaritySearchKitMiniLMAll
@@ -17,6 +18,69 @@ private var folderTextChunks: [String]?
 private var folderTextMetadata: [[String: String]]?
 
 var files = Files()
+
+/// Единый список разрешённых UTTypes для выбора документов, логов и исходников в iOS/macOS.
+public let ragAllowedContentTypes: [UTType] = {
+    var types: [UTType] = [
+        .item,
+        .data,
+        .content,
+        .plainText,
+        .text,
+        .sourceCode,
+        .pdf,
+        .json,
+        .xml,
+        .yaml,
+        .commaSeparatedText,
+        .tabSeparatedText
+    ]
+    if let logType = UTType(filenameExtension: "log") {
+        types.append(logType)
+    }
+    if let mdType = UTType(filenameExtension: "md") {
+        types.append(mdType)
+    }
+    return types
+}()
+
+/// Копирует выбранный пользователем файл в песочницу чата и гарантирует расширение,
+/// которое умеет читать SimilaritySearchKit (для `.log` и др. добавляет `.txt`).
+public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: String) -> URL? {
+    let hasAccess = selectedFile.startAccessingSecurityScopedResource()
+    defer {
+        if hasAccess {
+            selectedFile.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    guard let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+        return nil
+    }
+
+    let destinationDir = documentsPath.appendingPathComponent(relDir)
+    try? FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+
+    // Расширения, которые SimilaritySearchKit.Files.extractText читает напрямую
+    let nativeReaderExts: Set<String> = ["pdf", "txt", "md", "json", "csv", "swift", "py", "js", "ts", "html", "xml", "yml", "yaml"]
+    var targetName = selectedFile.lastPathComponent
+    let ext = selectedFile.pathExtension.lowercased()
+    if ext.isEmpty || !nativeReaderExts.contains(ext) {
+        targetName += ".txt"
+    }
+
+    let destinationFile = destinationDir.appendingPathComponent(targetName)
+    do {
+        if FileManager.default.fileExists(atPath: destinationFile.path) {
+            try FileManager.default.removeItem(at: destinationFile)
+        }
+        try FileManager.default.copyItem(at: selectedFile, to: destinationFile)
+        return destinationFile
+    } catch {
+        print("RAG copyDocument error: \(error.localizedDescription)")
+        return nil
+    }
+}
 
 private var embeddingModel: any EmbeddingsProtocol = DistilbertEmbeddingsCPUandGPU()
 private var distanceMetric: any DistanceMetricProtocol = CosineSimilarity()
@@ -79,7 +143,16 @@ func getTokenLength(_ text: String) -> Int {
 
 private func splitTextFromFiles(chunkSize: Int, chunkOverlap: Int) {
     guard let folderContents = folderContents else { return }
-    let fileInfoArray = Files.extractText(fromDiskItems: folderContents)
+    var fileInfoArray = Files.extractText(fromDiskItems: folderContents)
+
+    // Резервное прямое чтение UTF-8, если SimilaritySearchKit вернул пустой список для текстового файла
+    if fileInfoArray.isEmpty {
+        for item in folderContents where !Files.isDirectory(url: item.url) {
+            if let rawText = try? String(contentsOf: item.url, encoding: .utf8), !rawText.isEmpty {
+                fileInfoArray.append((fileUrl: item.url, text: rawText))
+            }
+        }
+    }
 
     var chunkTextArray: [String] = []
     var chunkTextIds: [String] = []
