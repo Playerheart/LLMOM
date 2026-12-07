@@ -59,12 +59,15 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chat.status.loadingModel": "Загрузка модели в память…",
         "chat.status.ragIndexLoading": "Загрузка индекса документов…",
         "chat.status.ragSearch": "Поиск по документам…",
+        "chat.status.webSearch": "Поиск в интернете…",
         "chat.status.thinking": "Анализ запроса…",
         "chat.clear.title": "Очистить историю?",
         "chat.clear.button.cancel": "Отмена",
         "chat.clear.button.clear": "Очистить",
         "chat.clear.message": "Вся история сообщений в этом чате будет удалена.",
         "chat.rag.toggle": "Поиск по документам (RAG)",
+        "chat.webSearch.toggle": "Поиск в сети (Web)",
+        "chat.webSearch.active": "Поиск в интернете включён",
         "chat.attach.image": "Прикрепить фото",
         "rag.banner.indexing": "Индексация файла…",
         "rag.banner.noFiles": "Нет прикреплённых файлов для RAG",
@@ -311,12 +314,15 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chat.status.loadingModel": "Loading model into memory…",
         "chat.status.ragIndexLoading": "Loading RAG index…",
         "chat.status.ragSearch": "Searching documents…",
+        "chat.status.webSearch": "Searching the web…",
         "chat.status.thinking": "Thinking…",
         "chat.clear.title": "Clear history?",
         "chat.clear.button.cancel": "Cancel",
         "chat.clear.button.clear": "Clear",
         "chat.clear.message": "The message history will be cleared.",
         "chat.rag.toggle": "Document Search (RAG)",
+        "chat.webSearch.toggle": "Web Search",
+        "chat.webSearch.active": "Web Search enabled",
         "chat.attach.image": "Attach photo",
         "rag.banner.indexing": "Indexing document…",
         "rag.banner.noFiles": "No documents attached for RAG",
@@ -541,60 +547,6 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "message.copy.code": "Copy code",
         "message.copied.code": "Code copied"
     ]
-}
-
-// ============================================================================
-// MARK: - Inference Diagnostics & Loop Detector
-// ============================================================================
-
-struct InferenceDiagnosticSession: Identifiable, Codable {
-    let id: UUID
-    let timestamp: Date
-    let chatName: String
-    let modelName: String
-    let detectedPresetFamily: String
-    let promptText: String
-    let systemPrompt: String
-    let promptFormat: String
-    let reversePrompts: [String]
-    let skipTokens: String
-    let skipTokenIDs: [Int32]
-    let addBosToken: Bool
-    let addEosToken: Bool
-    let parseSpecialTokens: Bool
-    let autoChatTemplate: Bool
-    let enableThinking: Bool
-    let contextLength: Int32
-    let batchSize: Int32
-    let predictLimit: Int32
-    let kvCacheType: String
-    let temp: Float
-    let topK: Int32
-    let topP: Float
-    let minP: Float
-    let repeatPenalty: Float
-    let repeatLastN: Int32
-    let mirostat: Int32
-    let flashAttn: Bool
-    let useMetal: Bool
-
-    var totalTokens: Int = 0
-    var durationSec: Double = 0
-    var tokensPerSec: Double = 0
-    var stopReason: String = "In progress"
-    var loopDetected: Bool = false
-    var loopPattern: String = ""
-    var firstTokensSample: String = ""
-    var lastTokensSample: String = ""
-    var fullRawOutput: String = ""
-}
-
-@MainActor
-final class InferenceDiagnosticsManager: ObservableObject {
-    static let shared = InferenceDiagnosticsManager()
-
-    @Published private(set) var sessions: [InferenceDiagnosticSession] = []
-    @Published var autoStopOnLoop: Bool = false
 
     private var activeSession: InferenceDiagnosticSession?
     private var recentTokens: [String] = []
