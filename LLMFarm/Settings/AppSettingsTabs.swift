@@ -1,65 +1,61 @@
 //
-//  TabsView.swift
+//  AppSettingsTabs.swift
 //  LLMFarm
-//
-//  Created by guinmoon on 18.10.2024.
 //
 
 import SwiftUI
 
+struct AppSettingTabs: View {
+    @Binding var index: Int
+    @Namespace private var tabAnimation
 
+    private struct TabItem: Identifiable {
+        let id: Int
+        let icon: String
+        let titleKey: LocalizedStringKey
+    }
 
-struct AppSettingTabs : View {
-    @Environment(\.colorScheme) var colorScheme
-    @Binding var index:Int
-    
-    
-    var body: some View{
-        VStack{
- 
-            TabButton(
-                index: $index,
-                targetIndex: 0,
-                image: Image(systemName: "square.stack.3d.up.fill"),
-                text: NSLocalizedString("appSettings.tab.models", comment: "Вкладка настроек: список моделей")
-            )
-#if os(macOS)
-            .padding(.top,topSafeAreaInset()-20)
-#else
-            .padding(.top,UIApplication.shared.keyWindow?.safeAreaInsets.top)
-#endif
-            
-            TabButton(
-                index: $index,
-                targetIndex: 1,
-                image: Image(systemName: "square.and.arrow.down.on.square.fill"),
-                text: NSLocalizedString("appSettings.tab.download", comment: "Вкладка настроек: загрузка моделей")
-            )
-            .padding(.top,15)
-            
-            Spacer(minLength: 0)
+    private let items: [TabItem] = [
+        TabItem(id: 0, icon: "square.stack.3d.up.fill", titleKey: "appSettings.tab.models"),
+        TabItem(id: 1, icon: "square.and.arrow.down.on.square.fill", titleKey: "appSettings.tab.download"),
+        TabItem(id: 2, icon: "info.circle.fill", titleKey: "appSettings.tab.info")
+    ]
 
-            TabButton(
-                index: $index,
-                targetIndex: 2,
-                image: Image(systemName: "info.circle.fill"),
-                text: NSLocalizedString("appSettings.tab.info", comment: "Вкладка настроек: о программе")
-            )
-//            .padding(.bottom)
-#if os(macOS)
-            .padding(.top,bottomSafeAreaInset())
-#else
-            .padding(.top,UIApplication.shared.keyWindow?.safeAreaInsets.bottom)
-#endif
-            
-
-            
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(items) { item in
+                let isSelected = index == item.id
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        index = item.id
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: item.icon)
+                            .font(.subheadline.weight(.semibold))
+                        Text(item.titleKey)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 10)
+                    .foregroundColor(isSelected ? .white : .primary)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .matchedGeometryEffect(id: "activeAppTab", in: tabAnimation)
+                        } else {
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.14))
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .padding(.vertical)
-        // Fixed Width....
-        .frame(width: 62)
-        //        .background(colorScheme == .dark ? Color.white.opacity(0.3) : Color.black.opacity(0.3))
-        .background(.thinMaterial)
-        .clipShape(CShape())
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 }
