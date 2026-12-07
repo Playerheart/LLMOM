@@ -614,7 +614,9 @@ final class InferenceDiagnosticsManager: ObservableObject {
 
         let cfg = getChatInfo(chatName) ?? [:]
         let cfgPromptFormat = (cfg["prompt_format"] as? String) ?? ""
-        let cfgAutoChatTemplate = (cfg["auto_chat_template"] as? Bool) ?? true
+        let trimmedFmt = cfgPromptFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAutoChatTemplate = (cfg["auto_chat_template"] as? Bool) ?? true
+        let cfgAutoChatTemplate = (trimmedFmt.isEmpty || trimmedFmt == "{{prompt}}") ? rawAutoChatTemplate : false
         let cfgBatchSize = (cfg["n_batch"] as? Int32) ?? Int32((cfg["n_batch"] as? Int) ?? 0)
         let cfgTemplateName = (cfg["model_settings_template"] as? String) ?? ""
         let cfgEnableThinking = (cfg["enable_thinking"] as? Bool) ?? false
@@ -671,11 +673,11 @@ final class InferenceDiagnosticsManager: ObservableObject {
         }
 
         recentTokens.append(token)
-        if recentTokens.count > 96 {
-            recentTokens.removeFirst(recentTokens.count - 96)
+        if recentTokens.count > 200 {
+            recentTokens.removeFirst(recentTokens.count - 200)
         }
 
-        if !session.loopDetected && recentTokens.count >= 48 {
+        if !session.loopDetected && recentTokens.count >= 36 {
             if let pattern = detectRepetitionLoop(in: recentTokens) {
                 session.loopDetected = true
                 session.loopPattern = pattern
@@ -711,7 +713,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
     }
 
     private func detectRepetitionLoop(in tokens: [String]) -> String? {
-        for period in 4...24 {
+        for period in 4...64 {
             if tokens.count >= period * 3 {
                 let tail1 = tokens.suffix(period)
                 let tail2 = tokens.dropLast(period).suffix(period)
@@ -726,13 +728,13 @@ final class InferenceDiagnosticsManager: ObservableObject {
             }
         }
 
-        if tokens.count >= 64 {
-            let window = Array(tokens.suffix(64))
+        if tokens.count >= 80 {
+            let window = Array(tokens.suffix(80))
             let uniqueCount = Set(window).count
-            if uniqueCount <= 10 {
-                let sample = window.suffix(24).joined()
+            if uniqueCount <= 14 {
+                let sample = window.suffix(28).joined()
                     .replacingOccurrences(of: "\n", with: "\\n")
-                return "Low diversity (\(uniqueCount)/64 unique): \(sample.prefix(120))"
+                return "Low diversity (\(uniqueCount)/80 unique): \(sample.prefix(120))"
             }
         }
 
