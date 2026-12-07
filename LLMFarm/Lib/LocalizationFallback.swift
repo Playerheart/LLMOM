@@ -552,6 +552,7 @@ struct InferenceDiagnosticSession: Identifiable, Codable {
     let timestamp: Date
     let chatName: String
     let modelName: String
+    let detectedPresetFamily: String
     let promptText: String
     let systemPrompt: String
     let promptFormat: String
@@ -561,9 +562,11 @@ struct InferenceDiagnosticSession: Identifiable, Codable {
     let addEosToken: Bool
     let parseSpecialTokens: Bool
     let autoChatTemplate: Bool
+    let enableThinking: Bool
     let contextLength: Int32
     let batchSize: Int32
     let predictLimit: Int32
+    let kvCacheType: String
     let temp: Float
     let topK: Int32
     let topP: Float
@@ -608,23 +611,34 @@ final class InferenceDiagnosticsManager: ObservableObject {
     ) {
         recentTokens.removeAll(keepingCapacity: true)
 
+        let cfg = getChatInfo(chatName) ?? [:]
+        let cfgPromptFormat = (cfg["prompt_format"] as? String) ?? ""
+        let cfgAutoChatTemplate = (cfg["auto_chat_template"] as? Bool) ?? true
+        let cfgBatchSize = (cfg["n_batch"] as? Int32) ?? Int32((cfg["n_batch"] as? Int) ?? 0)
+        let cfgTemplateName = (cfg["model_settings_template"] as? String) ?? ""
+        let cfgEnableThinking = (cfg["enable_thinking"] as? Bool) ?? false
+        let cfgKvCacheType = (cfg["kv_cache_type"] as? String) ?? "Q8_0"
+
         let session = InferenceDiagnosticSession(
             id: UUID(),
             timestamp: Date(),
             chatName: chatName,
             modelName: modelName,
+            detectedPresetFamily: cfgTemplateName,
             promptText: promptText,
             systemPrompt: systemPrompt ?? contextParams?.system_prompt ?? "",
-            promptFormat: contextParams?.prompt_format ?? "",
+            promptFormat: cfgPromptFormat,
             reversePrompts: contextParams?.reverse_prompt ?? [],
             skipTokens: contextParams?.skip_tokens ?? [],
             addBosToken: contextParams?.add_bos_token ?? true,
             addEosToken: contextParams?.add_eos_token ?? false,
             parseSpecialTokens: contextParams?.parse_special_tokens ?? true,
-            autoChatTemplate: contextParams?.auto_chat_template ?? true,
+            autoChatTemplate: cfgAutoChatTemplate,
+            enableThinking: cfgEnableThinking,
             contextLength: contextParams?.context ?? 0,
-            batchSize: contextParams?.n_batch ?? 0,
+            batchSize: cfgBatchSize,
             predictLimit: contextParams?.n_predict ?? 0,
+            kvCacheType: cfgKvCacheType,
             temp: sampleParams?.temp ?? 0,
             topK: sampleParams?.top_k ?? 0,
             topP: sampleParams?.top_p ?? 0,
