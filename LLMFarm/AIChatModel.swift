@@ -38,7 +38,6 @@ final class AIChatModel: ObservableObject {
     private var state_dump_path: String = ""
     private var title_backup = ""
     private var messages_lock = NSLock()
-    private var lastContextModeSignature: String = "offline"
 
     public var ragUrl: URL
     private var ragTop: Int = 3
@@ -66,8 +65,8 @@ final class AIChatModel: ObservableObject {
     @Published var cur_eval_token_num: Int = 0
     @Published var query_tokens_count: Int = 0
 
-    private static let defaultAntiHallucinationSystemPrompt =
-        "Ты точный и честный ИИ-ассистент. Внимательно учитывай историю нашего диалога и отвечай строго по фактам на языке пользователя. Никогда не выдумывай цитаты, стихи, даты или имена: если точный ответ неизвестен, прямо сообщи об этом."
+    private static let defaultAssistantSystemPrompt =
+        "Ты умный, внимательный и честный ИИ-ассистент. Отвечай на языке пользователя, опираясь на свои знания, историю нашего диалога и дополнительные материалы, если они приложены к запросу."
 
     public init() {
         LocalizationBundle.activate()
@@ -114,7 +113,7 @@ final class AIChatModel: ObservableObject {
         var system_prompt: String? = nil
         if chatModel.nPast == 0 {
             let effectiveSystemPrompt = chatModel.contextParams.system_prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? Self.defaultAntiHallucinationSystemPrompt
+                ? Self.defaultAssistantSystemPrompt
                 : chatModel.contextParams.system_prompt
             system_prompt = effectiveSystemPrompt + "\n"
         }
@@ -165,7 +164,6 @@ final class AIChatModel: ObservableObject {
         self.state_dump_path = get_state_path_by_chat_name(chat_name) ?? ""
         ResetRAGUrl()
         self.ragIndexLoaded = false
-        self.lastContextModeSignature = "offline"
         self.AI_typing = -Int.random(in: 0..<100000)
     }
 
@@ -473,30 +471,7 @@ final class AIChatModel: ObservableObject {
         ragIndexLoaded = true
     }
 
-    // MARK: - Intent-роутинг и единый агрегатор источников (Память + RAG + Web)
-
-    /// Определяет, является ли сообщение разговорной/аналитической обработкой уже сказанного
-    /// (перевод, пересказ, объяснение смысла, сокращение), для которой не нужен новый поиск в сети/RAG.
-    private func isConversationalFollowUpOnly(_ query: String) -> Bool {
-        let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard lower.count <= 140 else { return false }
-
-        let analyticalMarkers = [
-            "смысл", "объясни", "переведи", "сократи", "перепиши", "подытожь", "резюме",
-            "что ты думаешь", "оцени", "проанализируй", "разбери", "эти строки", "этот текст",
-            "об этом", "почему так", "проще", "своими словами",
-            "explain", "translate", "summarize", "rewrite", "shorter", "what do you think", "these lines"
-        ]
-        let externalLookupMarkers = [
-            "найди", "поищи", "загугли", "в интернете", "в файле", "в документе",
-            "пришли", "цитат", "дата", "когда", "кто написал", "источник", "ссылк",
-            "search", "find", "lookup", "source", "quote", "when", "who wrote"
-        ]
-
-        let hasAnalytical = analyticalMarkers.contains { lower.contains($0) }
-        let hasLookup = externalLookupMarkers.contains { lower.contains($0) }
-        return hasAnalytical && !hasLookup
-    }
+    // MARK: - Нативная сборка контекста (без дублирования KV-кэша и без отказов при неполном поиске)
 
     private func trimToSentenceBoundary(_ text: String, maxChars: Int) -> String {
         guard text.count > maxChars else { return text }
@@ -540,96 +515,84 @@ final class AIChatModel: ObservableObject {
             return
         }
 
-        // Динамический бюджет символов под окно контекста устройства (~1 токен ≈ 2.6 символа для кириллицы)
         let ctxTokens = Int(self.chat?.model?.contextParams.context ?? 4096)
-        let totalPromptBudgetChars = max(2400, Int(Double(ctxTokens) * 2.6 * 0.65))
-        let memoryBudgetChars = Int(Double(totalPromptBudgetChars) * 0.32)
-        let externalSourcesBudgetChars = Int(Double(totalPromptBudgetChars) * 0.52)
+        let externalSourcesBudgetChars = max(1400, Int(Double(ctxTokens) * 2.5 * 0.45))
 
-        let skipExternalLookup = isConversationalFollowUpOnly(in_text)
         var ragChunks: [String] = []
         var webSnippets: [WebSearchSnippet] = []
-        var webQueryUsed = ""
 
         // 1. Локальный поиск по документам (RAG)
-        if useRag && !skipExternalLookup {
+        if useRag {
             if !self.ragIndexLoaded {
                 self.state = .ragIndexLoading
                 await self.LoadRAGIndex(ragURL: self.ragUrl)
             }
             self.state = .ragSearch
             let results = await searchIndexWithQuery(query: in_text, top: self.ragTop) ?? []
-            let relevantRag = results.filter { $0.score > 0.12 }
+            let relevantRag = results.filter { $0.score > 0.15 }
             for (idx, item) in relevantRag.enumerated() {
                 let sourceName = item.metadata["source"] ?? "Документ"
                 let cleanChunk = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanChunk.isEmpty {
-                    ragChunks.append("[Файл \(idx + 1): \(sourceName)]\n\(cleanChunk)")
+                    ragChunks.append("[Документ \(idx + 1): \(sourceName)]\n\(cleanChunk)")
                 }
             }
         }
 
         // 2. Поиск в интернете (WebSearch)
-        if useWebSearch && !skipExternalLookup {
+        if useWebSearch {
             self.state = .webSearch
-            let memoryCtx = ChatMemoryManager.shared.recentContextKeywords(for: self.chat_name, excluding: in_text)
+            let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: in_text)
             let searchOutcome = await WebSearchService.searchSnippets(
                 query: in_text,
-                recentDialogueContext: memoryCtx,
+                topicHint: topicHint,
                 maxResults: 3
             )
             webSnippets = searchOutcome.snippets
-            webQueryUsed = searchOutcome.effectiveQuery
         }
 
-        // 3. Проверка режима и извлечение початовой памяти из ChatMemoryManager
-        let modeSignature = "\(useRag ? "rag1" : "rag0")_\(useWebSearch ? "web1" : "web0")"
-        let modeChanged = (modeSignature != lastContextModeSignature)
-        lastContextModeSignature = modeSignature
-
+        // 3. Восстанавливаем историю из памяти ТОЛЬКО при холодном старте (nPast == 0),
+        // когда KV-кэш ещё пуст. В активной сессии llama.cpp уже держит диалог в KV-кэше!
         let nPast = self.chat?.model?.nPast ?? 0
-        let needFullDialogueInPrompt = (nPast == 0) || modeChanged || !ragChunks.isEmpty || !webSnippets.isEmpty
-        let memoryBlock = ChatMemoryManager.shared.buildPromptMemoryBlock(
-            for: self.chat_name,
-            excluding: in_text,
-            includeFullRecentTurns: needFullDialogueInPrompt,
-            maxChars: memoryBudgetChars
-        )
+        let coldStartHistory = (nPast == 0)
+            ? ChatMemoryManager.shared.buildColdStartDialogueBlock(for: self.chat_name, excluding: in_text)
+            : ""
 
-        // 4. Единый плоский агрегатор источников: Память -> Файлы (RAG) -> Интернет (Web)
-        var sourceSections: [String] = []
+        // 4. Сборка чистого промпта: внешние материалы выступают как дополнительная справка,
+        // а не как жёсткий ограничитель собственных знаний модели.
+        var referenceBlocks: [String] = []
         if !ragChunks.isEmpty {
-            sourceSections.append("Фрагменты из прикреплённых файлов пользователя:\n" + ragChunks.joined(separator: "\n\n"))
+            referenceBlocks.append("Фрагменты из прикреплённых файлов:\n" + ragChunks.joined(separator: "\n\n"))
         }
         if !webSnippets.isEmpty {
             let webFormatted = webSnippets.enumerated().map { idx, item in
-                "[\(idx + 1)] \(item.title) (\(item.source))\nURL: \(item.url)\n\(item.snippet)"
-            }.joined(separator: "\n\n---\n\n")
-            sourceSections.append("Материалы из интернета (запрос: «\(webQueryUsed)»):\n" + webFormatted)
+                "[\(idx + 1)] \(item.title) (\(item.source))\n\(item.snippet)"
+            }.joined(separator: "\n\n")
+            referenceBlocks.append("Справка из интернета:\n" + webFormatted)
         }
 
-        let trimmedExternal = trimToSentenceBoundary(
-            sourceSections.joined(separator: "\n\n====================\n\n"),
+        let trimmedReferences = trimToSentenceBoundary(
+            referenceBlocks.joined(separator: "\n\n---\n\n"),
             maxChars: externalSourcesBudgetChars
         )
 
-        var finalPromptText = in_text
-        if !trimmedExternal.isEmpty {
-            finalPromptText = """
-            Используй контекст текущего чата и приведённые ниже проверенные источники.
-            Приоритет источников: 1) прикреплённые файлы пользователя; 2) материалы из интернета; 3) история чата.
-            Правила: опирайся строго на факты и цитаты из источников, не выдумывай отсутствующие строки или даты, отвечай на языке пользователя.
+        var promptParts: [String] = []
+        if !coldStartHistory.isEmpty {
+            promptParts.append(coldStartHistory)
+        }
+        if !trimmedReferences.isEmpty {
+            promptParts.append("""
+            Дополнительные материалы для справки (используй точные факты и даты из них, если они относятся к вопросу; если в справке нет нужных сведений, отвечай на основе своих знаний и контекста диалога):
+            \(trimmedReferences)
+            """)
+        }
 
-            \(memoryBlock.isEmpty ? "" : "\(memoryBlock)\n\n")\(trimmedExternal)
-
-            Запрос пользователя: \(in_text)
-            """
-        } else if !memoryBlock.isEmpty && (nPast == 0 || modeChanged) {
-            finalPromptText = """
-            \(memoryBlock)
-
-            Запрос пользователя: \(in_text)
-            """
+        let finalPromptText: String
+        if promptParts.isEmpty {
+            finalPromptText = in_text
+        } else {
+            promptParts.append("Вопрос: \(in_text)")
+            finalPromptText = promptParts.joined(separator: "\n\n")
         }
 
         if !ragChunks.isEmpty {
