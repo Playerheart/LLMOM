@@ -171,13 +171,20 @@ public struct LLMTextInput: View {
                         Spacer()
 
                         Button {
+                            focusedField.wrappedValue = nil
                             isAttachmentPopoverPresented = false
-                            isImportingRagDoc = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                isImportingRagDoc = true
+                            }
                         } label: {
                             Label("rag.banner.addFile", systemImage: "plus.circle.fill")
                                 .font(.caption.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.accentColor.opacity(0.15))
+                                .clipShape(Capsule())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
                         .disabled(isIndexingRagDoc)
                     }
                 }
@@ -288,21 +295,25 @@ public struct LLMTextInput: View {
                     }
             }
         }
-        .messageInputViewHeight(messageViewHeight)
-        .fileImporter(
-            isPresented: $isImportingRagDoc,
-            allowedContentTypes: ragAllowedContentTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first {
-                    quickImportRagDocument(from: url)
+        .background {
+            Color.clear
+                .frame(width: 0, height: 0)
+                .fileImporter(
+                    isPresented: $isImportingRagDoc,
+                    allowedContentTypes: ragAllowedContentTypes,
+                    allowsMultipleSelection: false
+                ) { result in
+                    switch result {
+                    case .success(let urls):
+                        if let url = urls.first {
+                            quickImportRagDocument(from: url)
+                        }
+                    case .failure(let error):
+                        print("RAG fileImporter error: \(error.localizedDescription)")
+                    }
                 }
-            case .failure(let error):
-                print("RAG fileImporter error: \(error.localizedDescription)")
-            }
         }
+        .messageInputViewHeight(messageViewHeight)
         .onChange(of: enableRAG) { isEnabled in
             if isEnabled {
                 refreshRagFilesList()
@@ -380,6 +391,27 @@ public struct LLMTextInput: View {
                         .font(.subheadline)
                         .lineLimit(1)
                 }
+            }
+
+            if enableRAG {
+                Button {
+                    focusedField.wrappedValue = nil
+                    isAttachmentPopoverPresented = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        isImportingRagDoc = true
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "doc.badge.plus")
+                            .foregroundColor(.accentColor)
+                            .frame(width: 22, alignment: .center)
+                        Text("rag.banner.addFile")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
             }
         }
         .frame(minWidth: 265)
