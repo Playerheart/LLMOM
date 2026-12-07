@@ -147,6 +147,19 @@ final class AIChatModel: ObservableObject {
         self.AI_typing = -Int.random(in: 0..<100000)
     }
 
+    private func sanitizeChatConfig(_ chat_config: inout Dictionary<String, AnyObject>) {
+        #if os(iOS)
+        chat_config["mlock"] = false as AnyObject
+        #endif
+
+        // Исключаем двойное оборачивание промпта (ручной prompt_format + auto_chat_template)
+        let fmt = (chat_config["prompt_format"] as? String) ?? ""
+        let trimmedFmt = fmt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFmt.isEmpty && trimmedFmt != "{{prompt}}" {
+            chat_config["auto_chat_template"] = false as AnyObject
+        }
+    }
+
     private func applyMinP(_ chat_config: Dictionary<String, AnyObject>,
                            sampleParams: inout ModelSampleParams) {
         if let minPVal = chat_config["min_p"] as? Double {
@@ -158,9 +171,7 @@ final class AIChatModel: ObservableObject {
 
     public func update_chat_params() {
         guard var chat_config = getChatInfo(self.chat?.chatName ?? "") else { return }
-        #if os(iOS)
-        chat_config["mlock"] = false as AnyObject
-        #endif
+        sanitizeChatConfig(&chat_config)
         var sampleParams = get_model_sample_param_by_config(chat_config)
         let contextParams = get_model_context_param_by_config(chat_config)
         applyMinP(chat_config, sampleParams: &sampleParams)
@@ -196,9 +207,7 @@ final class AIChatModel: ObservableObject {
             return nil
         }
 
-        #if os(iOS)
-        chat_config["mlock"] = false as AnyObject
-        #endif
+        sanitizeChatConfig(&chat_config)
 
         var model_sample_param = get_model_sample_param_by_config(chat_config)
         var model_context_param = get_model_context_param_by_config(chat_config)
