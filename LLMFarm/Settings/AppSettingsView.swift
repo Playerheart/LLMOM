@@ -29,7 +29,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             HStack {
                 Text(sectionTitleKey)
                     .font(.headline)
@@ -42,31 +42,36 @@ struct SettingsView: View {
             .padding(.horizontal, 16)
             .padding(.top, 14)
 
-            Picker("", selection: $tabIndex) {
-                Text("appSettings.tab.models").tag(0)
-                Text("appSettings.tab.download").tag(1)
-                Text("appSettings.tab.info").tag(2)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 12)
+            AppSettingTabs(index: $tabIndex)
 
-            GroupBox {
-                Group {
-                    switch tabIndex {
-                    case 0:
-                        ModelsView("models")
-                    case 1:
-                        DownloadModelsView()
-                    case 2:
-                        About()
-                    default:
-                        ModelsView("models")
-                    }
+            TabView(selection: $tabIndex) {
+                GroupBox {
+                    ModelsView("models")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+                .tag(0)
+
+                GroupBox {
+                    DownloadModelsView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+                .tag(1)
+
+                GroupBox {
+                    About()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+                .tag(2)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+            #if os(iOS)
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            #endif
         }
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
     }
