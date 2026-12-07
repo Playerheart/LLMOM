@@ -82,15 +82,17 @@ public struct LLMTextInput: View {
     }
 
     private func quickImportRagDocument(from selectedFile: URL) {
+        isIndexingRagDoc = true
         Task {
+            let docsRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name) + "/docs"
             guard let destinationFile = copyDocumentForRAG(
                 from: selectedFile,
-                toRelativeDir: GetRagDirRelPath(chat_name: aiChatModel.chat_name) + "/docs"
+                toRelativeDir: docsRelDir
             ) else {
+                isIndexingRagDoc = false
                 return
             }
 
-            isIndexingRagDoc = true
             aiChatModel.ResetRAGUrl()
             let info = getChatInfo(aiChatModel.chat_name)
             let cSize = info?["chunk_size"] as? Int ?? 256
@@ -170,9 +172,7 @@ public struct LLMTextInput: View {
 
                         Button {
                             isAttachmentPopoverPresented = false
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                isImportingRagDoc = true
-                            }
+                            isImportingRagDoc = true
                         } label: {
                             Label("rag.banner.addFile", systemImage: "plus.circle.fill")
                                 .font(.caption.weight(.medium))
@@ -257,38 +257,24 @@ public struct LLMTextInput: View {
     }
 
     public var body: some View {
-        ZStack {
-            Color.clear
-                .frame(width: 0, height: 0)
-                .fileImporter(
-                    isPresented: $isImportingRagDoc,
-                    allowedContentTypes: ragAllowedContentTypes,
-                    allowsMultipleSelection: false
-                ) { result in
-                    if let url = try? result.get().first {
-                        quickImportRagDocument(from: url)
-                    }
-                }
+        VStack(spacing: 4) {
+            activeToolsBanner
 
-            VStack(spacing: 4) {
-                activeToolsBanner
+            HStack(alignment: .bottom, spacing: 8) {
+                selectedImageThumbnail
 
-                HStack(alignment: .bottom, spacing: 8) {
-                    selectedImageThumbnail
+                attachButton
+                    .padding(.bottom, 6)
 
-                    attachButton
-                        .padding(.bottom, 6)
+                textInputCapsule
 
-                    textInputCapsule
-
-                    sendButton
-                        .disabled(disable_send())
-                        .padding(.bottom, 6)
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 6)
-                .padding(.bottom, 10)
+                sendButton
+                    .disabled(disable_send())
+                    .padding(.bottom, 6)
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
         }
         .background(.thinMaterial)
         .background {
@@ -303,6 +289,20 @@ public struct LLMTextInput: View {
             }
         }
         .messageInputViewHeight(messageViewHeight)
+        .fileImporter(
+            isPresented: $isImportingRagDoc,
+            allowedContentTypes: ragAllowedContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    quickImportRagDocument(from: url)
+                }
+            case .failure(let error):
+                print("RAG fileImporter error: \(error.localizedDescription)")
+            }
+        }
         .onChange(of: enableRAG) { isEnabled in
             if isEnabled {
                 refreshRagFilesList()
