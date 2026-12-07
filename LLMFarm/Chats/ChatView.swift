@@ -265,6 +265,8 @@ struct ChatView: View {
                     Button("chat.clear.button.clear", role: .destructive) {
                         aiChatModel.messages = []
                         save_chat_history(aiChatModel.messages, aiChatModel.chat_name + ".json")
+                        ChatMemoryManager.shared.clearMemory(for: aiChatModel.chat_name)
+                        WebSearchService.clearCache()
                         clearChatButtonIcon = "checkmark"
                         hard_reload_chat()
                         run_after_delay(delay: 1200) { clearChatButtonIcon = "eraser.line.dashed.fill" }
