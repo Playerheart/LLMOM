@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import NaturalLanguage
 
 struct ChatMemoryTurn: Codable, Identifiable {
     let id: UUID
@@ -15,18 +16,18 @@ struct ChatMemoryTurn: Codable, Identifiable {
 struct ChatMemoryRecord: Codable {
     var chatName: String
     var updatedAt: Date
-    var keyFacts: [String]
+    var activeTopicEntities: [String]
     var recentTurns: [ChatMemoryTurn]
 }
 
-/// Локальное персистентное хранилище контекстной памяти в разбивке по каждому чату.
-/// Хранит компактную историю чистых реплик и выжимку ключевых фактов в `Documents/documents/<chat_name>/memory.json`.
+/// Локальное персистентное хранилище контекстной памяти чата с использованием Apple NaturalLanguage (NLTagger)
+/// для точного выделения именованных сущностей (персон, мест, организаций) без словесного мусора.
 final class ChatMemoryManager {
     static let shared = ChatMemoryManager()
 
     private let lock = NSLock()
     private let maxRecentTurns = 8
-    private let maxKeyFacts = 12
+    private let maxTopicEntities = 6
 
     private init() {}
 
@@ -48,7 +49,7 @@ final class ChatMemoryManager {
         guard let url = memoryFileURL(for: chatName),
               let data = try? Data(contentsOf: url),
               let record = try? JSONDecoder().decode(ChatMemoryRecord.self, from: data) else {
-            return ChatMemoryRecord(chatName: chatName, updatedAt: Date(), keyFacts: [], recentTurns: [])
+            return ChatMemoryRecord(chatName: chatName, updatedAt: Date(), activeTopicEntities: [], recentTurns: [])
         }
         return record
     }
@@ -61,7 +62,6 @@ final class ChatMemoryManager {
         try? data.write(to: url, options: .atomic)
     }
 
-    /// Синхронизирует память чата из массива сообщений (если `memory.json` ещё не создан или устарел).
     func syncFromMessagesIfNeeded(chatName: String, messages: [Message]) {
         guard !chatName.isEmpty else { return }
         var record = loadMemory(for: chatName)
@@ -75,8 +75,9 @@ final class ChatMemoryManager {
             let role = (msg.sender == .user) ? "user" : "assistant"
             let clean = String(msg.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(650))
             record.recentTurns.append(ChatMemoryTurn(id: msg.id, role: role, text: clean, timestamp: Date()))
-            if role == "user" {
-                record.keyFacts = mergeFacts(existing: record.keyFacts, newFacts: extractFacts(from: clean))
+            let entities = extractNamedEntities(from: clean)
+            if !entities.isEmpty {
+                record.activeTopicEntities = mergeEntities(existing: record.activeTopicEntities, newEntities: entities)
             }
         }
         record.updatedAt = Date()
@@ -85,7 +86,6 @@ final class ChatMemoryManager {
         lock.unlock()
     }
 
-    /// Записывает чистую реплику пользователя и обновляет ключевые факты чата.
     func recordUserTurn(chatName: String, text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chatName.isEmpty, !trimmed.isEmpty else { return }
@@ -102,9 +102,9 @@ final class ChatMemoryManager {
             record.recentTurns.removeFirst(record.recentTurns.count - maxRecentTurns)
         }
 
-        let extracted = extractFacts(from: compact)
+        let extracted = extractNamedEntities(from: compact)
         if !extracted.isEmpty {
-            record.keyFacts = mergeFacts(existing: record.keyFacts, newFacts: extracted)
+            record.activeTopicEntities = mergeEntities(existing: record.activeTopicEntities, newEntities: extracted)
         }
         record.updatedAt = Date()
 
@@ -113,7 +113,6 @@ final class ChatMemoryManager {
         lock.unlock()
     }
 
-    /// Записывает итоговый ответ ассистента в память чата и фиксирует упомянутые сущности/произведения.
     func recordAssistantTurn(chatName: String, text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chatName.isEmpty, !trimmed.isEmpty else { return }
@@ -126,9 +125,14 @@ final class ChatMemoryManager {
             record.recentTurns.removeFirst(record.recentTurns.count - maxRecentTurns)
         }
 
-        let extracted = extractFacts(from: compact)
-        if !extracted.isEmpty {
-            record.keyFacts = mergeFacts(existing: record.keyFacts, newFacts: extracted)
+        // Извлекаем сущности только из осмысленного ответа (не из отказа)
+        let lower = compact.lowercased()
+        let isRefusal = lower.contains("не упоминается в источниках") || lower.contains("нет информации в источниках")
+        if !isRefusal {
+            let extracted = extractNamedEntities(from: compact)
+            if !extracted.isEmpty {
+                record.activeTopicEntities = mergeEntities(existing: record.activeTopicEntities, newEntities: extracted)
+            }
         }
         record.updatedAt = Date()
 
@@ -137,7 +141,6 @@ final class ChatMemoryManager {
         lock.unlock()
     }
 
-    /// Полностью очищает память конкретного чата (вызывается при нажатии «Очистить историю»).
     func clearMemory(for chatName: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -145,104 +148,129 @@ final class ChatMemoryManager {
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// Возвращает компактный текстовый контекст из последних реплик для обогащения коротких поисковых запросов.
-    func recentContextKeywords(for chatName: String, excluding currentQuery: String) -> String {
+    /// Возвращает 1–2 главные сущности текущей темы разговора (например, «Биг-Бен», «Пушкин»)
+    /// для разрешения местоимений и неполных вопросов («В каком году построено здание?», «Что означает это слово?»).
+    func activeTopicHint(for chatName: String, excluding currentQuery: String) -> String {
+        let record = loadMemory(for: chatName)
+        let currentLower = currentQuery.lowercased()
+
+        // Сначала ищем сущности в самом последнем обмене репликами (самый свежий фокус диалога)
+        var turns = record.recentTurns
+        if let last = turns.last, last.role == "user",
+           last.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == currentLower.trimmingCharacters(in: .whitespacesAndNewlines) {
+            turns.removeLast()
+        }
+
+        if let lastAssistant = turns.last(where: { $0.role == "assistant" }) {
+            let recentEntities = extractNamedEntities(from: lastAssistant.text)
+                .filter { !currentLower.contains($0.lowercased()) }
+            if !recentEntities.isEmpty {
+                return recentEntities.prefix(2).joined(separator: " ")
+            }
+        }
+
+        if let lastUser = turns.last(where: { $0.role == "user" }) {
+            let userEntities = extractNamedEntities(from: lastUser.text)
+                .filter { !currentLower.contains($0.lowercased()) }
+            if !userEntities.isEmpty {
+                return userEntities.prefix(2).joined(separator: " ")
+            }
+        }
+
+        let fallback = record.activeTopicEntities
+            .suffix(2)
+            .filter { !currentLower.contains($0.lowercased()) }
+        return fallback.joined(separator: " ")
+    }
+
+    /// Формирует историю диалога ТОЛЬКО при холодном старте (`nPast == 0`),
+    /// чтобы не дублировать уже загруженный в KV-кэш контекст.
+    func buildColdStartDialogueBlock(
+        for chatName: String,
+        excluding currentQuery: String,
+        maxChars: Int = 1500
+    ) -> String {
         let record = loadMemory(for: chatName)
         var turns = record.recentTurns
         if let last = turns.last, last.role == "user",
            last.text.trimmingCharacters(in: .whitespacesAndNewlines) == currentQuery.trimmingCharacters(in: .whitespacesAndNewlines) {
             turns.removeLast()
         }
-        let turnsPart = turns.suffix(4).map { String($0.text.prefix(220)) }.joined(separator: " ")
-        let factsPart = record.keyFacts.suffix(4).joined(separator: " ")
-        return "\(factsPart) \(turnsPart)".trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+        let recent = turns.suffix(6)
+        guard !recent.isEmpty else { return "" }
 
-    /// Формирует структурированный блок памяти чата для вставки в промпт,
-    /// когда KV-кэш сброшен или при работе с внешними источниками (RAG/Web).
-    func buildPromptMemoryBlock(
-        for chatName: String,
-        excluding currentQuery: String,
-        includeFullRecentTurns: Bool,
-        maxChars: Int = 1400
-    ) -> String {
-        let record = loadMemory(for: chatName)
-        var sections: [String] = []
-
-        if !record.keyFacts.isEmpty {
-            sections.append("Ключевые темы и факты этого чата: " + record.keyFacts.joined(separator: "; "))
+        let lines = recent.map { turn in
+            let label = (turn.role == "user") ? "Пользователь" : "Ассистент"
+            return "\(label): \(String(turn.text.prefix(450)))"
         }
-
-        if includeFullRecentTurns {
-            var turns = record.recentTurns
-            if let last = turns.last, last.role == "user",
-               last.text.trimmingCharacters(in: .whitespacesAndNewlines) == currentQuery.trimmingCharacters(in: .whitespacesAndNewlines) {
-                turns.removeLast()
-            }
-            let recent = turns.suffix(6)
-            if !recent.isEmpty {
-                let dialogueLines = recent.map { turn in
-                    let label = (turn.role == "user") ? "Пользователь" : "Ассистент"
-                    return "\(label): \(String(turn.text.prefix(420)))"
-                }
-                sections.append("Недавние реплики диалога:\n" + dialogueLines.joined(separator: "\n"))
-            }
-        }
-
-        let joined = sections.joined(separator: "\n")
+        let joined = "Предыдущие сообщения этого диалога:\n" + lines.joined(separator: "\n")
         if joined.count <= maxChars {
             return joined
         }
         return String(joined.suffix(maxChars))
     }
 
-    // MARK: - Извлечение ключевых сущностей и тем без лишних затрат на инференс
+    // MARK: - Выделение именованных сущностей через Apple NaturalLanguage
 
-    private func extractFacts(from text: String) -> [String] {
-        var found: [String] = []
+    private func extractNamedEntities(from text: String) -> [String] {
+        var entities: [String] = []
 
-        // 1. Названия в кавычках («...» или "...")
+        // 1. Названия в кавычках («Евгений Онегин», «Биг-Бен»)
         let quotePatterns = ["«([^»]{2,45})»", "\"([^\"]{2,45})\""]
         for pattern in quotePatterns {
             if let regex = try? NSRegularExpression(pattern: pattern) {
                 let nsText = text as NSString
                 let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-                for match in matches.prefix(3) where match.numberOfRanges > 1 {
+                for match in matches.prefix(2) where match.numberOfRanges > 1 {
                     let val = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if val.count >= 2 && !found.contains(val) {
-                        found.append("«\(val)»")
+                    if val.count >= 2 && !entities.contains(val) {
+                        entities.append(val)
                     }
                 }
             }
         }
 
-        // 2. Имена собственные / фамилии (слова с заглавной буквы в середине текста, длиной >= 4)
-        let tokens = text.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 4 }
-        let skipCapitalized: Set<String> = [
-            "Пользователь", "Ассистент", "Согласно", "Среди", "Когда", "Если", "Также",
-            "Однако", "Поэтому", "Материалы", "Правила", "Сообщение", "Стихотворение", "Текст"
-        ]
-        for (idx, word) in tokens.enumerated() where idx > 0 {
-            guard let first = word.first, first.isUppercase else { continue }
-            if !skipCapitalized.contains(word) && !found.contains(word) {
-                found.append(word)
+        // 2. Именованные сущности (Персоны, Географические названия, Организации) через NLTagger
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = text
+        let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
+        let allowedTags: Set<NLTag> = [.personalName, .placeName, .organizationName]
+
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType, options: options) { tag, tokenRange in
+            if let tag = tag, allowedTags.contains(tag) {
+                let entity = String(text[tokenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if entity.count >= 3 && !entities.contains(where: { $0.lowercased() == entity.lowercased() }) {
+                    entities.append(entity)
+                }
             }
-            if found.count >= 5 { break }
+            return entities.count < 4
         }
 
-        return found
+        // 3. Дефисные имена собственные (например, Биг-Бен, Олд-Бейли, Санкт-Петербург)
+        if let hyphenRegex = try? NSRegularExpression(pattern: "\\b[А-ЯЁA-Z][а-яёa-z]+-[А-ЯЁA-Zа-яёa-z]{2,}\\b") {
+            let nsText = text as NSString
+            let matches = hyphenRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+            for match in matches.prefix(2) {
+                let val = nsText.substring(with: match.range)
+                if !entities.contains(where: { $0.lowercased() == val.lowercased() }) {
+                    entities.insert(val, at: 0)
+                }
+            }
+        }
+
+        return Array(entities.prefix(4))
     }
 
-    private func mergeFacts(existing: [String], newFacts: [String]) -> [String] {
+    private func mergeEntities(existing: [String], newEntities: [String]) -> [String] {
         var result = existing
-        for fact in newFacts {
-            if let idx = result.firstIndex(where: { $0.lowercased() == fact.lowercased() }) {
+        for item in newEntities {
+            if let idx = result.firstIndex(where: { $0.lowercased() == item.lowercased() }) {
                 result.remove(at: idx)
             }
-            result.append(fact)
+            result.append(item)
         }
-        if result.count > maxKeyFacts {
-            result.removeFirst(result.count - maxKeyFacts)
+        if result.count > maxTopicEntities {
+            result.removeFirst(result.count - maxTopicEntities)
         }
         return result
     }
