@@ -123,7 +123,7 @@ public struct LLMTextInput: View {
                         Image(systemName: "globe")
                             .foregroundColor(.blue)
                             .font(.caption)
-                        Text("chat.webSearch.active")
+                        Text(NSLocalizedString("chat.webSearch.active", comment: ""))
                             .font(.caption)
                             .foregroundColor(.blue)
                             .lineLimit(1)
@@ -317,14 +317,20 @@ public struct LLMTextInput: View {
     }
 
     private var popoverContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             if showAttachmentBtn {
                 PhotosPicker(
                     selection: $selectedPhoto,
                     matching: .images
                 ) {
-                    Label("chat.attach.image", systemImage: "photo.badge.plus")
-                        .font(.subheadline)
+                    HStack(spacing: 10) {
+                        Image(systemName: "photo.badge.plus")
+                            .frame(width: 22, alignment: .center)
+                        Text(NSLocalizedString("chat.attach.image", comment: ""))
+                        Spacer()
+                    }
+                    .font(.subheadline)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .task(id: selectedPhoto) {
@@ -342,21 +348,34 @@ public struct LLMTextInput: View {
                         }
                     }
                 }
+
+                Divider()
             }
 
             Toggle(isOn: $enableWebSearch) {
-                Label("chat.webSearch.toggle", systemImage: "globe")
-                    .font(.subheadline)
+                HStack(spacing: 10) {
+                    Image(systemName: "globe")
+                        .foregroundColor(.accentColor)
+                        .frame(width: 22, alignment: .center)
+                    Text(NSLocalizedString("chat.webSearch.toggle", comment: ""))
+                        .font(.subheadline)
+                        .lineLimit(1)
+                }
             }
-            .fixedSize()
 
             Toggle(isOn: $enableRAG) {
-                Label("chat.rag.toggle", systemImage: "doc.text.magnifyingglass")
-                    .font(.subheadline)
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .foregroundColor(.accentColor)
+                        .frame(width: 22, alignment: .center)
+                    Text(NSLocalizedString("chat.rag.toggle", comment: ""))
+                        .font(.subheadline)
+                        .lineLimit(1)
+                }
             }
-            .fixedSize()
         }
-        .padding(14)
+        .frame(minWidth: 265)
+        .padding(16)
         .presentationCompactAdaptation(.popover)
     }
 
