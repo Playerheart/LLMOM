@@ -146,11 +146,11 @@ private func splitTextFromFiles(chunkSize: Int, chunkOverlap: Int) {
 
     if fileInfoArray.isEmpty {
         for item in folderContents {
-            let itemURL = URL(fileURLWithPath: item.path)
+            let itemURL = item.url
             if !Files.isDirectory(url: itemURL),
                let rawText = try? String(contentsOf: itemURL, encoding: .utf8),
                !rawText.isEmpty {
-                fileInfoArray.append(Files.FileTextContents(fileUrl: itemURL, text: rawText))
+                fileInfoArray.append(Files.FileTextContents(id: UUID(), text: rawText, fileUrl: itemURL))
             }
         }
     }
