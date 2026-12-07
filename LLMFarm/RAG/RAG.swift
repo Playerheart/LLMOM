@@ -12,6 +12,7 @@ import SimilaritySearchKitMiniLMMultiQA
 
 private var chunkSize: Int = 256
 private var chunkOverlap: Int = 100
+private var scannedTargetURL: URL?
 private var folderContents: [DiskItem]?
 private var folderTextIds: [String]?
 private var folderTextChunks: [String]?
@@ -125,6 +126,7 @@ public func updateIndexComponents(currentModel: EmbeddingModelType,
 }
 
 private func fetchFolderContents(url: URL) async {
+    scannedTargetURL = url
     var folderContentsToShow: [DiskItem] = []
     if Files.isDirectory(url: url) {
         if let folder = await files.scanDirectory(url: url) {
@@ -140,19 +142,33 @@ func getTokenLength(_ text: String) -> Int {
     return BertTokenizer().tokenize(text: text).count
 }
 
+private func collectFallbackTextFiles(at url: URL) -> [Files.FileTextContents] {
+    var collected: [Files.FileTextContents] = []
+    let fm = FileManager.default
+    var fileURLs: [URL] = []
+
+    if Files.isDirectory(url: url) {
+        if let items = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            fileURLs = items.filter { !Files.isDirectory(url: $0) }
+        }
+    } else {
+        fileURLs = [url]
+    }
+
+    for fileURL in fileURLs {
+        if let rawText = try? String(contentsOf: fileURL, encoding: .utf8), !rawText.isEmpty {
+            collected.append(Files.FileTextContents(id: UUID(), text: rawText, fileUrl: fileURL))
+        }
+    }
+    return collected
+}
+
 private func splitTextFromFiles(chunkSize: Int, chunkOverlap: Int) {
     guard let folderContents = folderContents else { return }
     var fileInfoArray = Files.extractText(fromDiskItems: folderContents)
 
-    if fileInfoArray.isEmpty {
-        for item in folderContents {
-            let itemURL = URL(fileURLWithPath: item.path)
-            if !Files.isDirectory(url: itemURL),
-               let rawText = try? String(contentsOf: itemURL, encoding: .utf8),
-               !rawText.isEmpty {
-                fileInfoArray.append(Files.FileTextContents(id: UUID(), text: rawText, fileUrl: itemURL))
-            }
-        }
+    if fileInfoArray.isEmpty, let targetURL = scannedTargetURL {
+        fileInfoArray = collectFallbackTextFiles(at: targetURL)
     }
 
     var chunkTextArray: [String] = []
