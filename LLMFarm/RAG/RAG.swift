@@ -61,7 +61,6 @@ public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: Str
     let destinationDir = documentsPath.appendingPathComponent(relDir)
     try? FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
 
-    // Расширения, которые SimilaritySearchKit.Files.extractText читает напрямую
     let nativeReaderExts: Set<String> = ["pdf", "txt", "md", "json", "csv", "swift", "py", "js", "ts", "html", "xml", "yml", "yaml"]
     var targetName = selectedFile.lastPathComponent
     let ext = selectedFile.pathExtension.lowercased()
@@ -145,11 +144,13 @@ private func splitTextFromFiles(chunkSize: Int, chunkOverlap: Int) {
     guard let folderContents = folderContents else { return }
     var fileInfoArray = Files.extractText(fromDiskItems: folderContents)
 
-    // Резервное прямое чтение UTF-8, если SimilaritySearchKit вернул пустой список для текстового файла
     if fileInfoArray.isEmpty {
-        for item in folderContents where !Files.isDirectory(url: item.url) {
-            if let rawText = try? String(contentsOf: item.url, encoding: .utf8), !rawText.isEmpty {
-                fileInfoArray.append((fileUrl: item.url, text: rawText))
+        for item in folderContents {
+            let itemURL = URL(fileURLWithPath: item.path)
+            if !Files.isDirectory(url: itemURL),
+               let rawText = try? String(contentsOf: itemURL, encoding: .utf8),
+               !rawText.isEmpty {
+                fileInfoArray.append(Files.FileTextContents(fileUrl: itemURL, text: rawText))
             }
         }
     }
