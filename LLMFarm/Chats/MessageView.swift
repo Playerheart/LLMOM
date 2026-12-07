@@ -44,6 +44,31 @@ struct MessageView: View {
         var sender: Message.Sender
         @State var showRag = false
 
+        /// Подготавливает потоковый текст для живого рендеринга Markdown:
+        /// если модель открыла блок кода ``` и ещё не дописала закрывающие ```,
+        /// временно закрывает его для корректной отрисовки в реальном времени.
+        private func streamingMarkdownReadyText(_ raw: String) -> String {
+            let fenceCount = raw.components(separatedBy: "```").count - 1
+            if fenceCount % 2 != 0 {
+                return raw + "\n```"
+            }
+            return raw
+        }
+
+        @ViewBuilder
+        private func styledMarkdownView(_ text: String) -> some View {
+            switch chatStyle {
+            case "DocC":
+                Markdown(text).markdownTheme(.docC).textSelection(.enabled)
+            case "Basic":
+                Markdown(text).markdownTheme(.basic).textSelection(.enabled)
+            case "GitHub":
+                Markdown(text).markdownTheme(.gitHub).textSelection(.enabled)
+            default:
+                Text(text).textSelection(.enabled)
+            }
+        }
+
         var body: some View {
             switch message.state {
             case .none:
@@ -91,25 +116,17 @@ struct MessageView: View {
                 }
 
             case .predicting:
-                HStack(alignment: .bottom, spacing: 6) {
-                    Text(message.text)
-                        .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 6) {
+                    if !message.text.isEmpty {
+                        styledMarkdownView(streamingMarkdownReadyText(message.text))
+                    }
                     ProgressView()
                         .scaleEffect(0.75)
                 }
 
             case .predicted(totalSecond: let totalSecond):
                 VStack(alignment: .leading, spacing: 6) {
-                    switch chatStyle {
-                    case "DocC":
-                        Markdown(message.text).markdownTheme(.docC).textSelection(.enabled)
-                    case "Basic":
-                        Markdown(message.text).markdownTheme(.basic).textSelection(.enabled)
-                    case "GitHub":
-                        Markdown(message.text).markdownTheme(.gitHub).textSelection(.enabled)
-                    default:
-                        Text(message.text).textSelection(.enabled)
-                    }
+                    styledMarkdownView(message.text)
                     if message.tokens_count == 0 {
                         Text(String(
                             format: NSLocalizedString("message.stats.timeAndSpeed", comment: ""),
