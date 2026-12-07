@@ -81,18 +81,11 @@ public struct LLMTextInput: View {
         attachedRagFiles = list.compactMap { $0["file_name"] }
     }
 
-    private func quickImportRagDocument(from selectedFile: URL) {
+    private func quickImportRagDocuments(from selectedFiles: [URL]) {
+        guard !selectedFiles.isEmpty else { return }
         isIndexingRagDoc = true
         Task {
             let docsRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name) + "/docs"
-            guard let destinationFile = copyDocumentForRAG(
-                from: selectedFile,
-                toRelativeDir: docsRelDir
-            ) else {
-                isIndexingRagDoc = false
-                return
-            }
-
             aiChatModel.ResetRAGUrl()
             let info = getChatInfo(aiChatModel.chat_name)
             let cSize = info?["chunk_size"] as? Int ?? 256
@@ -101,15 +94,24 @@ public struct LLMTextInput: View {
             let metric = getComparisonAlgorithmFromStr(info?["comparison_algorithm"] as? String ?? "")
             let splitter = getChunkMethodFromStr(info?["chunk_method"] as? String ?? "")
 
-            await addFileToIndex(
-                fileURL: destinationFile,
-                ragURL: aiChatModel.ragUrl,
-                currentModel: embModel,
-                comparisonAlgorithm: metric,
-                chunkMethod: splitter,
-                customChunkSize: cSize,
-                customChunkOverlap: cOverlap
-            )
+            for selectedFile in selectedFiles {
+                guard let destinationFile = copyDocumentForRAG(
+                    from: selectedFile,
+                    toRelativeDir: docsRelDir
+                ) else {
+                    continue
+                }
+
+                await addFileToIndex(
+                    fileURL: destinationFile,
+                    ragURL: aiChatModel.ragUrl,
+                    currentModel: embModel,
+                    comparisonAlgorithm: metric,
+                    chunkMethod: splitter,
+                    customChunkSize: cSize,
+                    customChunkOverlap: cOverlap
+                )
+            }
             aiChatModel.ragIndexLoaded = true
             refreshRagFilesList()
             isIndexingRagDoc = false
@@ -295,24 +297,33 @@ public struct LLMTextInput: View {
                     }
             }
         }
-        .background {
-            Color.clear
-                .frame(width: 0, height: 0)
-                .fileImporter(
-                    isPresented: $isImportingRagDoc,
-                    allowedContentTypes: ragAllowedContentTypes,
-                    allowsMultipleSelection: false
-                ) { result in
-                    switch result {
-                    case .success(let urls):
-                        if let url = urls.first {
-                            quickImportRagDocument(from: url)
-                        }
-                    case .failure(let error):
-                        print("RAG fileImporter error: \(error.localizedDescription)")
-                    }
+#if os(iOS)
+        .sheet(isPresented: $isImportingRagDoc) {
+            RAGDocumentPickerView(
+                onPickURLs: { urls in
+                    isImportingRagDoc = false
+                    quickImportRagDocuments(from: urls)
+                },
+                onCancel: {
+                    isImportingRagDoc = false
                 }
+            )
+            .ignoresSafeArea()
         }
+#else
+        .fileImporter(
+            isPresented: $isImportingRagDoc,
+            allowedContentTypes: ragAllowedContentTypes,
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                quickImportRagDocuments(from: urls)
+            case .failure(let error):
+                print("RAG fileImporter error: \(error.localizedDescription)")
+            }
+        }
+#endif
         .messageInputViewHeight(messageViewHeight)
         .onChange(of: enableRAG) { isEnabled in
             if isEnabled {
