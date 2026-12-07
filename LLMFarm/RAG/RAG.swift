@@ -21,26 +21,25 @@ private var folderTextMetadata: [[String: String]]?
 var files = Files()
 
 /// Единый список разрешённых UTTypes для выбора документов, логов и исходников в iOS/macOS.
+/// Важно: НЕ включать `.item` и `.data`, так как в iOS UIDocumentPickerViewController
+/// наличие базового `.item` вместе с конкретными типами делает PDF и TXT недоступными (серыми).
 public let ragAllowedContentTypes: [UTType] = {
     var types: [UTType] = [
-        .item,
-        .data,
-        .content,
+        .pdf,
         .plainText,
+        .utf8PlainText,
         .text,
         .sourceCode,
-        .pdf,
         .json,
         .xml,
         .yaml,
         .commaSeparatedText,
         .tabSeparatedText
     ]
-    if let logType = UTType(filenameExtension: "log") {
-        types.append(logType)
-    }
-    if let mdType = UTType(filenameExtension: "md") {
-        types.append(mdType)
+    for ext in ["log", "md", "markdown", "txt", "csv", "swift", "py", "js", "ts", "html", "yml", "yaml", "ini", "conf"] {
+        if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
+            types.append(ut)
+        }
     }
     return types
 }()
