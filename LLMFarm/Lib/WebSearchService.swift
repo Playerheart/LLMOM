@@ -15,25 +15,42 @@ struct WebSearchSnippet: Identifiable {
 
 enum WebSearchService {
 
-    /// Выполняет поиск в интернете (Wikipedia API + DuckDuckGo) без необходимости API-ключей
-    /// и формирует структурированный контекст для локальной LLM.
-    static func searchAndBuildPrompt(query: String, maxResults: Int = 3) async -> (prompt: String, hasResults: Bool) {
+    /// Выполняет поиск в интернете (Wikisource + Wikipedia API + DuckDuckGo) с учётом контекста диалога
+    /// и формирует структурированный блок источников для локальной LLM.
+    static func searchAndBuildPrompt(
+        query: String,
+        recentDialogueContext: String = "",
+        maxResults: Int = 3
+    ) async -> (prompt: String, hasResults: Bool) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return (query, false)
         }
 
-        let isCyrillic = trimmed.range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
+        let effectiveSearchQuery = buildContextualSearchQuery(
+            currentQuery: trimmed,
+            recentDialogueContext: recentDialogueContext
+        )
+
+        let combinedLangCheck = trimmed + " " + recentDialogueContext
+        let isCyrillic = combinedLangCheck.range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
         let wikiLang = isCyrillic ? "ru" : "en"
 
-        async let wikiResults = searchWikipedia(query: trimmed, lang: wikiLang, limit: maxResults)
-        async let ddgResults = searchDuckDuckGo(query: trimmed, limit: maxResults)
+        async let wikisourceResults = searchWikisource(query: effectiveSearchQuery, lang: wikiLang, limit: 2)
+        async let wikiResults = searchWikipedia(query: effectiveSearchQuery, lang: wikiLang, limit: maxResults)
+        async let ddgResults = searchDuckDuckGo(query: effectiveSearchQuery, limit: 2)
 
         var combined: [WebSearchSnippet] = []
+        let ws = await wikisourceResults
         let w = await wikiResults
         let d = await ddgResults
 
-        combined.append(contentsOf: w)
+        combined.append(contentsOf: ws)
+        for item in w where combined.count < maxResults + 1 {
+            if !combined.contains(where: { $0.title.lowercased() == item.title.lowercased() }) {
+                combined.append(item)
+            }
+        }
         for item in d where combined.count < maxResults + 1 {
             if !combined.contains(where: { $0.title.lowercased() == item.title.lowercased() }) {
                 combined.append(item)
@@ -57,19 +74,121 @@ enum WebSearchService {
 
         let sourcesText = contextBlocks.joined(separator: "\n\n---\n\n")
         let groundedPrompt = """
-        Используй приведённые ниже актуальные сведения из интернета для точного ответа на вопрос пользователя.
+        Учитывай историю нашего текущего диалога и приведённые ниже материалы из интернета (поисковый запрос: «\(effectiveSearchQuery)»).
         Правила:
-        1. Опирайся строго на факты, цитаты и даты из источников ниже.
-        2. Ничего не выдумывай от себя. Если в источниках нет точного ответа, честно сообщи об этом.
-        3. Отвечай на языке вопроса пользователя.
+        1. Связывай текущий запрос пользователя с предыдущими сообщениями в диалоге (если пользователь выбирает вариант из твоего прошлого ответа, отвечай именно по этой теме).
+        2. Опирайся на факты и тексты из источников ниже, не выдумывая цитат или дат.
+        3. Отвечай на языке пользователя.
 
-        Источники из интернета:
+        Материалы из интернета:
         \(sourcesText)
 
-        Вопрос пользователя: \(trimmed)
+        Сообщение пользователя: \(trimmed)
         """
 
         return (groundedPrompt, true)
+    }
+
+    /// Если сообщение пользователя короткое (например, выбор пункта «Лисица» из прошлого ответа),
+    /// добавляет ключевые слова из недавнего контекста диалога для точного веб-поиска.
+    private static func buildContextualSearchQuery(currentQuery: String, recentDialogueContext: String) -> String {
+        let words = currentQuery
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+
+        guard words.count <= 4, !recentDialogueContext.isEmpty else {
+            return currentQuery
+        }
+
+        let stopWords: Set<String> = [
+            "привет", "здравствуйте", "спасибо", "пожалуйста", "скажи", "расскажи",
+            "напиши", "покажи", "найди", "какой", "какая", "какие", "любое", "любой",
+            "источниках", "интернета", "вопрос", "пользователя", "правила", "информацию",
+            "уточните", "помочь", "вариантах", "сборнике", "стихотворения", "стихотворение",
+            "hello", "please", "tell", "about", "what", "which", "would", "could"
+        ]
+
+        let contextWords = recentDialogueContext
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { word in
+                let lower = word.lowercased()
+                return lower.count >= 4
+                    && !stopWords.contains(lower)
+                    && !words.contains(where: { $0.lowercased() == lower })
+            }
+
+        var uniqueKeywords: [String] = []
+        for w in contextWords {
+            if !uniqueKeywords.contains(where: { $0.lowercased() == w.lowercased() }) {
+                uniqueKeywords.append(w)
+            }
+            if uniqueKeywords.count >= 4 {
+                break
+            }
+        }
+
+        guard !uniqueKeywords.isEmpty else {
+            return currentQuery
+        }
+
+        return "\(uniqueKeywords.joined(separator: " ")) \(currentQuery)"
+    }
+
+    // MARK: - Wikisource API (полные тексты стихов, книг и первоисточников)
+
+    private static func searchWikisource(query: String, lang: String, limit: Int) async -> [WebSearchSnippet] {
+        var components = URLComponents(string: "https://\(lang).wikisource.org/w/api.php")
+        components?.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(name: "list", value: "search"),
+            URLQueryItem(name: "srsearch", value: query),
+            URLQueryItem(name: "srlimit", value: String(limit)),
+            URLQueryItem(name: "utf8", value: "1"),
+            URLQueryItem(name: "format", value: "json")
+        ]
+
+        guard let url = components?.url else { return [] }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 7.0
+        request.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let queryDict = json["query"] as? [String: Any],
+                  let searchArray = queryDict["search"] as? [[String: Any]] else {
+                return []
+            }
+
+            var results: [WebSearchSnippet] = []
+            for item in searchArray.prefix(limit) {
+                guard let title = item["title"] as? String else { continue }
+                let encodedTitle = title.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? title
+                let pageURL = "https://\(lang).wikisource.org/wiki/\(encodedTitle)"
+
+                if results.isEmpty, let fullText = await fetchMediaWikiPlainExtract(host: "\(lang).wikisource.org", title: title, maxChars: 1400), !fullText.isEmpty {
+                    results.append(WebSearchSnippet(
+                        title: title,
+                        snippet: fullText,
+                        url: pageURL,
+                        source: "Wikisource (\(lang.uppercased()))"
+                    ))
+                } else {
+                    let cleanSnippet = stripHTML((item["snippet"] as? String) ?? "")
+                    if !cleanSnippet.isEmpty {
+                        results.append(WebSearchSnippet(
+                            title: title,
+                            snippet: cleanSnippet,
+                            url: pageURL,
+                            source: "Wikisource (\(lang.uppercased()))"
+                        ))
+                    }
+                }
+            }
+            return results
+        } catch {
+            return []
+        }
     }
 
     // MARK: - Wikipedia OpenSearch + Summary API
@@ -87,7 +206,7 @@ enum WebSearchService {
 
         guard let url = components?.url else { return [] }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 8.0
+        request.timeoutInterval = 7.0
         request.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
 
         do {
@@ -106,7 +225,6 @@ enum WebSearchService {
                 let encodedTitle = title.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? title
                 let articleURL = "https://\(lang).wikipedia.org/wiki/\(encodedTitle)"
 
-                // Подтягиваем краткую выжимку первой статьи для большей полноты фактов
                 if results.isEmpty, let summary = await fetchWikipediaExtract(title: title, lang: lang), !summary.isEmpty {
                     results.append(WebSearchSnippet(
                         title: title,
@@ -126,6 +244,42 @@ enum WebSearchService {
             return results
         } catch {
             return []
+        }
+    }
+
+    private static func fetchMediaWikiPlainExtract(host: String, title: String, maxChars: Int) async -> String? {
+        var components = URLComponents(string: "https://\(host)/w/api.php")
+        components?.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(name: "prop", value: "extracts"),
+            URLQueryItem(name: "explaintext", value: "1"),
+            URLQueryItem(name: "titles", value: title),
+            URLQueryItem(name: "format", value: "json")
+        ]
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 6.0
+        request.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let queryDict = json["query"] as? [String: Any],
+                  let pages = queryDict["pages"] as? [String: Any] else {
+                return nil
+            }
+            for (_, pageVal) in pages {
+                if let pageDict = pageVal as? [String: Any],
+                   let extract = pageDict["extract"] as? String {
+                    let trimmed = extract.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return trimmed.count > maxChars ? String(trimmed.prefix(maxChars)) + "…" : trimmed
+                    }
+                }
+            }
+            return nil
+        } catch {
+            return nil
         }
     }
 
@@ -164,7 +318,7 @@ enum WebSearchService {
 
         guard let url = components?.url else { return [] }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 8.0
+        request.timeoutInterval = 7.0
         request.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
 
         do {
