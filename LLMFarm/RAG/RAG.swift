@@ -21,26 +21,16 @@ private var folderTextMetadata: [[String: String]]?
 var files = Files()
 
 /// Единый список разрешённых UTTypes для выбора документов, логов и исходников в iOS/macOS.
-public let ragAllowedContentTypes: [UTType] = {
-    var types: [UTType] = [
-        .pdf,
-        .plainText,
-        .utf8PlainText,
-        .text,
-        .sourceCode,
-        .json,
-        .xml,
-        .yaml,
-        .commaSeparatedText,
-        .tabSeparatedText
-    ]
-    for ext in ["log", "md", "markdown", "txt", "csv", "swift", "py", "js", "ts", "html", "yml", "yaml", "ini", "conf"] {
-        if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
-            types.append(ut)
-        }
-    }
-    return types
-}()
+/// Используем `.item` и `.data` первым элементом, чтобы системный UIDocumentPicker на iOS
+/// всегда открывался без фильтрационной блокировки провайдеров iCloud / «На iPhone».
+public let ragAllowedContentTypes: [UTType] = [
+    .item,
+    .data,
+    .content,
+    .pdf,
+    .plainText,
+    .text
+]
 
 /// Безопасно копирует выбранный пользователем файл (включая iCloud Drive и сторонние провайдеры «Файлов»)
 /// через NSFileCoordinator в песочницу чата.
