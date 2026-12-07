@@ -547,6 +547,54 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "message.copy.code": "Copy code",
         "message.copied.code": "Code copied"
     ]
+}
+
+// MARK: - Inference Diagnostics (embedded in compiled target)
+
+struct InferenceDiagnosticSession: Identifiable, Codable {
+    let id: UUID
+    let timestamp: Date
+    let chatName: String
+    let modelName: String
+    let promptText: String
+    let systemPrompt: String
+    let promptFormat: String
+    let reversePrompts: [String]
+    let skipTokens: [String]
+    let addBosToken: Bool
+    let addEosToken: Bool
+    let parseSpecialTokens: Bool
+    let autoChatTemplate: Bool
+    let contextLength: Int32
+    let batchSize: Int32
+    let predictLimit: Int32
+    let temp: Float
+    let topK: Int32
+    let topP: Float
+    let minP: Float
+    let repeatPenalty: Float
+    let repeatLastN: Int32
+    let mirostat: Int32
+    let flashAttn: Bool
+    let useMetal: Bool
+
+    var totalTokens: Int = 0
+    var durationSec: Double = 0
+    var tokensPerSec: Double = 0
+    var stopReason: String = "In progress"
+    var loopDetected: Bool = false
+    var loopPattern: String = ""
+    var firstTokensSample: String = ""
+    var lastTokensSample: String = ""
+    var fullRawOutput: String = ""
+}
+
+@MainActor
+final class InferenceDiagnosticsManager: ObservableObject {
+    static let shared = InferenceDiagnosticsManager()
+
+    @Published private(set) var sessions: [InferenceDiagnosticSession] = []
+    @Published var autoStopOnLoop: Bool = false
 
     private var activeSession: InferenceDiagnosticSession?
     private var recentTokens: [String] = []
@@ -570,32 +618,24 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         let rawAutoChatTemplate = (cfg["auto_chat_template"] as? Bool) ?? true
         let cfgAutoChatTemplate = (trimmedFmt.isEmpty || trimmedFmt == "{{prompt}}") ? rawAutoChatTemplate : false
         let cfgBatchSize = (cfg["n_batch"] as? Int32) ?? Int32((cfg["n_batch"] as? Int) ?? 0)
-        let cfgTemplateName = (cfg["model_settings_template"] as? String) ?? ""
-        let cfgEnableThinking = (cfg["enable_thinking"] as? Bool) ?? false
-        let cfgKvCacheType = (cfg["kv_cache_type"] as? String) ?? "Q8_0"
-        let cfgSkipTokens = (cfg["skip_tokens"] as? String) ?? ""
 
         let session = InferenceDiagnosticSession(
             id: UUID(),
             timestamp: Date(),
             chatName: chatName,
             modelName: modelName,
-            detectedPresetFamily: cfgTemplateName,
             promptText: promptText,
             systemPrompt: systemPrompt ?? contextParams?.system_prompt ?? "",
             promptFormat: cfgPromptFormat,
             reversePrompts: contextParams?.reverse_prompt ?? [],
-            skipTokens: cfgSkipTokens,
-            skipTokenIDs: contextParams?.skip_tokens ?? [],
+            skipTokens: contextParams?.skip_tokens ?? [],
             addBosToken: contextParams?.add_bos_token ?? true,
             addEosToken: contextParams?.add_eos_token ?? false,
             parseSpecialTokens: contextParams?.parse_special_tokens ?? true,
             autoChatTemplate: cfgAutoChatTemplate,
-            enableThinking: cfgEnableThinking,
             contextLength: contextParams?.context ?? 0,
             batchSize: cfgBatchSize,
             predictLimit: contextParams?.n_predict ?? 0,
-            kvCacheType: cfgKvCacheType,
             temp: sampleParams?.temp ?? 0,
             topK: sampleParams?.top_k ?? 0,
             topP: sampleParams?.top_p ?? 0,
