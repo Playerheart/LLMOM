@@ -1,198 +1,365 @@
 //
-//  ChatView.swift
-//  LLMFarm
+// LLMFarm/Chats/ChatView.swift
+// LLMFarm
 //
 
 import SwiftUI
 
 struct ChatView: View {
+
     @EnvironmentObject var aiChatModel: AIChatModel
-    @Binding var chat_selection: [String: Any]?
-    @Binding var after_chat_edit: () -> Void
+    @EnvironmentObject var orientationInfo: OrientationInfo
 
-    @State private var inputText: String = ""
-    @State private var showRAGPicker: Bool = false
-    @State private var showClearAlert: Bool = false
-    @State private var isAutoScrollPinned: Bool = true
-    @State private var lastAutoScrollTime: TimeInterval = 0
+    @State var placeholderString: String = NSLocalizedString("chat.input.placeholder", comment: "")
 
-    private let bottomAnchorID = "chat_bottom_anchor"
+    @Binding var modelName: String
+    @Binding var chatSelection: Dictionary<String, String>?
+    @Binding var title: String
+    var CloseChat: () -> Void
+    @Binding var AfterChatEdit: () -> Void
+    @Binding var addChatDialog: Bool
+    @Binding var editChatDialog: Bool
+    @State var chatStyle: String = "DocC"
+    @State private var reloadButtonIcon: String = "arrow.counterclockwise.circle"
+    @State private var clearChatButtonIcon: String = "eraser.line.dashed.fill"
 
-    var body: some View {
-        VStack(spacing: 0) {
-            topStatusBar
+    @State private var scrollProxy: ScrollViewProxy? = nil
+    @State private var toggleEditChat = false
+    @State private var clearChatAlert = false
+    @State private var autoScroll = true
+    @State private var enableRAG = false
+    @State private var enableWebSearch = false
+    @State private var didAutoRenameCurrentChat = false
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 4) {
-                        ForEach(aiChatModel.messages) { message in
-                            let isLastAssistant = message.id == aiChatModel.messages.last?.id && message.sender == .system
-                            MessageView(
-                                message: message,
-                                chatStyle: aiChatModel.chat_config["chat_style"] as? String ?? "Basic",
-                                onRegenerate: isLastAssistant ? {
-                                    isAutoScrollPinned = true
-                                    aiChatModel.regenerateLastResponse()
-                                } : nil
-                            )
-                            .id(message.id)
-                        }
+    @FocusState var focusedField: Field?
 
-                        Color.clear
-                            .frame(height: 8)
-                            .id(bottomAnchorID)
-                    }
-                    .padding(.top, 8)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 8)
-                        .onChanged { value in
-                            if value.translation.height > 12 {
-                                isAutoScrollPinned = false
-                            }
-                        }
-                )
-                .onChange(of: aiChatModel.messages.count) { _ in
-                    isAutoScrollPinned = true
-                    scrollToBottom(proxy: proxy, animated: true, force: true)
-                }
-                .onChange(of: aiChatModel.messages.last?.text) { _ in
-                    guard isAutoScrollPinned else { return }
-                    scrollToBottom(proxy: proxy, animated: false, force: false)
-                }
-            }
-
-            Divider()
-
-            VStack(spacing: 0) {
-                if aiChatModel.ragEnabled || !aiChatModel.ragFiles.isEmpty || aiChatModel.isIndexingRAG {
-                    RAGBottomBarView(
-                        files: aiChatModel.ragFiles,
-                        isIndexing: aiChatModel.isIndexingRAG,
-                        onAddFile: {
-                            showRAGPicker = true
-                        },
-                        onDeleteFile: { fileName in
-                            aiChatModel.removeRAGFile(fileName: fileName)
-                        }
-                    )
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                LLMTextInput(
-                    text: $inputText,
-                    isGenerating: aiChatModel.AI_typing > 0,
-                    ragEnabled: $aiChatModel.ragEnabled,
-                    webSearchEnabled: $aiChatModel.webSearchEnabled,
-                    onSend: { messageText in
-                        isAutoScrollPinned = true
-                        aiChatModel.send(message: messageText)
-                    },
-                    onStop: {
-                        aiChatModel.stop_predict()
-                    },
-                    onAttachRAG: {
-                        showRAGPicker = true
-                    }
-                )
-            }
-            .background(Color(UIColor.systemBackground))
+    private var isWorking: Bool {
+        switch aiChatModel.state {
+        case .loading, .ragIndexLoading, .ragSearch, .webSearch:
+            return true
+        default:
+            return false
         }
-        .navigationTitle(aiChatModel.chat_name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    Toggle(isOn: $aiChatModel.webSearchEnabled) {
-                        Label(NSLocalizedString("chat.webSearch.toggle", comment: ""), systemImage: "globe")
-                    }
+    }
 
-                    Toggle(isOn: $aiChatModel.ragEnabled) {
-                        Label(NSLocalizedString("chat.rag.toggle", comment: ""), systemImage: "doc.text.magnifyingglass")
-                    }
-
-                    Button {
-                        showRAGPicker = true
-                    } label: {
-                        Label(NSLocalizedString("rag.banner.addFile", comment: ""), systemImage: "doc.badge.plus")
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        showClearAlert = true
-                    } label: {
-                        Label(NSLocalizedString("chat.clear.button.clear", comment: ""), systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-            }
+    private var statusText: String {
+        switch aiChatModel.state {
+        case .loading:
+            return NSLocalizedString("chat.status.loadingModel", comment: "")
+        case .ragIndexLoading:
+            return NSLocalizedString("chat.status.ragIndexLoading", comment: "")
+        case .ragSearch:
+            return NSLocalizedString("chat.status.ragSearch", comment: "")
+        case .webSearch:
+            return NSLocalizedString("chat.status.webSearch", comment: "")
+        default:
+            return ""
         }
-        .sheet(isPresented: $showRAGPicker) {
-            RAGDocumentPickerView(
-                allowedContentTypes: ragAllowedContentTypes,
-                allowsMultipleSelection: true,
-                onPickURLs: { urls in
-                    showRAGPicker = false
-                    for url in urls {
-                        aiChatModel.addRAGFile(from: url)
-                    }
-                },
-                onCancel: {
-                    showRAGPicker = false
-                }
-            )
+    }
+
+    private var statusPercentText: String? {
+        switch aiChatModel.state {
+        case .loading, .ragIndexLoading:
+            return "\(Int(aiChatModel.load_progress * 100))%"
+        default:
+            return nil
         }
-        .alert(NSLocalizedString("chat.clear.title", comment: ""), isPresented: $showClearAlert) {
-            Button(NSLocalizedString("chat.clear.button.cancel", comment: ""), role: .cancel) {}
-            Button(NSLocalizedString("chat.clear.button.clear", comment: ""), role: .destructive) {
-                aiChatModel.stop_predict()
-                aiChatModel.messages.removeAll()
-                aiChatModel.save_chat_history()
-                ChatMemoryManager.shared.clearMemory(for: aiChatModel.chat_name)
-            }
-        } message: {
-            Text(NSLocalizedString("chat.clear.message", comment: ""))
+    }
+
+    private var showsDeterminateProgress: Bool {
+        switch aiChatModel.state {
+        case .loading, .ragIndexLoading:
+            return true
+        default:
+            return false
         }
     }
 
     @ViewBuilder
-    private var topStatusBar: some View {
-        if !aiChatModel.statusText.isEmpty {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .scaleEffect(0.75)
-                Text(aiChatModel.statusText)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                Spacer()
+    private var statusOverlay: some View {
+        if isWorking {
+            VStack(spacing: 6) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .scaleEffect(0.8)
+                    Text(statusText)
+                        .font(.footnote)
+                        .foregroundColor(.accentColor)
+                        .lineLimit(1)
+                    if let pct = statusPercentText {
+                        Text(pct)
+                            .font(.footnote)
+                            .foregroundColor(.accentColor)
+                            .monospacedDigit()
+                    }
+                }
+                if showsDeterminateProgress {
+                    ProgressView(value: aiChatModel.load_progress)
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                        .frame(maxWidth: 280)
+                }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background(Color(UIColor.secondarySystemBackground))
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.accentColor.opacity(0.12))
+            )
+            .padding(.top, 4)
+            .transition(.opacity.combined(with: .move(edge: .top)))
         }
     }
 
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool, force: Bool) {
-        let now = CACurrentMediaTime()
-        if !force && (now - lastAutoScrollTime < 0.14) {
-            return
+    private var visibleMessages: [Message] {
+        aiChatModel.messages.filter { msg in
+            if aiChatModel.isThinking && msg.state == .predicting && msg.text.isEmpty {
+                return false
+            }
+            return true
         }
-        lastAutoScrollTime = now
+    }
 
-        if animated {
-            withAnimation(.easeOut(duration: 0.18)) {
-                proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+    func scrollToBottom(with_animation: Bool = false) {
+        if !autoScroll { return }
+        guard !visibleMessages.isEmpty, scrollProxy != nil else { return }
+        if with_animation {
+            withAnimation {
+                scrollProxy?.scrollTo("latest", anchor: .bottom)
             }
         } else {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+            scrollProxy?.scrollTo("latest", anchor: .bottom)
+        }
+    }
+
+    func reload() async {
+        guard let selection = chatSelection else { return }
+        didAutoRenameCurrentChat = false
+        autoScroll = true
+        aiChatModel.reload_chat(selection)
+        autoUpdateTitleIfNeeded(from: aiChatModel.messages)
+    }
+
+    func hard_reload_chat() {
+        self.aiChatModel.hard_reload_chat()
+    }
+
+    @ViewBuilder
+    private var scrollDownOverlay: some View {
+        if !autoScroll && !visibleMessages.isEmpty {
+            Button {
+                autoScroll = true
+                scrollToBottom(with_animation: true)
+            } label: {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.title2)
+                    .foregroundColor(.secondary)
+                    .padding([.bottom, .trailing], 14)
             }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    private var thinkingIndicator: some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .scaleEffect(0.6)
+                .frame(width: 14, height: 14)
+                .tint(.secondary)
+            Text("chat.status.thinking")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+        }
+        .padding(.leading, 20)
+        .padding(.vertical, 4)
+        .id("thinkingIndicator")
+    }
+
+    /// Автоматически обновляет заголовок чата (2–3 слова) по первому сообщению пользователя,
+    /// не вызывая перезагрузку активной сессии генерации.
+    private func autoUpdateTitleIfNeeded(from messages: [Message]) {
+        guard !didAutoRenameCurrentChat else { return }
+        let defaultTitles = ["Welcome Chat", "New Chat", "Новый чат", "Chat", ""]
+        guard defaultTitles.contains(aiChatModel.Title),
+              let firstUserMsg = messages.first(where: { $0.sender == .user && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            return
+        }
+        let cleaned = firstUserMsg.text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = cleaned.split(separator: " ").prefix(3)
+        guard !words.isEmpty else { return }
+        var shortTitle = words.joined(separator: " ")
+        if shortTitle.count > 28 {
+            shortTitle = String(shortTitle.prefix(28)).trimmingCharacters(in: .whitespaces)
+        }
+        didAutoRenameCurrentChat = true
+        aiChatModel.Title = shortTitle
+        self.title = shortTitle
+        if var info = getChatInfo(aiChatModel.chat_name) {
+            info["title"] = shortTitle as AnyObject
+            _ = CreateChat(info, edit_chat_dialog: true, chat_name: aiChatModel.chat_name)
+            if !aiChatModel.predicting && !aiChatModel.model_loading {
+                AfterChatEdit()
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            statusOverlay
+
+            ScrollViewReader { scrollView in
+                List {
+                    ForEach(visibleMessages, id: \.id) { message in
+                        MessageView(
+                            message: message,
+                            chatStyle: $chatStyle,
+                            status: nil,
+                            currentModel: aiChatModel.model_name.isEmpty ? "LLM" : aiChatModel.model_name
+                        )
+                        .id(message.id)
+                        .textSelection(.enabled)
+                    }
+                    .listRowSeparator(.hidden)
+
+                    if aiChatModel.isThinking {
+                        thinkingIndicator
+                            .listRowSeparator(.hidden)
+                    }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("latest")
+                        .listRowSeparator(.hidden)
+                        .onAppear {
+                            autoScroll = true
+                        }
+                        .onDisappear {
+                            if !aiChatModel.predicting {
+                                autoScroll = false
+                            }
+                        }
+                }
+                .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            if value.translation.height > 12 {
+                                autoScroll = false
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        focusedField = nil
+                    }
+                )
+                .overlay(scrollDownOverlay, alignment: .bottomTrailing)
+                .onChange(of: aiChatModel.AI_typing) { _ in
+                    scrollToBottom(with_animation: false)
+                }
+                .onChange(of: aiChatModel.messages.count) { _ in
+                    autoUpdateTitleIfNeeded(from: aiChatModel.messages)
+                    scrollToBottom(with_animation: false)
+                }
+                .disabled(chatSelection == nil)
+                .onAppear {
+                    scrollProxy = scrollView
+                    chatStyle = chatSelection?["chat_style"] ?? "DocC"
+                    autoUpdateTitleIfNeeded(from: aiChatModel.messages)
+                    scrollToBottom(with_animation: false)
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .disabled(aiChatModel.state == .loading)
+            .onChange(of: chatSelection) { selection in
+                Task {
+                    if selection == nil {
+                        CloseChat()
+                    } else {
+                        chatStyle = selection?["chat_style"] ?? "DocC"
+                        let nextChat = selection?["chat"] ?? ""
+                        if nextChat == aiChatModel.chat_name && (aiChatModel.predicting || aiChatModel.model_loading) {
+                            return
+                        }
+                        await self.reload()
+                    }
+                }
+            }
+            .toolbar {
+                Button {
+                    clearChatAlert = true
+                } label: {
+                    Image(systemName: clearChatButtonIcon)
+                }
+                .disabled(aiChatModel.chat_name.isEmpty)
+                .alert("chat.clear.title", isPresented: $clearChatAlert) {
+                    Button("chat.clear.button.cancel", role: .cancel) {}
+                    Button("chat.clear.button.clear", role: .destructive) {
+                        aiChatModel.messages = []
+                        save_chat_history(aiChatModel.messages, aiChatModel.chat_name + ".json")
+                        ChatMemoryManager.shared.clearMemory(for: aiChatModel.chat_name)
+                        WebSearchService.clearCache()
+                        didAutoRenameCurrentChat = false
+                        autoScroll = true
+                        clearChatButtonIcon = "checkmark"
+                        hard_reload_chat()
+                        run_after_delay(delay: 1200) { clearChatButtonIcon = "eraser.line.dashed.fill" }
+                    }
+                } message: {
+                    Text("chat.clear.message")
+                }
+
+                Button {
+                    hard_reload_chat()
+                    reloadButtonIcon = "checkmark"
+                    run_after_delay(delay: 1200) { reloadButtonIcon = "arrow.counterclockwise.circle" }
+                } label: {
+                    Image(systemName: reloadButtonIcon)
+                }
+                .disabled(aiChatModel.predicting || aiChatModel.chat_name.isEmpty)
+
+                Button {
+                    toggleEditChat = true
+                    editChatDialog = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .disabled(aiChatModel.chat_name.isEmpty)
+            }
+            .navigationTitle(aiChatModel.Title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+
+            LLMTextInput(
+                messagePlaceholder: placeholderString,
+                show_attachment_btn: self.aiChatModel.is_mmodal,
+                focusedField: $focusedField,
+                auto_scroll: $autoScroll,
+                enableRAG: $enableRAG,
+                enableWebSearch: $enableWebSearch
+            )
+            .environmentObject(aiChatModel)
+            .disabled(self.aiChatModel.chat_name.isEmpty)
+        }
+        .sheet(isPresented: $toggleEditChat) {
+            ChatSettingsView(
+                add_chat_dialog: $toggleEditChat,
+                edit_chat_dialog: $editChatDialog,
+                chat_name: aiChatModel.chat_name,
+                after_chat_edit: $AfterChatEdit,
+                toggleSettings: .constant(false)
+            )
+            .environmentObject(aiChatModel)
+            #if os(macOS)
+            .frame(minWidth: 420, minHeight: 620)
+            #endif
         }
     }
 }
