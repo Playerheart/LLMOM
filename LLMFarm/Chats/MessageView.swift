@@ -1,331 +1,325 @@
 //
-//  RAG.swift
+//  MessageView.swift
 //  LLMFarm
 //
 
-import Foundation
 import SwiftUI
-import UniformTypeIdentifiers
-import SimilaritySearchKit
-import SimilaritySearchKitDistilbert
-import SimilaritySearchKitMiniLMAll
-import SimilaritySearchKitMiniLMMultiQA
+import MarkdownUI
 
-#if os(iOS)
-import UIKit
+struct MessageView: View {
+    var message: Message
+    @Binding var chatStyle: String
+    @State var status: String?
 
-/// Нативный iOS-пикер документов (`UIDocumentPickerViewController`) с включённым множественным выбором
-/// (`allowsMultipleSelection = true`) и системной кнопкой «Открыть» в правом верхнем углу.
-/// Параметр `asCopy: true` автоматически загружает файлы из iCloud Drive и предоставляет готовые локальные копии.
-public struct RAGDocumentPickerView: UIViewControllerRepresentable {
-    public var onPickURLs: ([URL]) -> Void
-    public var onCancel: (() -> Void)? = nil
+    @ObservedObject private var voiceManager = VoiceAssistantManager.shared
+    @State private var copiedAll: Bool = false
+    @State private var copiedCode: Bool = false
 
-    public init(onPickURLs: @escaping ([URL]) -> Void, onCancel: (() -> Void)? = nil) {
-        self.onPickURLs = onPickURLs
-        self.onCancel = onCancel
-    }
+    private struct SenderView: View {
+        var sender: Message.Sender
+        var current_model = "LLM"
 
-    public func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    public func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
-        picker.allowsMultipleSelection = true
-        picker.shouldShowFileExtensions = true
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    public func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    public final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let parent: RAGDocumentPickerView
-
-        init(parent: RAGDocumentPickerView) {
-            self.parent = parent
-        }
-
-        public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            parent.onPickURLs(urls)
-        }
-
-        public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            parent.onCancel?()
-        }
-    }
-}
-#endif
-
-private var chunkSize: Int = 256
-private var chunkOverlap: Int = 100
-private var scannedTargetURL: URL?
-private var folderContents: [DiskItem]?
-private var folderTextIds: [String]?
-private var folderTextChunks: [String]?
-private var folderTextMetadata: [[String: String]]?
-
-var files = Files()
-
-public let ragAllowedContentTypes: [UTType] = [
-    .item,
-    .data,
-    .content,
-    .pdf,
-    .plainText,
-    .text
-]
-
-/// Безопасно копирует выбранный пользователем файл (включая временные копии из `asCopy: true` и iCloud Drive)
-/// в песочницу документов чата.
-public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: String) -> URL? {
-    let hasAccess = selectedFile.startAccessingSecurityScopedResource()
-    defer {
-        if hasAccess {
-            selectedFile.stopAccessingSecurityScopedResource()
-        }
-    }
-
-    guard let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-        return nil
-    }
-
-    let destinationDir = documentsPath.appendingPathComponent(relDir)
-    try? FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
-
-    let nativeReaderExts: Set<String> = ["pdf", "txt", "md", "json", "csv", "swift", "py", "js", "ts", "html", "xml", "yml", "yaml"]
-    var targetName = selectedFile.lastPathComponent
-    let ext = selectedFile.pathExtension.lowercased()
-    if ext.isEmpty || !nativeReaderExts.contains(ext) {
-        targetName += ".txt"
-    }
-
-    let destinationFile = destinationDir.appendingPathComponent(targetName)
-
-    var coordinatedError: NSError?
-    var copiedURL: URL?
-    let coordinator = NSFileCoordinator()
-    coordinator.coordinate(readingItemAt: selectedFile, options: [.withoutChanges], error: &coordinatedError) { actualURL in
-        do {
-            if FileManager.default.fileExists(atPath: destinationFile.path) {
-                try FileManager.default.removeItem(at: destinationFile)
+        var body: some View {
+            switch sender {
+            case .user:
+                Text("message.sender.you")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.secondary)
+            case .user_rag:
+                Label("RAG", systemImage: "doc.text.magnifyingglass")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.accentColor)
+            case .system:
+                Text(current_model)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.accentColor)
             }
-            try FileManager.default.copyItem(at: actualURL, to: destinationFile)
-            copiedURL = destinationFile
-        } catch {
-            print("RAG copyDocument coordinated error: \(error.localizedDescription)")
         }
     }
 
-    if let result = copiedURL {
-        return result
-    }
+    private struct MessageContentView: View {
+        var message: Message
+        @Binding var chatStyle: String
+        @Binding var status: String?
+        var sender: Message.Sender
+        @State var showRag = false
 
-    do {
-        if FileManager.default.fileExists(atPath: destinationFile.path) {
-            try FileManager.default.removeItem(at: destinationFile)
+        /// Подготавливает потоковый текст для живого рендеринга Markdown:
+        /// если модель открыла блок кода ``` и ещё не дописала закрывающие ```,
+        /// временно закрывает его для корректной отрисовки в реальном времени.
+        private func streamingMarkdownReadyText(_ raw: String) -> String {
+            let fenceCount = raw.components(separatedBy: "```").count - 1
+            if fenceCount % 2 != 0 {
+                return raw + "\n```"
+            }
+            return raw
         }
-        try FileManager.default.copyItem(at: selectedFile, to: destinationFile)
-        return destinationFile
-    } catch {
-        print("RAG copyDocument fallback error: \(error.localizedDescription)")
-        return nil
-    }
-}
 
-private var embeddingModel: any EmbeddingsProtocol = DistilbertEmbeddingsCPUandGPU()
-private var distanceMetric: any DistanceMetricProtocol = CosineSimilarity()
-private var currentTokenizer: any TokenizerProtocol = BertTokenizer()
-private var currentSplitter: any TextSplitterProtocol = TokenSplitter(withTokenizer: BertTokenizer())
-private var similarityIndex: SimilarityIndex?
-
-public func updateIndexComponents(currentModel: EmbeddingModelType,
-                                   comparisonAlgorithm: SimilarityMetricType,
-                                   chunkMethod: TextSplitterType) {
-    switch currentModel {
-    case .distilbert:
-        embeddingModel = DistilbertEmbeddings()
-        currentTokenizer = BertTokenizer()
-    case .minilmAll:
-        embeddingModel = MiniLMEmbeddings()
-        currentTokenizer = BertTokenizer()
-    case .minilmMultiQA:
-        embeddingModel = MultiQAMiniLMEmbeddings()
-        currentTokenizer = BertTokenizer()
-    case .native:
-        embeddingModel = DistilbertEmbeddings()
-        currentTokenizer = NativeTokenizer()
-    }
-
-    switch comparisonAlgorithm {
-    case .dotproduct:
-        distanceMetric = DotProduct()
-    case .cosine:
-        distanceMetric = CosineSimilarity()
-    case .euclidian:
-        distanceMetric = EuclideanDistance()
-    }
-
-    switch chunkMethod {
-    case .token:
-        currentSplitter = TokenSplitter(withTokenizer: currentTokenizer)
-    case .character:
-        currentSplitter = CharacterSplitter(withSeparator: " ")
-    case .recursive:
-        currentSplitter = RecursiveTokenSplitter(withTokenizer: currentTokenizer)
-    }
-}
-
-private func fetchFolderContents(url: URL) async {
-    scannedTargetURL = url
-    var folderContentsToShow: [DiskItem] = []
-    if Files.isDirectory(url: url) {
-        if let folder = await files.scanDirectory(url: url) {
-            folderContentsToShow.append(folder)
+        @ViewBuilder
+        private func styledMarkdownView(_ text: String) -> some View {
+            switch chatStyle {
+            case "DocC":
+                Markdown(text).markdownTheme(.docC).textSelection(.enabled)
+            case "Basic":
+                Markdown(text).markdownTheme(.basic).textSelection(.enabled)
+            case "GitHub":
+                Markdown(text).markdownTheme(.gitHub).textSelection(.enabled)
+            default:
+                Text(text).textSelection(.enabled)
+            }
         }
-    } else if let childItem = await files.scanFile(url: url) {
-        folderContentsToShow.append(childItem)
-    }
-    folderContents = folderContentsToShow.sorted { $0.diskSize > $1.diskSize }
-}
 
-func getTokenLength(_ text: String) -> Int {
-    return BertTokenizer().tokenize(text: text).count
-}
+        var body: some View {
+            switch message.state {
+            case .none:
+                VStack(alignment: .leading) {
+                    ProgressView()
+                    if let statusText = status {
+                        Text(statusText)
+                            .font(.footnote)
+                    }
+                }
 
-private func collectFallbackTextFiles(at url: URL) -> [Files.FileTextContents] {
-    var collected: [Files.FileTextContents] = []
-    let fm = FileManager.default
-    var fileURLs: [URL] = []
+            case .error:
+                Text(message.text)
+                    .foregroundColor(Color.red)
+                    .textSelection(.enabled)
 
-    if Files.isDirectory(url: url) {
-        if let items = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            fileURLs = items.filter { !Files.isDirectory(url: $0) }
-        }
-    } else {
-        fileURLs = [url]
-    }
+            case .typed:
+                VStack(alignment: .leading) {
+                    if !message.header.isEmpty {
+                        Text(message.header)
+                            .font(.footnote)
+                            .foregroundColor(Color.gray)
+                            .textSelection(.enabled)
+                    }
+                    MessageImage(message: message)
+                    if sender == .user_rag {
+                        VStack(alignment: .leading) {
+                            Button {
+                                showRag.toggle()
+                            } label: {
+                                Text(showRag ? "message.hide" : "message.showText")
+                                    .font(.footnote)
+                            }
+                            .buttonStyle(.borderless)
+                            if showRag {
+                                Text(LocalizedStringKey(message.text))
+                                    .font(.footnote)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    } else {
+                        Text(LocalizedStringKey(message.text))
+                            .textSelection(.enabled)
+                    }
+                }
 
-    for fileURL in fileURLs {
-        if let rawText = try? String(contentsOf: fileURL, encoding: .utf8), !rawText.isEmpty {
-            collected.append(Files.FileTextContents(id: UUID(), text: rawText, fileUrl: fileURL))
-        }
-    }
-    return collected
-}
+            case .predicting:
+                VStack(alignment: .leading, spacing: 6) {
+                    if !message.text.isEmpty {
+                        styledMarkdownView(streamingMarkdownReadyText(message.text))
+                    }
+                    ProgressView()
+                        .scaleEffect(0.75)
+                }
 
-private func splitTextFromFiles(chunkSize: Int, chunkOverlap: Int) {
-    guard let folderContents = folderContents else { return }
-    var fileInfoArray = Files.extractText(fromDiskItems: folderContents)
-
-    if fileInfoArray.isEmpty, let targetURL = scannedTargetURL {
-        fileInfoArray = collectFallbackTextFiles(at: targetURL)
-    }
-
-    var chunkTextArray: [String] = []
-    var chunkTextIds: [String] = []
-    var chunkTextMetadata: [[String: String]] = []
-
-    for fileInfo in fileInfoArray {
-        let (chunks, _) = currentSplitter.split(text: fileInfo.text, chunkSize: chunkSize, overlapSize: chunkOverlap)
-        for chunk in chunks {
-            chunkTextIds.append(UUID().uuidString)
-            chunkTextArray.append(chunk)
-            chunkTextMetadata.append(["source": fileInfo.fileUrl.lastPathComponent])
+            case .predicted(totalSecond: let totalSecond):
+                VStack(alignment: .leading, spacing: 6) {
+                    styledMarkdownView(message.text)
+                    if message.tokens_count == 0 {
+                        Text(String(
+                            format: NSLocalizedString("message.stats.timeAndSpeed", comment: ""),
+                            totalSecond,
+                            message.tok_sec
+                        ))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                    } else {
+                        Text(String(
+                            format: NSLocalizedString("message.stats.tokensTimeSpeed", comment: ""),
+                            message.tokens_count,
+                            totalSecond,
+                            message.tok_sec
+                        ))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                    }
+                }
+            }
         }
     }
 
-    folderTextIds = chunkTextIds
-    folderTextChunks = chunkTextArray
-    folderTextMetadata = chunkTextMetadata
-}
+    private var isSpeakingThisMessage: Bool {
+        voiceManager.isSpeaking && voiceManager.speakingMessageID == message.id
+    }
 
-private func generateIndexFromChunks() async {
-    guard let folderTextIds = folderTextIds,
-          let folderTextChunks = folderTextChunks,
-          let folderTextMetadata = folderTextMetadata else { return }
-
-    let index = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
-    await index.addItems(ids: folderTextIds, texts: folderTextChunks, metadata: folderTextMetadata)
-    similarityIndex = index
-}
-
-public func removeFileFromIndex(fileName: String?, ragURL: URL?, onlyCheck: Bool = false) async -> Bool {
-    guard let fName = fileName, let ragURL = ragURL else { return false }
-    await loadExistingIndex(url: ragURL, name: "RAG_index")
-
-    guard let currentIndex = similarityIndex else { return false }
-    var exist = false
-    for element in currentIndex.indexItems where element.metadata["source"] == fName {
-        exist = true
-        if onlyCheck {
+    private var isCurrentlyPredicting: Bool {
+        if case .predicting = message.state {
             return true
         }
-        similarityIndex?.removeItem(id: element.id)
+        return false
     }
-    saveIndex(url: ragURL, name: "RAG_index")
-    return exist
-}
 
-public func addFileToIndex(fileURL: URL?, ragURL: URL?,
-                           currentModel: EmbeddingModelType,
-                           comparisonAlgorithm: SimilarityMetricType,
-                           chunkMethod: TextSplitterType,
-                           customChunkSize: Int? = nil,
-                           customChunkOverlap: Int? = nil) async {
-    guard let fileURL = fileURL, let ragURL = ragURL else { return }
-    let effectiveChunkSize = customChunkSize ?? chunkSize
-    let effectiveChunkOverlap = customChunkOverlap ?? chunkOverlap
+    private var isPredictedFinished: Bool {
+        if case .predicted = message.state {
+            return true
+        }
+        return false
+    }
 
-    let fileExist = await removeFileFromIndex(fileName: fileURL.lastPathComponent, ragURL: ragURL, onlyCheck: true)
-    if fileExist { return }
+    var body: some View {
+        HStack {
+            if message.sender == .user {
+                Spacer(minLength: 36)
+            }
 
-    await fetchFolderContents(url: fileURL)
-    splitTextFromFiles(chunkSize: effectiveChunkSize, chunkOverlap: effectiveChunkOverlap)
-    updateIndexComponents(currentModel: currentModel, comparisonAlgorithm: comparisonAlgorithm, chunkMethod: chunkMethod)
-    await loadExistingIndex(url: ragURL, name: "RAG_index")
+            VStack(alignment: message.sender == .user ? .trailing : .leading, spacing: 4) {
+                SenderView(sender: message.sender)
 
-    if similarityIndex == nil {
-        await BuildNewIndex(searchUrl: ragURL.appendingPathComponent("docs"),
-                            chunkSize: effectiveChunkSize,
-                            chunkOverlap: effectiveChunkOverlap)
-        if similarityIndex == nil {
-            similarityIndex = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
+                MessageContentView(
+                    message: message,
+                    chatStyle: $chatStyle,
+                    status: $status,
+                    sender: message.sender
+                )
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(message.sender == .user ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.13))
+                )
+
+                if message.sender == .system && (isCurrentlyPredicting || isPredictedFinished) {
+                    HStack(spacing: 14) {
+                        speakButton
+                        if isPredictedFinished {
+                            copyAllButton
+                            if !codeBlocks.isEmpty {
+                                copyCodeButton
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            if message.sender != .user {
+                Spacer(minLength: 24)
+            }
         }
     }
 
-    guard let folderTextIds = folderTextIds,
-          let folderTextChunks = folderTextChunks,
-          let folderTextMetadata = folderTextMetadata,
-          let index = similarityIndex else {
-        return
+    private var codeBlocks: [String] {
+        MessageView.extractCodeBlocks(from: message.text)
     }
 
-    await index.addItems(ids: folderTextIds, texts: folderTextChunks, metadata: folderTextMetadata)
-    similarityIndex = index
-    saveIndex(url: ragURL, name: "RAG_index")
-}
+    private var speakButton: some View {
+        Button {
+            voiceManager.toggleSpeak(text: message.text, messageID: message.id, isPredicting: isCurrentlyPredicting)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isSpeakingThisMessage ? "stop.circle.fill" : "speaker.wave.2")
+                    .font(.footnote)
+                    .foregroundColor(isSpeakingThisMessage ? .accentColor : .secondary)
+                Text(LocalizedStringKey(isSpeakingThisMessage ? "message.voice.stop" : "message.voice.speak"))
+                    .font(.caption2)
+                    .foregroundColor(isSpeakingThisMessage ? .accentColor : .secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
-public func searchIndexWithQuery(query: String, top: Int) async -> [SimilarityIndex.SearchResult]? {
-    return await similarityIndex?.search(query, top: top, metric: distanceMetric)
-}
+    private var copyAllButton: some View {
+        Button {
+            copyToClipboard(message.text)
+            withAnimation(.easeInOut(duration: 0.15)) {
+                copiedAll = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    copiedAll = false
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copiedAll ? "checkmark" : "doc.on.doc")
+                    .font(.footnote)
+                    .foregroundColor(copiedAll ? .green : .secondary)
+                Text(LocalizedStringKey(copiedAll ? "message.copied.all" : "message.copy.all"))
+                    .font(.caption2)
+                    .foregroundColor(copiedAll ? .green : .secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
-func saveIndex(url: URL, name: String) {
-    guard let index = similarityIndex else { return }
-    _ = try? index.saveIndex(toDirectory: url, name: name)
-}
+    private var copyCodeButton: some View {
+        Button {
+            let code = codeBlocks.joined(separator: "\n\n")
+            copyToClipboard(code)
+            withAnimation(.easeInOut(duration: 0.15)) {
+                copiedCode = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    copiedCode = false
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copiedCode ? "checkmark" : "chevron.left.forwardslash.chevron.right")
+                    .font(.footnote)
+                    .foregroundColor(copiedCode ? .green : .secondary)
+                Text(LocalizedStringKey(copiedCode ? "message.copied.code" : "message.copy.code"))
+                    .font(.caption2)
+                    .foregroundColor(copiedCode ? .green : .secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
-func BuildNewIndex(searchUrl: URL?, chunkSize: Int, chunkOverlap: Int) async {
-    guard let searchUrl = searchUrl else { return }
-    await fetchFolderContents(url: searchUrl)
-    splitTextFromFiles(chunkSize: chunkSize, chunkOverlap: chunkOverlap)
-    await generateIndexFromChunks()
-}
+    private func copyToClipboard(_ text: String) {
+#if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+#else
+        UIPasteboard.general.string = text
+#endif
+    }
 
-func loadExistingIndex(url: URL, name: String) async {
-    let index = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
-    if (try? index.loadIndex(fromDirectory: url, name: name)) != nil {
-        similarityIndex = index
+    static func extractCodeBlocks(from text: String) -> [String] {
+        var blocks: [String] = []
+        let lines = text.components(separatedBy: "\n")
+        var inCode = false
+        var current: [String] = []
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    if !current.isEmpty {
+                        blocks.append(current.joined(separator: "\n"))
+                    }
+                    current = []
+                    inCode = false
+                } else {
+                    inCode = true
+                    current = []
+                }
+            } else if inCode {
+                current.append(line)
+            }
+        }
+
+        if inCode && !current.isEmpty {
+            blocks.append(current.joined(separator: "\n"))
+        }
+
+        return blocks
     }
 }
