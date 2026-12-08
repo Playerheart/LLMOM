@@ -1,513 +1,320 @@
 //
-//  ChatMemoryManager.swift
-//  LLMFarm
+// LLMFarm/Lib/ChatMemoryManager.swift
+// LLMFarm
 //
 
 import Foundation
+import NaturalLanguage
 
+struct ChatMemoryTurn: Codable, Identifiable {
+    let id: UUID
+    let role: String // "user" | "assistant"
+    let text: String
+    let timestamp: Date
+}
+
+struct ChatMemoryRecord: Codable {
+    var chatName: String
+    var updatedAt: Date
+    var activeTopicEntities: [String]
+    var recentTurns: [ChatMemoryTurn]
+}
+
+/// Локальное персистентное хранилище контекстной памяти чата с использованием Apple NaturalLanguage (NLTagger)
+/// для точного выделения именованных сущностей (персон, мест, организаций) без словесного мусора.
 final class ChatMemoryManager {
     static let shared = ChatMemoryManager()
 
-    private struct ChatTopicState {
-        var activeSubject: String = ""
-        var secondarySubject: String = ""
-        var lastSearchQuery: String = ""
-        var recentEntities: [String] = []
-        var updatedAt: Date = Date()
-    }
-
-    private var states: [String: ChatTopicState] = [:]
     private let lock = NSLock()
+    private let maxRecentTurns = 8
+    private let maxTopicEntities = 6
+
+    private static let quoteRegexes: [NSRegularExpression] = [
+        "«([^»]{2,45})»",
+        "\"([^\"]{2,45})\""
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private static let hyphenRegex = try? NSRegularExpression(
+        pattern: "\\b[А-ЯЁA-Z][а-яёa-z]+-[А-ЯЁA-Zа-яёa-z]{2,}\\b"
+    )
 
     private init() {}
 
-    // MARK: - Очистка текста от служебных хвостов и источников
-
-    func stripArtifacts(from text: String) -> String {
-        var cleaned = text
-
-        // Удаляем блок рассуждений <think>...</think> (включая незакрытый при обрыве)
-        cleaned = cleaned.replacingOccurrences(
-            of: #"<think>[\s\S]*?</think>"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        )
-        if let openThinkRange = cleaned.range(of: "<think>", options: .caseInsensitive) {
-            cleaned = String(cleaned[..<openThinkRange.lowerBound])
+    private func memoryFileURL(for chatName: String) -> URL? {
+        let safeChatName = chatName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !safeChatName.isEmpty,
+              let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
         }
-
-        // Удаляем футер веб-источников, чтобы не засорять контекст следующих ходов
-        if let footerRange = cleaned.range(of: "
-
-*🔎") {
-            cleaned = String(cleaned[..<footerRange.lowerBound])
-        } else if let footerRangeAlt = cleaned.range(of: "*🔎") {
-            cleaned = String(cleaned[..<footerRangeAlt.lowerBound])
-        }
-
-        // Удаляем служебные стоп-токены моделей
-        let stopTokens = [
-            "<|im_end|>", "<|im_start|>", "<|eot_id|>", "<|end|>",
-            "<end_of_turn>", "<start_of_turn>", "</s>", "<|endoftext|>"
-        ]
-        for token in stopTokens {
-            cleaned = cleaned.replacingOccurrences(of: token, with: "")
-        }
-
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dir = docs.appendingPathComponent("documents").appendingPathComponent(safeChatName)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("memory.json")
     }
 
-    // MARK: - Гидратация и обновление памяти диалога
+    private func loadMemoryUnlocked(for chatName: String) -> ChatMemoryRecord {
+        guard let url = memoryFileURL(for: chatName),
+              let data = try? Data(contentsOf: url),
+              let record = try? JSONDecoder().decode(ChatMemoryRecord.self, from: data) else {
+            return ChatMemoryRecord(chatName: chatName, updatedAt: Date(), activeTopicEntities: [], recentTurns: [])
+        }
+        return record
+    }
 
-    func hydrateFromHistory(chatId: String, messages: [Message]) {
-        let key = normalizedChatKey(chatId)
+    func loadMemory(for chatName: String) -> ChatMemoryRecord {
         lock.lock()
-        states[key] = ChatTopicState()
-        lock.unlock()
+        defer { lock.unlock() }
+        return loadMemoryUnlocked(for: chatName)
+    }
 
-        for msg in messages {
-            let clean = stripArtifacts(from: msg.text)
+    private func saveMemoryUnlocked(_ record: ChatMemoryRecord) {
+        guard let url = memoryFileURL(for: record.chatName),
+              let data = try? JSONEncoder().encode(record) else {
+            return
+        }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func cleanForMemory(_ text: String) -> String {
+        var cleaned = text
+
+        if let thinkOpen = cleaned.range(of: "<think>"),
+           let thinkClose = cleaned.range(of: "</think>"),
+           thinkOpen.lowerBound < thinkClose.upperBound {
+            cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
+        }
+
+        if let footerRange = cleaned.range(of: "\n\n*🔎") {
+            cleaned = String(cleaned[..<footerRange.lowerBound])
+        }
+
+        return cleaned
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func syncFromMessagesIfNeeded(chatName: String, messages: [Message]) {
+        guard !chatName.isEmpty else { return }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        var record = loadMemoryUnlocked(for: chatName)
+        if !record.recentTurns.isEmpty || messages.isEmpty { return }
+
+        let valid = messages.filter {
+            ($0.sender == .user || $0.sender == .system)
+            && $0.state != .error
+            && !cleanForMemory($0.text).isEmpty
+        }
+
+        for msg in valid.suffix(maxRecentTurns) {
+            let role = (msg.sender == .user) ? "user" : "assistant"
+            let clean = String(cleanForMemory(msg.text).prefix(650))
             guard !clean.isEmpty else { continue }
-            if msg.sender == .user || msg.sender == .user_rag {
-                recordTurn(chatId: key, userMessage: clean, assistantMessage: nil)
-            } else {
-                recordAssistantOnly(chatId: key, assistantMessage: clean)
+            record.recentTurns.append(ChatMemoryTurn(id: msg.id, role: role, text: clean, timestamp: Date()))
+            let entities = extractNamedEntities(from: clean)
+            if !entities.isEmpty {
+                record.activeTopicEntities = mergeEntities(existing: record.activeTopicEntities, newEntities: entities)
             }
         }
+        record.updatedAt = Date()
+        saveMemoryUnlocked(record)
     }
 
     func recordUserTurn(chatName: String, text: String) {
-        recordTurn(chatId: chatName, userMessage: text, assistantMessage: nil)
-    }
-
-    func recordTurn(chatId: String, userMessage: String, assistantMessage: String? = nil) {
-        let key = normalizedChatKey(chatId)
-        let cleanedUser = normalizeSpaces(stripArtifacts(from: userMessage))
-        guard !cleanedUser.isEmpty else { return }
+        let cleaned = cleanForMemory(text)
+        guard !chatName.isEmpty, !cleaned.isEmpty else { return }
 
         lock.lock()
         defer { lock.unlock() }
 
-        var state = states[key] ?? ChatTopicState()
-        let extracted = extractKeyTerms(from: cleanedUser)
-        let namedEntities = extractNamedOrTechnicalEntities(from: cleanedUser)
+        var record = loadMemoryUnlocked(for: chatName)
+        let compact = String(cleaned.prefix(650))
 
-        // Если это сравнение двух сущностей ("сравни A и B" или "A vs B")
-        if let pair = extractComparisonSubjects(from: cleanedUser) {
-            if !pair.first.isEmpty {
-                if !state.activeSubject.isEmpty && pair.second.isEmpty {
-                    state.secondarySubject = pair.first
-                } else {
-                    state.activeSubject = pair.first
-                    if !pair.second.isEmpty {
-                        state.secondarySubject = pair.second
-                    }
-                }
-            }
-        } else if !isFollowUpQuery(cleanedUser, hasActiveSubject: !state.activeSubject.isEmpty), !extracted.isEmpty {
-            let newSubject = !namedEntities.isEmpty
-                ? namedEntities.prefix(4).joined(separator: " ")
-                : extracted.prefix(5).joined(separator: " ")
-            if !state.activeSubject.isEmpty && state.activeSubject.lowercased() != newSubject.lowercased() {
-                state.secondarySubject = state.activeSubject
-            }
-            state.activeSubject = newSubject
+        if record.recentTurns.last?.role == "user" && record.recentTurns.last?.text == compact {
+            return
         }
 
-        let priorityTerms = namedEntities + extracted
-        if !priorityTerms.isEmpty {
-            var merged = priorityTerms + state.recentEntities
-            var seen = Set<String>()
-            merged = merged.filter { seen.insert($0.lowercased()).inserted }
-            state.recentEntities = Array(merged.prefix(14))
+        record.recentTurns.append(ChatMemoryTurn(id: UUID(), role: "user", text: compact, timestamp: Date()))
+        if record.recentTurns.count > maxRecentTurns {
+            record.recentTurns.removeFirst(record.recentTurns.count - maxRecentTurns)
         }
 
-        if let assistant = assistantMessage {
-            let cleanAssistant = normalizeSpaces(stripArtifacts(from: assistant))
-            if !cleanAssistant.isEmpty {
-                let assistantEntities = extractNamedOrTechnicalEntities(from: cleanAssistant).prefix(4)
-                if !assistantEntities.isEmpty {
-                    var merged = state.recentEntities + assistantEntities
-                    var seen = Set<String>()
-                    merged = merged.filter { seen.insert($0.lowercased()).inserted }
-                    state.recentEntities = Array(merged.prefix(14))
-                }
+        let extracted = extractNamedEntities(from: compact)
+        if !extracted.isEmpty {
+            record.activeTopicEntities = mergeEntities(existing: record.activeTopicEntities, newEntities: extracted)
+        }
+        record.updatedAt = Date()
+        saveMemoryUnlocked(record)
+    }
+
+    func recordAssistantTurn(chatName: String, text: String) {
+        let cleaned = cleanForMemory(text)
+        guard !chatName.isEmpty, !cleaned.isEmpty else { return }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        var record = loadMemoryUnlocked(for: chatName)
+        let compact = String(cleaned.prefix(750))
+
+        if record.recentTurns.last?.role == "assistant" && record.recentTurns.last?.text == compact {
+            return
+        }
+
+        record.recentTurns.append(ChatMemoryTurn(id: UUID(), role: "assistant", text: compact, timestamp: Date()))
+        if record.recentTurns.count > maxRecentTurns {
+            record.recentTurns.removeFirst(record.recentTurns.count - maxRecentTurns)
+        }
+
+        let lower = compact.lowercased()
+        let isRefusal = lower.contains("не упоминается в источниках") || lower.contains("нет информации в источниках")
+        if !isRefusal {
+            let extracted = extractNamedEntities(from: compact)
+            if !extracted.isEmpty {
+                record.activeTopicEntities = mergeEntities(existing: record.activeTopicEntities, newEntities: extracted)
             }
         }
-
-        state.updatedAt = Date()
-        states[key] = state
+        record.updatedAt = Date()
+        saveMemoryUnlocked(record)
     }
 
-    private func recordAssistantOnly(chatId: String, assistantMessage: String) {
-        let cleaned = normalizeSpaces(stripArtifacts(from: assistantMessage))
-        guard !cleaned.isEmpty else { return }
-
+    func clearMemory(for chatName: String) {
         lock.lock()
         defer { lock.unlock() }
+        guard let url = memoryFileURL(for: chatName) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
 
-        var state = states[chatId] ?? ChatTopicState()
-        let entities = extractNamedOrTechnicalEntities(from: cleaned).prefix(4)
-        if !entities.isEmpty {
-            var merged = state.recentEntities + entities
-            var seen = Set<String>()
-            merged = merged.filter { seen.insert($0.lowercased()).inserted }
-            state.recentEntities = Array(merged.prefix(14))
+    /// Возвращает 1–2 главные сущности текущей темы разговора (например, «Биг-Бен», «Пушкин»)
+    /// для разрешения местоимений и неполных вопросов («В каком году построено здание?», «Что означает это слово?»).
+    func activeTopicHint(for chatName: String, excluding currentQuery: String) -> String {
+        let record = loadMemory(for: chatName)
+        let currentLower = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var turns = record.recentTurns
+        if let last = turns.last, last.role == "user",
+           last.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == currentLower {
+            turns.removeLast()
         }
-        if state.activeSubject.isEmpty, !entities.isEmpty {
-            state.activeSubject = entities.prefix(3).joined(separator: " ")
+
+        if let lastAssistant = turns.last(where: { $0.role == "assistant" }) {
+            let recentEntities = extractNamedEntities(from: lastAssistant.text)
+                .filter { !currentLower.contains($0.lowercased()) }
+            if !recentEntities.isEmpty {
+                return recentEntities.prefix(2).joined(separator: " ")
+            }
         }
-        state.updatedAt = Date()
-        states[chatId] = state
-    }
 
-    func recordResolvedSearch(chatId: String, resolvedQuery: String) {
-        let key = normalizedChatKey(chatId)
-        lock.lock()
-        defer { lock.unlock() }
-        var state = states[key] ?? ChatTopicState()
-        state.lastSearchQuery = resolvedQuery
-        state.updatedAt = Date()
-        states[key] = state
-    }
-
-    func clearMemory(for chatId: String) {
-        let key = normalizedChatKey(chatId)
-        lock.lock()
-        defer { lock.unlock() }
-        states.removeValue(forKey: key)
-    }
-
-    func currentTopicAnchor(for chatId: String) -> String {
-        let key = normalizedChatKey(chatId)
-        lock.lock()
-        defer { lock.unlock() }
-        guard let state = states[key] else { return "" }
-        if !state.activeSubject.isEmpty && !state.secondarySubject.isEmpty {
-            return "\(state.activeSubject) (в контексте также: \(state.secondarySubject))"
+        if let lastUser = turns.last(where: { $0.role == "user" }) {
+            let userEntities = extractNamedEntities(from: lastUser.text)
+                .filter { !currentLower.contains($0.lowercased()) }
+            if !userEntities.isEmpty {
+                return userEntities.prefix(2).joined(separator: " ")
+            }
         }
-        return state.activeSubject
+
+        let fallback = record.activeTopicEntities
+            .suffix(2)
+            .filter { !currentLower.contains($0.lowercased()) }
+        return fallback.joined(separator: " ")
     }
 
-    // MARK: - Построение контекстного поискового запроса
-
-    func buildContextualSearchQuery(
-        for rawQuery: String,
-        messages: [Message],
-        chatId: String?
+    /// Формирует историю диалога ТОЛЬКО при холодном старте (`nPast == 0`),
+    /// чтобы не дублировать уже загруженный в KV-кэш контекст.
+    func buildColdStartDialogueBlock(
+        for chatName: String,
+        excluding currentQuery: String,
+        maxChars: Int = 1500
     ) -> String {
-        let trimmed = normalizeSpaces(stripArtifacts(from: rawQuery))
-        guard !trimmed.isEmpty else { return rawQuery }
-
-        let key = normalizedChatKey(chatId ?? "default")
-        syncStateIfNeeded(chatKey: key, messages: messages)
-
-        lock.lock()
-        let state = states[key]
-        lock.unlock()
-
-        let hasSubject = !(state?.activeSubject.isEmpty ?? true)
-        guard isFollowUpQuery(trimmed, hasActiveSubject: hasSubject) else {
-            let direct = stripSearchFluff(trimmed)
-            recordResolvedSearch(chatId: key, resolvedQuery: direct)
-            return direct
+        let record = loadMemory(for: chatName)
+        var turns = record.recentTurns
+        let normalizedQuery = cleanForMemory(currentQuery)
+        if let last = turns.last, last.role == "user",
+           last.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedQuery {
+            turns.removeLast()
         }
+        let recent = Array(turns.suffix(6))
+        guard !recent.isEmpty else { return "" }
 
-        // Если пользователь спрашивает про "второй / второго / второй вариант"
-        let lower = trimmed.lowercased()
-        let asksSecond = ["второй", "второго", "вторая", "вторую", "втором", "second", "latter"]
-            .contains { lower.contains($0) }
+        let header = "Предыдущие сообщения этого диалога:\n"
+        var selectedLines: [String] = []
+        var currentLength = header.count
 
-        let anchorTopic: String
-        if asksSecond, let second = state?.secondarySubject, !second.isEmpty {
-            anchorTopic = second
-        } else {
-            anchorTopic = resolveAnchorTopic(from: messages, fallbackState: state)
-        }
-
-        guard !anchorTopic.isEmpty else {
-            return stripSearchFluff(trimmed)
-        }
-
-        let coreFollowUp = stripSearchFluff(trimmed)
-        if coreFollowUp.lowercased().contains(anchorTopic.lowercased()) {
-            return coreFollowUp
-        }
-
-        let combined = "\(anchorTopic) \(coreFollowUp)"
-            .replacingOccurrences(of: "\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        recordResolvedSearch(chatId: key, resolvedQuery: combined)
-        return combined
-    }
-
-    // MARK: - Сборка компактного контекста диалога для LLM
-
-    func buildDialogueContextForPrompt(
-        messages: [Message],
-        chatId: String,
-        maxTurns: Int = 6,
-        maxTotalChars: Int = 1800,
-        includeTurnHistory: Bool = true
-    ) -> String {
-        let key = normalizedChatKey(chatId)
-        syncStateIfNeeded(chatKey: key, messages: messages)
-
-        var sections: [String] = []
-        let topic = currentTopicAnchor(for: key)
-        if !topic.isEmpty {
-            sections.append("Current conversation topic: \(topic)")
-        }
-
-        if includeTurnHistory {
-            let valid = messages.compactMap { msg -> (String, String)? in
-                let clean = normalizeSpaces(stripArtifacts(from: msg.text))
-                guard !clean.isEmpty else { return nil }
-                let role = (msg.sender == .user || msg.sender == .user_rag) ? "User" : "Assistant"
-                return (role, clean)
+        for turn in recent.reversed() {
+            let label = (turn.role == "user") ? "Пользователь" : "Ассистент"
+            let line = "\(label): \(String(turn.text.prefix(450)))"
+            let addedLength = line.count + (selectedLines.isEmpty ? 0 : 1)
+            if currentLength + addedLength > maxChars {
+                break
             }
-
-            // Исключаем текущее (последнее) сообщение пользователя, так как оно пойдёт в USER QUESTION
-            let historySlice = valid.dropLast().suffix(maxTurns)
-            if !historySlice.isEmpty {
-                var turnLines: [String] = []
-                var usedChars = 0
-                let perMsgCap = max(180, maxTotalChars / max(1, historySlice.count))
-
-                for (role, content) in historySlice.reversed() {
-                    let snippet = trimAtSentence(content, maxChars: perMsgCap)
-                    let line = "\(role): \(snippet)"
-                    if usedChars + line.count > maxTotalChars && !turnLines.isEmpty {
-                        break
-                    }
-                    turnLines.append(line)
-                    usedChars += line.count + 1
-                }
-
-                if !turnLines.isEmpty {
-                    sections.append("Recent conversation history:")
-                    sections.append(contentsOf: turnLines.reversed())
-                }
-            }
+            selectedLines.insert(line, at: 0)
+            currentLength += addedLength
         }
 
-        guard !sections.isEmpty else { return "" }
-        return "[CONVERSATION CONTEXT]
-" + sections.joined(separator: "
-")
+        guard !selectedLines.isEmpty else { return "" }
+        return header + selectedLines.joined(separator: "\n")
     }
 
-    func buildCompactDialogueContext(messages: [Message], maxTurns: Int = 4) -> String {
-        buildDialogueContextForPrompt(
-            messages: messages,
-            chatId: "default",
-            maxTurns: maxTurns,
-            maxTotalChars: 1200,
-            includeTurnHistory: true
-        )
-    }
+    // MARK: - Выделение именованных сущностей через Apple NaturalLanguage
 
-    // MARK: - Внутренние хелперы
-
-    private func normalizedChatKey(_ raw: String) -> String {
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return t.isEmpty ? "default" : t
-    }
-
-    private func syncStateIfNeeded(chatKey: String, messages: [Message]) {
-        lock.lock()
-        let exists = states[chatKey] != nil
-        lock.unlock()
-
-        if !exists, !messages.isEmpty {
-            hydrateFromHistory(chatId: chatKey, messages: messages)
-        }
-    }
-
-    private func resolveAnchorTopic(from messages: [Message], fallbackState: ChatTopicState?) -> String {
-        if let topic = fallbackState?.activeSubject, !topic.isEmpty {
-            return topic
-        }
-
-        let previousUserMessages = messages
-            .filter { $0.sender == .user || $0.sender == .user_rag }
-            .dropLast()
-            .reversed()
-
-        for msg in previousUserMessages {
-            let cleaned = normalizeSpaces(stripArtifacts(from: msg.text))
-            if !cleaned.isEmpty && !isFollowUpQuery(cleaned, hasActiveSubject: false) {
-                let entities = extractNamedOrTechnicalEntities(from: cleaned)
-                if !entities.isEmpty {
-                    return entities.prefix(4).joined(separator: " ")
-                }
-                let terms = extractKeyTerms(from: cleaned)
-                if !terms.isEmpty {
-                    return terms.prefix(5).joined(separator: " ")
-                }
-            }
-        }
-
-        if let entities = fallbackState?.recentEntities, !entities.isEmpty {
-            return entities.prefix(4).joined(separator: " ")
-        }
-        return ""
-    }
-
-    private func isFollowUpQuery(_ text: String, hasActiveSubject: Bool) -> Bool {
-        let lower = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        let words = lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-        guard !words.isEmpty else { return false }
-
-        // Если в вопросе уже явно названы два объекта сравнения ("A vs B" или "сравни A и B"), это самостоятельный запрос
-        let entities = extractNamedOrTechnicalEntities(from: text)
-        if entities.count >= 2 && (lower.contains(" vs ") || lower.contains("против") || lower.contains(" или ")) {
-            return false
-        }
-
-        let anaphoricTokens: Set<String> = [
-            "он", "она", "оно", "они", "его", "ее", "её", "их", "ему", "ей", "им",
-            "это", "эта", "этот", "эти", "этого", "этой", "этих", "нем", "нём", "ней", "них",
-            "там", "туда", "оттуда", "здесь", "сюда", "такой", "такая", "такие",
-            "первый", "первого", "второй", "второго", "последний", "последнего",
-            "it", "its", "they", "them", "their", "this", "that", "these", "those",
-            "he", "she", "him", "her", "there", "same", "former", "latter"
-        ]
-        if !anaphoricTokens.isDisjoint(with: Set(words)) {
-            return true
-        }
-
-        let followUpPrefixes = [
-            "а ", "и ", "но ", "ну ", "а что", "что насчет", "что насчёт",
-            "подробнее", "расскажи подробнее", "а сколько", "а какая", "а какой",
-            "а какие", "а где", "а когда", "а почему", "а зачем", "чем отличается",
-            "какие плюсы", "какие минусы", "плюсы и минусы", "характеристики",
-            "what about", "how about", "and ", "but ", "tell me more", "more about",
-            "how much", "when did", "where is", "why is", "pros and cons"
-        ]
-        for prefix in followUpPrefixes {
-            if lower.hasPrefix(prefix) {
-                return true
-            }
-        }
-
-        if words.count <= 3 {
-            return true
-        }
-
-        // Если тема уже активна, а в новом вопросе 4-6 слов и нет ни одного имени собственного/модели/числа
-        if hasActiveSubject && words.count <= 6 && entities.isEmpty {
-            return true
-        }
-
-        return false
-    }
-
-    private func extractComparisonSubjects(from text: String) -> (first: String, second: String)? {
-        let lower = text.lowercased()
-        guard lower.hasPrefix("сравни") || lower.contains(" vs ") || lower.contains("сравнении с") else {
-            return nil
-        }
-
-        let cleaned = text
-            .replacingOccurrences(of: #"(?i)^сравни(ть)?\s+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)\s+в\s+сравнении\s+с\s+"#, with: " vs ", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)\s+с\s+"#, with: " vs ", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)\s+и\s+"#, with: " vs ", options: .regularExpression)
-
-        let parts = cleaned.components(separatedBy: " vs ")
-            .map { extractKeyTerms(from: $0).prefix(4).joined(separator: " ") }
-            .filter { !$0.isEmpty }
-
-        if parts.count >= 2 {
-            return (parts[0], parts[1])
-        } else if parts.count == 1 {
-            return (parts[0], "")
-        }
-        return nil
-    }
-
-    private func extractNamedOrTechnicalEntities(from text: String) -> [String] {
-        let tokens = text
-            .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._+")).inverted)
-            .filter { $0.count >= 2 }
-
+    private func extractNamedEntities(from text: String) -> [String] {
         var entities: [String] = []
-        var seen = Set<String>()
 
-        for (idx, token) in tokens.enumerated() {
-            let lower = token.lowercased()
-            guard !seen.contains(lower) else { continue }
-
-            let hasDigits = token.rangeOfCharacter(from: .decimalDigits) != nil
-            let isAcronym = token.count >= 2 && token == token.uppercased() && token.rangeOfCharacter(from: .letters) != nil
-            let isMidSentenceCapitalized = idx > 0 && token.first?.isUppercase == true
-
-            if hasDigits || isAcronym || isMidSentenceCapitalized {
-                seen.insert(lower)
-                entities.append(token)
+        // 1. Названия в кавычках («Евгений Онегин», «Биг-Бен»)
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        for regex in Self.quoteRegexes {
+            let matches = regex.matches(in: text, range: fullRange)
+            for match in matches.prefix(2) where match.numberOfRanges > 1 {
+                let val = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.count >= 2 && !entities.contains(where: { $0.lowercased() == val.lowercased() }) {
+                    entities.append(val)
+                }
             }
         }
-        return entities
+
+        // 2. Именованные сущности (Персоны, Географические названия, Организации) через NLTagger
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = text
+        let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
+        let allowedTags: Set<NLTag> = [.personalName, .placeName, .organizationName]
+
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType, options: options) { tag, tokenRange in
+            if let tag = tag, allowedTags.contains(tag) {
+                let entity = String(text[tokenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if entity.count >= 3 && !entities.contains(where: { $0.lowercased() == entity.lowercased() }) {
+                    entities.append(entity)
+                }
+            }
+            return entities.count < 4
+        }
+
+        // 3. Дефисные имена собственные (например, Биг-Бен, Олд-Бейли, Санкт-Петербург)
+        if let hyphenRegex = Self.hyphenRegex {
+            let matches = hyphenRegex.matches(in: text, range: fullRange)
+            for match in matches.prefix(2) {
+                let val = nsText.substring(with: match.range)
+                if !entities.contains(where: { $0.lowercased() == val.lowercased() }) {
+                    entities.insert(val, at: 0)
+                }
+            }
+        }
+
+        return Array(entities.prefix(4))
     }
 
-    private func extractKeyTerms(from text: String) -> [String] {
-        let stopWords: Set<String> = [
-            "как", "что", "где", "когда", "почему", "зачем", "какой", "какая", "какие",
-            "сколько", "кто", "чем", "чего", "кому", "кем", "про", "для", "без", "под",
-            "над", "при", "после", "перед", "через", "между", "или", "либо", "если",
-            "чтобы", "также", "тоже", "очень", "просто", "можно", "нужно", "надо",
-            "скажи", "расскажи", "объясни", "найди", "поищи", "покажи", "дай", "напиши",
-            "пожалуйста", "привет", "здравствуй", "подскажи", "стоит", "ли", "бы", "же",
-            "в", "на", "с", "со", "к", "ко", "по", "о", "об", "от", "до", "из", "у", "за", "не", "ни", "и", "а", "но",
-            "the", "a", "an", "in", "on", "at", "to", "for", "of", "with", "by", "from",
-            "is", "are", "was", "were", "be", "been", "being", "have", "has", "had",
-            "do", "does", "did", "will", "would", "can", "could", "should", "may", "might",
-            "what", "where", "when", "why", "how", "which", "who", "whom", "whose",
-            "tell", "me", "about", "find", "search", "show", "give", "explain", "please", "and", "or", "but"
-        ]
-
-        let rawTokens = text
-            .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._+")).inverted)
-            .filter { $0.count >= 2 }
-
-        var result: [String] = []
-        var seen = Set<String>()
-        for token in rawTokens {
-            let lower = token.lowercased()
-            if !stopWords.contains(lower), seen.insert(lower).inserted {
-                result.append(token)
+    private func mergeEntities(existing: [String], newEntities: [String]) -> [String] {
+        var result = existing
+        for item in newEntities {
+            if let idx = result.firstIndex(where: { $0.lowercased() == item.lowercased() }) {
+                result.remove(at: idx)
             }
+            result.append(item)
+        }
+        if result.count > maxTopicEntities {
+            result.removeFirst(result.count - maxTopicEntities)
         }
         return result
-    }
-
-    private func stripSearchFluff(_ text: String) -> String {
-        let patterns = [
-            #"(?i)^(а\s+)?(скажи|расскажи|подскажи|объясни|найди|поищи|покажи)(\s+пожалуйста)?(\s+мне)?(\s+про|\s+о|\s+об)?\s+"#,
-            #"(?i)^(please\s+)?(tell\s+me|explain|find|search\s+for|show\s+me)(\s+about)?\s+"#
-        ]
-        var res = text
-        for p in patterns {
-            res = res.replacingOccurrences(of: p, with: "", options: .regularExpression)
-        }
-        return res.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func trimAtSentence(_ text: String, maxChars: Int) -> String {
-        guard text.count > maxChars else { return text }
-        let slice = String(text.prefix(maxChars))
-        if let idx = slice.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" || $0 == ";" }),
-           slice.distance(from: slice.startIndex, to: idx) > maxChars / 2 {
-            return String(slice[...idx])
-        }
-        return slice + "…"
-    }
-
-    private func normalizeSpaces(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
