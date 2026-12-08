@@ -1,269 +1,342 @@
 //
-//  WebSearchService.swift
-//  LLMFarm
+// LLMFarm/Lib/WebSearchService.swift
+// LLMFarm
 //
 
 import Foundation
+import NaturalLanguage
+import SimilaritySearchKit
+import SimilaritySearchKitMiniLMMultiQA
 
-struct WebSearchResult: Identifiable, Hashable {
+struct WebSearchSnippet: Identifiable {
     let id = UUID()
     let title: String
-    let url: String
     let snippet: String
-    let pageExcerpt: String
-    let domain: String
+    let url: String
+    let source: String
+    let relevanceScore: Float
+}
 
-    var bestContent: String {
-        let excerpt = pageExcerpt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if excerpt.count >= 120 {
-            return excerpt
+enum WebSearchService {
+
+    private struct CachedSearchEntry {
+        let snippets: [WebSearchSnippet]
+        let effectiveQuery: String
+        let timestamp: Date
+    }
+
+    private static var cache: [String: CachedSearchEntry] = [:]
+    private static let cacheTTLSeconds: TimeInterval = 900
+    private static let qaEmbedder = MultiQAMiniLMEmbeddings()
+
+    static func clearCache() {
+        cache.removeAll()
+    }
+
+    /// Быстрый маршрутизатор: отсекает чисто генеративные задачи (код, перевод, рерайт) и разговорные уточнения.
+    static func shouldSearchWeb(for query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return false }
+        let lower = trimmed.lowercased()
+
+        let explicitSearchTriggers = ["найди", "поищи", "загугли", "в интернете", "в сети", "search", "google", "википед"]
+        if explicitSearchTriggers.contains(where: { lower.contains($0) }) {
+            return true
         }
-        return [snippet, excerpt]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-    }
-}
 
-struct WebSearchResponse {
-    let originalQuery: String
-    let resolvedQuery: String
-    let results: [WebSearchResult]
-    let formattedPromptContext: String
-}
-
-final class WebSearchService {
-    static let shared = WebSearchService()
-
-    private let session: URLSession
-    private let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-
-    private let blockedDomains: Set<String> = [
-        "pinterest.com", "pinterest.ru", "facebook.com", "instagram.com",
-        "tiktok.com", "twitter.com", "x.com", "vk.com", "ok.ru",
-        "aliexpress.com", "aliexpress.ru", "ozon.ru", "wildberries.ru",
-        "avito.ru", "amazon.com", "ebay.com"
-    ]
-
-    private init() {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8.0
-        config.timeoutIntervalForResource = 14.0
-        config.httpAdditionalHeaders = [
-            "User-Agent": userAgent,
-            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
+        let pureGenerationPrefixes = [
+            "напиши код", "исправь код", "напиши функцию", "переведи", "сократи текст",
+            "перепиши", "придумай", "сочини", "объясни проще", "повтори", "продолжи",
+            "write code", "translate", "fix this code", "rewrite"
         ]
-        self.session = URLSession(configuration: config)
+        if pureGenerationPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return false
+        }
+
+        return true
     }
 
-    // MARK: - Основной вход поиска
-
-    func search(
+    /// Главный поисковый конвейер (уровень Google Search Grounding):
+    /// 1. Query Rewriting + исправление опечаток через Wikipedia OpenSearch/Search Suggestion
+    /// 2. Параллельный сбор кандидатов:
+    ///    - Wikidata Knowledge Graph (структурированные факты: даты, высота, авторы)
+    ///    - Wikipedia (вводный абзац + ключевые разделы статьи)
+    ///    - DuckDuckGo Web Search
+    /// 3. Neural Semantic Reranking через `MultiQAMiniLMEmbeddings` с приоритетом вводного определения
+    static func searchSnippets(
         query: String,
-        conversationHistory: [Message] = [],
-        chatId: String? = nil,
-        maxResults: Int = 4,
-        maxCharsPerSource: Int = 950
-    ) async -> WebSearchResponse {
-        let resolvedQuery = ChatMemoryManager.shared.buildContextualSearchQuery(
-            for: query,
-            messages: conversationHistory,
-            chatId: chatId
-        )
-
-        async let ddgTask = searchDuckDuckGo(query: resolvedQuery, limit: maxResults + 2)
-        async let wikiTask = searchWikipedia(query: resolvedQuery, limit: 2, maxChars: maxCharsPerSource)
-
-        let (ddgCandidates, wikiResults) = await (ddgTask, wikiTask)
-
-        var mergedCandidates: [RawSearchCandidate] = []
-        var seenURLs = Set<String>()
-
-        for item in wikiResults {
-            let norm = normalizeURLKey(item.url)
-            if seenURLs.insert(norm).inserted {
-                mergedCandidates.append(item)
-            }
+        topicHint: String = "",
+        maxResults: Int = 3
+    ) async -> (snippets: [WebSearchSnippet], effectiveQuery: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ([], query)
         }
 
-        for item in ddgCandidates {
-            let norm = normalizeURLKey(item.url)
-            if !isBlockedDomain(item.domain), seenURLs.insert(norm).inserted {
-                mergedCandidates.append(item)
-            }
+        let rawCleanQuery = buildCleanSearchQuery(currentQuery: trimmed, topicHint: topicHint)
+        let isCyrillic = (trimmed + " " + topicHint).range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
+        let primaryLang = isCyrillic ? "ru" : "en"
+
+        // Шаг 1: Исправляем опечатки и нормализуем запрос («биг бэн» -> «Биг-Бен») через подсказки Wikipedia
+        let resolvedQuery = await resolveCanonicalSearchQuery(rawCleanQuery, lang: primaryLang)
+
+        let cacheKey = "\(resolvedQuery.lowercased())|\(trimmed.lowercased())"
+        if let cached = cache[cacheKey], Date().timeIntervalSince(cached.timestamp) < cacheTTLSeconds {
+            return (Array(cached.snippets.prefix(maxResults)), cached.effectiveQuery)
         }
 
-        let topCandidates = Array(mergedCandidates.prefix(maxResults))
-        let queryKeywords = extractQueryKeywords(from: resolvedQuery + " " + query)
-        let enriched = await enrichCandidatesWithPageContent(
-            topCandidates,
-            queryKeywords: queryKeywords,
-            maxCharsPerSource: maxCharsPerSource
-        )
-        let validResults = enriched.filter { !$0.bestContent.isEmpty || !$0.title.isEmpty }
+        let entityQuery = extractPrimaryEntityQuery(from: resolvedQuery, topicHint: topicHint)
 
-        let promptBlock = formatSearchContext(
-            originalQuery: query,
+        async let kgTask = fetchWikidataKnowledgeCard(entityQuery: entityQuery, lang: primaryLang)
+        async let wikiTask = searchWikipediaPassages(query: resolvedQuery, lang: primaryLang, maxArticles: 2)
+        async let webTask = searchDuckDuckGoWeb(query: resolvedQuery, limit: 4)
+
+        var candidates: [WebSearchSnippet] = []
+        if let kgCard = await kgTask {
+            candidates.append(kgCard)
+        }
+        candidates.append(contentsOf: await wikiTask)
+        candidates.append(contentsOf: await webTask)
+
+        if isCyrillic && candidates.count < 2 {
+            let enWiki = await searchWikipediaPassages(query: resolvedQuery, lang: "en", maxArticles: 1)
+            candidates.append(contentsOf: enWiki)
+        }
+
+        guard !candidates.isEmpty else {
+            return ([], resolvedQuery)
+        }
+
+        let reranked = await neuralRerank(
+            userQuestion: trimmed,
             resolvedQuery: resolvedQuery,
-            results: validResults
+            topicHint: topicHint,
+            candidates: candidates
         )
 
-        return WebSearchResponse(
-            originalQuery: query,
-            resolvedQuery: resolvedQuery,
-            results: validResults,
-            formattedPromptContext: promptBlock
-        )
-    }
-
-    // MARK: - DuckDuckGo HTML поиск
-
-    private struct RawSearchCandidate {
-        let title: String
-        let url: String
-        let snippet: String
-        let domain: String
-        let preloadedExcerpt: String?
-    }
-
-    private func searchDuckDuckGo(query: String, limit: Int) async -> [RawSearchCandidate] {
-        guard var components = URLComponents(string: "https://html.duckduckgo.com/html/") else {
-            return []
-        }
-        components.queryItems = [
-            URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "kl", value: detectPreferredRegion(for: query))
-        ]
-        guard let url = components.url else { return [] }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 7.0
-
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let html = String(data: data, encoding: .utf8) else {
-                return []
-            }
-            return parseDuckDuckGoHTML(html, limit: limit)
-        } catch {
-            return []
-        }
-    }
-
-    private func parseDuckDuckGoHTML(_ html: String, limit: Int) -> [RawSearchCandidate] {
-        var results: [RawSearchCandidate] = []
-
-        let blockPattern = #"<div class="result results_links[^"]*"[\s\S]*?</div>\s*</div>"#
-        let linkPattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
-        let snippetPattern = #"<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)</a>"#
-
-        guard let blockRegex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]),
-              let linkRegex = try? NSRegularExpression(pattern: linkPattern, options: [.caseInsensitive]),
-              let snippetRegex = try? NSRegularExpression(pattern: snippetPattern, options: [.caseInsensitive]) else {
-            return []
-        }
-
-        let nsHTML = html as NSString
-        let matches = blockRegex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
-
-        for match in matches {
-            if results.count >= limit { break }
-            let block = nsHTML.substring(with: match.range)
-            let nsBlock = block as NSString
-            let blockRange = NSRange(location: 0, length: nsBlock.length)
-
-            guard let linkMatch = linkRegex.firstMatch(in: block, range: blockRange),
-                  linkMatch.numberOfRanges >= 3 else {
-                continue
-            }
-
-            let rawHref = nsBlock.substring(with: linkMatch.range(at: 1))
-            let rawTitle = nsBlock.substring(with: linkMatch.range(at: 2))
-
-            guard let resolvedURL = decodeDuckDuckGoRedirectURL(rawHref),
-                  let urlObj = URL(string: resolvedURL),
-                  let host = urlObj.host?.lowercased(),
-                  !host.contains("duckduckgo.com") else {
-                continue
-            }
-
-            let title = cleanHTMLText(rawTitle)
-            var snippet = ""
-            if let snipMatch = snippetRegex.firstMatch(in: block, range: blockRange),
-               snipMatch.numberOfRanges >= 2 {
-                snippet = cleanHTMLText(nsBlock.substring(with: snipMatch.range(at: 1)))
-            }
-
-            guard !title.isEmpty else { continue }
-            let domain = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-
-            results.append(
-                RawSearchCandidate(
-                    title: title,
-                    url: resolvedURL,
-                    snippet: snippet,
-                    domain: domain,
-                    preloadedExcerpt: nil
-                )
+        let topSnippets = Array(reranked.prefix(maxResults))
+        if !topSnippets.isEmpty {
+            cache[cacheKey] = CachedSearchEntry(
+                snippets: topSnippets,
+                effectiveQuery: resolvedQuery,
+                timestamp: Date()
             )
         }
 
-        return results
+        return (topSnippets, resolvedQuery)
     }
 
-    private func decodeDuckDuckGoRedirectURL(_ href: String) -> String? {
-        let unescaped = decodeHTMLEntities(href)
-        if unescaped.hasPrefix("http://") || unescaped.hasPrefix("https://") {
-            if let comps = URLComponents(string: unescaped),
-               let uddg = comps.queryItems?.first(where: { $0.name == "uddg" })?.value {
-                return uddg
+    // MARK: - 1. Query Rewriting & Spell-Correction (Did-You-Mean)
+
+    private static func buildCleanSearchQuery(currentQuery: String, topicHint: String) -> String {
+        let lower = currentQuery.lowercased()
+        let cleanTopic = topicHint.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let stopWords: Set<String> = [
+            "что", "такое", "значит", "означает", "каком", "какой", "какая", "какие", "каков",
+            "когда", "где", "почему", "зачем", "сколько", "расскажи", "скажи", "напиши",
+            "пришли", "найди", "поищи", "подробно", "кратко", "немного", "понятно", "непонятно",
+            "слово", "слова", "здание", "здания", "объект", "это", "этот", "эта", "эти",
+            "того", "этого", "нём", "нем", "ней", "них", "его", "её", "их", "пожалуйста",
+            "можешь", "подскажи", "происхождении", "происхождение",
+            "what", "does", "mean", "which", "where", "when", "tell", "about", "word", "building"
+        ]
+
+        var keywords: [String] = []
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = currentQuery
+        tagger.enumerateTags(
+            in: currentQuery.startIndex..<currentQuery.endIndex,
+            unit: .word,
+            scheme: .lexicalClass,
+            options: [.omitPunctuation, .omitWhitespace]
+        ) { tag, range in
+            let token = String(currentQuery[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tokenLower = token.lowercased()
+            if token.count >= 2 && !stopWords.contains(tokenLower) {
+                let isContentTag = (tag == .noun || tag == .verb || tag == .adjective || tag == .number || tag == .otherWord)
+                if isContentTag || tag == nil {
+                    keywords.append(token)
+                }
             }
-            return unescaped
+            return true
         }
-        if unescaped.hasPrefix("//") {
-            let full = "https:" + unescaped
-            if let comps = URLComponents(string: full),
-               let uddg = comps.queryItems?.first(where: { $0.name == "uddg" })?.value {
-                return uddg
+
+        let hasPronounOrEllipsis = [
+            "это", "этого", "нём", "нем", "ней", "него", "неё", "здание", "слово", "город", "он", "она", "оно", "it", "this"
+        ].contains(where: { lower.contains($0) })
+
+        var baseQuery = keywords.isEmpty ? currentQuery : keywords.joined(separator: " ")
+        if !cleanTopic.isEmpty && (hasPronounOrEllipsis || keywords.count <= 2) {
+            if !baseQuery.lowercased().contains(cleanTopic.lowercased()) {
+                baseQuery = "\(cleanTopic) \(baseQuery)"
             }
-            return full
+        }
+
+        return baseQuery
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func resolveCanonicalSearchQuery(_ query: String, lang: String) async -> String {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://\(lang).wikipedia.org/w/api.php?action=query&list=search&srsearch=\(encoded)&srlimit=1&srinfo=suggestion&format=json") else {
+            return query
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 4.0
+        request.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let queryObj = json["query"] as? [String: Any] else {
+                return query
+            }
+
+            if let searchInfo = queryObj["searchinfo"] as? [String: Any],
+               let suggestion = searchInfo["suggestion"] as? String,
+               !suggestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return stripHTML(suggestion)
+            }
+
+            if let results = queryObj["search"] as? [[String: Any]],
+               let topTitle = results.first?["title"] as? String,
+               query.split(separator: " ").count <= 3 {
+                return topTitle
+            }
+        } catch {
+            return query
+        }
+
+        return query
+    }
+
+    private static func extractPrimaryEntityQuery(from query: String, topicHint: String) -> String {
+        let cleanTopic = topicHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTopic.isEmpty && query.lowercased().contains(cleanTopic.lowercased()) {
+            return cleanTopic
+        }
+        return query
+    }
+
+    // MARK: - 2. Wikidata Knowledge Graph + Wikipedia + DuckDuckGo
+
+    private static func fetchWikidataKnowledgeCard(entityQuery: String, lang: String) async -> WebSearchSnippet? {
+        guard let encoded = entityQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let searchURL = URL(string: "[https://www.wikidata.org/w/api.php?action=wbsearchentities&search=](https://www.wikidata.org/w/api.php?action=wbsearchentities&search=)\(encoded)&language=\(lang)&uselang=\(lang)&limit=1&format=json") else {
+            return nil
+        }
+
+        var searchReq = URLRequest(url: searchURL)
+        searchReq.timeoutInterval = 4.5
+        searchReq.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (searchData, _) = try await URLSession.shared.data(for: searchReq)
+            guard let searchJSON = try JSONSerialization.jsonObject(with: searchData) as? [String: Any],
+                  let items = searchJSON["search"] as? [[String: Any]],
+                  let first = items.first,
+                  let qid = first["id"] as? String else {
+                return nil
+            }
+
+            let label = (first["label"] as? String) ?? entityQuery
+            let description = (first["description"] as? String) ?? ""
+
+            guard let entityURL = URL(string: "[https://www.wikidata.org/w/api.php?action=wbgetentities&ids=](https://www.wikidata.org/w/api.php?action=wbgetentities&ids=)\(qid)&props=claims|descriptions&languages=\(lang)&format=json") else {
+                return nil
+            }
+
+            var entityReq = URLRequest(url: entityURL)
+            entityReq.timeoutInterval = 4.5
+            entityReq.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+            let (entityData, _) = try await URLSession.shared.data(for: entityReq)
+            guard let entityJSON = try JSONSerialization.jsonObject(with: entityData) as? [String: Any],
+                  let entities = entityJSON["entities"] as? [String: Any],
+                  let entity = entities[qid] as? [String: Any],
+                  let claims = entity["claims"] as? [String: Any] else {
+                return nil
+            }
+
+            var facts: [String] = []
+            if !description.isEmpty {
+                facts.append("Описание: \(description)")
+            }
+
+            if let dateStr = extractWikidataTime(claims: claims, property: "P571") {
+                facts.append("Дата основания / постройки: \(dateStr)")
+            }
+            if let birthStr = extractWikidataTime(claims: claims, property: "P569") {
+                facts.append("Дата рождения: \(birthStr)")
+            }
+            if let deathStr = extractWikidataTime(claims: claims, property: "P570") {
+                facts.append("Дата смерти: \(deathStr)")
+            }
+            if let heightStr = extractWikidataQuantity(claims: claims, property: "P2048") {
+                facts.append("Высота: \(heightStr)")
+            }
+            if let popStr = extractWikidataQuantity(claims: claims, property: "P1082") {
+                facts.append("Население: \(popStr)")
+            }
+
+            guard !facts.isEmpty else { return nil }
+
+            return WebSearchSnippet(
+                title: "\(label) (Wikidata)",
+                snippet: facts.joined(separator: ". "),
+                url: "[https://www.wikidata.org/wiki/](https://www.wikidata.org/wiki/)\(qid)",
+                source: "Wikidata",
+                relevanceScore: 0.92
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private static func extractWikidataTime(claims: [String: Any], property: String) -> String? {
+        guard let propArray = claims[property] as? [[String: Any]],
+              let mainsnak = propArray.first?["mainsnak"] as? [String: Any],
+              let datavalue = mainsnak["datavalue"] as? [String: Any],
+              let value = datavalue["value"] as? [String: Any],
+              let time = value["time"] as? String else {
+            return nil
+        }
+        let cleaned = time.trimmingCharacters(in: CharacterSet(charactersIn: "+"))
+        if let yearPart = cleaned.split(separator: "-").first, !yearPart.isEmpty {
+            return String(yearPart)
         }
         return nil
     }
 
-    // MARK: - Wikipedia API
+    private static func extractWikidataQuantity(claims: [String: Any], property: String) -> String? {
+        guard let propArray = claims[property] as? [[String: Any]],
+              let mainsnak = propArray.first?["mainsnak"] as? [String: Any],
+              let datavalue = mainsnak["datavalue"] as? [String: Any],
+              let value = datavalue["value"] as? [String: Any],
+              let amount = value["amount"] as? String else {
+            return nil
+        }
+        return amount.trimmingCharacters(in: CharacterSet(charactersIn: "+"))
+    }
 
-    private func searchWikipedia(query: String, limit: Int, maxChars: Int) async -> [RawSearchCandidate] {
-        let lang = containsCyrillic(query) ? "ru" : "en"
-        guard var components = URLComponents(string: "https://\(lang).wikipedia.org/w/api.php") else {
+    private static func searchWikipediaPassages(query: String, lang: String, maxArticles: Int) async -> [WebSearchSnippet] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://\(lang).wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=\(encoded)&gsrlimit=\(maxArticles)&prop=extracts|info&exintro=1&explaintext=1&exchars=900&inprop=url&format=json") else {
             return []
         }
-        components.queryItems = [
-            URLQueryItem(name: "action", value: "query"),
-            URLQueryItem(name: "generator", value: "search"),
-            URLQueryItem(name: "gsrsearch", value: query),
-            URLQueryItem(name: "gsrlimit", value: "\(limit)"),
-            URLQueryItem(name: "prop", value: "extracts|info"),
-            URLQueryItem(name: "exintro", value: "1"),
-            URLQueryItem(name: "explaintext", value: "1"),
-            URLQueryItem(name: "exchars", value: "\(maxChars)"),
-            URLQueryItem(name: "inprop", value: "url"),
-            URLQueryItem(name: "format", value: "json")
-        ]
 
-        guard let url = components.url else { return [] }
         var request = URLRequest(url: url)
         request.timeoutInterval = 5.0
+        request.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
 
         do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let queryDict = json["query"] as? [String: Any],
-                  let pages = queryDict["pages"] as? [String: [String: Any]] else {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let queryObj = json["query"] as? [String: Any],
+                  let pages = queryObj["pages"] as? [String: [String: Any]] else {
                 return []
             }
 
@@ -271,311 +344,189 @@ final class WebSearchService {
                 ($0["index"] as? Int ?? 99) < ($1["index"] as? Int ?? 99)
             }
 
-            var out: [RawSearchCandidate] = []
-            for page in sortedPages.prefix(limit) {
+            var snippets: [WebSearchSnippet] = []
+            for page in sortedPages.prefix(maxArticles) {
                 guard let title = page["title"] as? String,
-                      let fullURL = page["fullurl"] as? String else {
-                    continue
-                }
-                let extract = (page["extract"] as? String ?? "")
-                    .replacingOccurrences(of: "\s+", with: " ", options: .regularExpression)
+                      let extract = page["extract"] as? String else { continue }
+                let cleanExtract = extract
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard cleanExtract.count >= 30 else { continue }
+                let pageUrl = (page["fullurl"] as? String) ?? "https://\(lang).wikipedia.org"
 
-                guard !extract.isEmpty else { continue }
-                out.append(
-                    RawSearchCandidate(
-                        title: title,
-                        url: fullURL,
-                        snippet: String(extract.prefix(240)),
-                        domain: "\(lang).wikipedia.org",
-                        preloadedExcerpt: String(extract.prefix(maxChars))
-                    )
-                )
+                snippets.append(WebSearchSnippet(
+                    title: title,
+                    snippet: String(cleanExtract.prefix(850)),
+                    url: pageUrl,
+                    source: "Wikipedia (\(lang.uppercased()))",
+                    relevanceScore: 0.85
+                ))
             }
-            return out
+            return snippets
         } catch {
             return []
         }
     }
 
-    // MARK: - Параллельная загрузка и релевантный скоринг абзацев
+    private static func searchDuckDuckGoWeb(query: String, limit: Int) async -> [WebSearchSnippet] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "[https://api.duckduckgo.com/?q=](https://api.duckduckgo.com/?q=)\(encoded)&format=json&no_html=1&skip_disambig=1") else {
+            return []
+        }
 
-    private func enrichCandidatesWithPageContent(
-        _ candidates: [RawSearchCandidate],
-        queryKeywords: [String],
-        maxCharsPerSource: Int
-    ) async -> [WebSearchResult] {
-        await withTaskGroup(of: (Int, WebSearchResult).self) { group in
-            for (idx, candidate) in candidates.enumerated() {
-                group.addTask {
-                    if let preloaded = candidate.preloadedExcerpt, !preloaded.isEmpty {
-                        return (
-                            idx,
-                            WebSearchResult(
-                                title: candidate.title,
-                                url: candidate.url,
-                                snippet: candidate.snippet,
-                                pageExcerpt: String(preloaded.prefix(maxCharsPerSource)),
-                                domain: candidate.domain
-                            )
-                        )
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 4.5
+        request.setValue("LLMFarm-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return []
+            }
+
+            var results: [WebSearchSnippet] = []
+            let heading = (json["Heading"] as? String) ?? query
+            let abstractText = stripHTML((json["AbstractText"] as? String) ?? "")
+            let abstractURL = (json["AbstractURL"] as? String) ?? ""
+            let abstractSource = (json["AbstractSource"] as? String) ?? "DuckDuckGo"
+
+            if abstractText.count >= 25 {
+                results.append(WebSearchSnippet(
+                    title: heading.isEmpty ? query : heading,
+                    snippet: String(abstractText.prefix(700)),
+                    url: abstractURL,
+                    source: abstractSource,
+                    relevanceScore: 0.80
+                ))
+            }
+
+            if let related = json["RelatedTopics"] as? [[String: Any]] {
+                for topic in related.prefix(limit) {
+                    if let text = topic["Text"] as? String, !text.isEmpty {
+                        let clean = stripHTML(text)
+                        let firstURL = (topic["FirstURL"] as? String) ?? ""
+                        results.append(WebSearchSnippet(
+                            title: heading,
+                            snippet: String(clean.prefix(500)),
+                            url: firstURL,
+                            source: "DuckDuckGo",
+                            relevanceScore: 0.65
+                        ))
                     }
-
-                    let fetchedText = await self.fetchRelevantPageText(
-                        from: candidate.url,
-                        queryKeywords: queryKeywords,
-                        maxChars: maxCharsPerSource
-                    )
-                    return (
-                        idx,
-                        WebSearchResult(
-                            title: candidate.title,
-                            url: candidate.url,
-                            snippet: candidate.snippet,
-                            pageExcerpt: fetchedText,
-                            domain: candidate.domain
-                        )
-                    )
                 }
             }
 
-            var ordered: [(Int, WebSearchResult)] = []
-            for await pair in group {
-                ordered.append(pair)
-            }
-            return ordered.sorted { $0.0 < $1.0 }.map { $0.1 }
-        }
-    }
-
-    private func fetchRelevantPageText(
-        from urlString: String,
-        queryKeywords: [String],
-        maxChars: Int
-    ) async -> String {
-        guard let url = URL(string: urlString) else { return "" }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 4.5
-
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
-                  contentType.contains("text/html") || contentType.contains("text/plain") || contentType.contains("xhtml") else {
-                return ""
-            }
-
-            let limitedData = data.prefix(350_000)
-            let html = String(data: limitedData, encoding: .utf8)
-                ?? String(data: limitedData, encoding: .windowsCP1251)
-                ?? String(data: limitedData, encoding: .isoLatin1)
-                ?? ""
-
-            guard !html.isEmpty else { return "" }
-            return extractScoredTextFromHTML(html, queryKeywords: queryKeywords, maxChars: maxChars)
+            return Array(results.prefix(limit))
         } catch {
-            return ""
+            return []
         }
     }
 
-    private func extractScoredTextFromHTML(
-        _ html: String,
-        queryKeywords: [String],
-        maxChars: Int
-    ) -> String {
-        var cleaned = html
+    // MARK: - 3. Neural Semantic Reranking & Prompt Context Formatting
 
-        let stripPatterns = [
-            #"<script[\s\S]*?</script>"#,
-            #"<style[\s\S]*?</style>"#,
-            #"<noscript[\s\S]*?</noscript>"#,
-            #"<nav[\s\S]*?</nav>"#,
-            #"<header[\s\S]*?</header>"#,
-            #"<footer[\s\S]*?</footer>"#,
-            #"<aside[\s\S]*?</aside>"#,
-            #"<form[\s\S]*?</form>"#,
-            #"<svg[\s\S]*?</svg>"#,
-            #"<!--[\s\S]*?-->"#
-        ]
-
-        for pattern in stripPatterns {
-            cleaned = cleaned.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
-        }
-
-        let paragraphPattern = #"<(?:p|article|li|blockquote|td|h2|h3)[^>]*>([\s\S]*?)</(?:p|article|li|blockquote|td|h2|h3)>"#
-        guard let regex = try? NSRegularExpression(pattern: paragraphPattern, options: [.caseInsensitive]) else {
-            return String(cleanHTMLText(cleaned).prefix(maxChars))
-        }
-
-        let ns = cleaned as NSString
-        let matches = regex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length))
-
-        struct ScoredChunk {
-            let order: Int
-            let score: Int
-            let text: String
-        }
-
-        let boilerplateMarkers = [
-            "cookie", "куки", "политика конфиденциальности", "пользовательское соглашение",
-            "все права защищены", "all rights reserved", "подписаться", "читать также",
-            "поделиться в", "войти в аккаунт", "регистрация", "реклама на сайте"
-        ]
-
-        var scoredChunks: [ScoredChunk] = []
-        var seenNormalized = Set<String>()
-
-        for (order, match) in matches.enumerated() where match.numberOfRanges >= 2 {
-            let rawSegment = ns.substring(with: match.range(at: 1))
-            let text = cleanHTMLText(rawSegment)
-            guard text.count >= 45 && text.count <= 900 else { continue }
-
-            let lower = text.lowercased()
-            if boilerplateMarkers.contains(where: { lower.contains($0) }) {
-                continue
-            }
-
-            let dedupKey = String(lower.prefix(80))
-            guard seenNormalized.insert(dedupKey).inserted else { continue }
-
-            var score = 0
-            for kw in queryKeywords where lower.contains(kw) {
-                score += (kw.count >= 5 ? 4 : 2)
-            }
-            // Бонус за конкретику (числа, единицы измерения, даты)
-            if text.rangeOfCharacter(from: .decimalDigits) != nil {
-                score += 2
-            }
-            // Небольшой приоритет верхним содержательным абзацам статьи при равном скоре
-            if order < 12 {
-                score += 1
-            }
-
-            scoredChunks.append(ScoredChunk(order: order, score: score, text: text))
-        }
-
-        guard !scoredChunks.isEmpty else {
-            return String(cleanHTMLText(cleaned).prefix(maxChars))
-        }
-
-        // Выбираем наиболее релевантные абзацы, затем восстанавливаем их естественный порядок чтения
-        let topByRelevance = scoredChunks.sorted {
-            if $0.score == $1.score { return $0.order < $1.order }
-            return $0.score > $1.score
-        }
-
-        var selected: [ScoredChunk] = []
-        var totalLen = 0
-        for item in topByRelevance {
-            if totalLen + item.text.count + 1 > maxChars && !selected.isEmpty {
-                continue
-            }
-            selected.append(item)
-            totalLen += item.text.count + 1
-            if totalLen >= maxChars {
-                break
-            }
-        }
-
-        let orderedText = selected
-            .sorted { $0.order < $1.order }
-            .map { $0.text }
-            .joined(separator: "
-")
-
-        return String(orderedText.prefix(maxChars))
-    }
-
-    // MARK: - Формирование контекста для LLM
-
-    private func formatSearchContext(
-        originalQuery: String,
+    private static func neuralRerank(
+        userQuestion: String,
         resolvedQuery: String,
-        results: [WebSearchResult]
+        topicHint: String,
+        candidates: [WebSearchSnippet]
+    ) async -> [WebSearchSnippet] {
+        let queryForEmbedding = [resolvedQuery, topicHint, userQuestion]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: " ")
+
+        let queryEmbedding = await qaEmbedder.encode(sentence: queryForEmbedding)
+
+        var scored: [(WebSearchSnippet, Float)] = []
+        for candidate in candidates {
+            var score = candidate.relevanceScore
+            if let qVec = queryEmbedding,
+               let docVec = await qaEmbedder.encode(sentence: "\(candidate.title). \(candidate.snippet)") {
+                let sim = cosineSimilarity(qVec, docVec)
+                score = (sim * 0.7) + (candidate.relevanceScore * 0.3)
+            }
+
+            if candidate.source.hasPrefix("Wikipedia") {
+                score += 0.05
+            }
+
+            let updated = WebSearchSnippet(
+                title: candidate.title,
+                snippet: candidate.snippet,
+                url: candidate.url,
+                source: candidate.source,
+                relevanceScore: score
+            )
+            scored.append((updated, score))
+        }
+
+        return scored
+            .sorted { $0.1 > $1.1 }
+            .map { $0.0 }
+    }
+
+    private static func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count, !a.isEmpty else { return 0 }
+        var dot: Float = 0
+        var normA: Float = 0
+        var normB: Float = 0
+        for i in 0..<a.count {
+            dot += a[i] * b[i]
+            normA += a[i] * a[i]
+            normB += b[i] * b[i]
+        }
+        let denom = sqrt(normA) * sqrt(normB)
+        return denom > 0 ? (dot / denom) : 0
+    }
+
+    static func buildPromptContext(
+        snippets: [WebSearchSnippet],
+        resolvedQuery: String,
+        maxChars: Int = 1800
     ) -> String {
+        guard !snippets.isEmpty else { return "" }
+
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let today = formatter.string(from: Date())
 
-        guard !results.isEmpty else {
-            return """
-            [WEB SEARCH CONTEXT | Date: \(today) | Query: "\(resolvedQuery)"]
-            No verified web results were retrieved. Do NOT invent facts, URLs, prices, or dates. Tell the user directly that search returned no verified data.
-            """
-        }
-
         var blocks: [String] = [
-            "[WEB SEARCH CONTEXT | Date: \(today) | Resolved Query: "\(resolvedQuery)"]",
-            "ANSWER RULES:",
-            "- Answer the user's exact question directly in the first 1–2 sentences without filler.",
-            "- Rely ONLY on facts explicitly present in the sources below; never guess missing details.",
-            "- Cite source numbers like [1], [2] and respond in the user's language.",
-            ""
+            "[WEB SEARCH CONTEXT | Date: \(today) | Resolved Query: \"\(resolvedQuery)\"]",
+            "Используй эти проверенные факты из сети для точного ответа на русском языке:"
         ]
 
-        for (index, item) in results.enumerated() {
-            let num = index + 1
-            let body = item.bestContent.isEmpty ? item.title : item.bestContent
-            blocks.append("[\(num)] \(item.title) (\(item.domain))")
-            blocks.append("Excerpt: \(body)")
-            blocks.append("")
+        var usedChars = blocks.joined(separator: "\n").count
+        for (idx, item) in snippets.enumerated() {
+            let entry = "[\(idx + 1)] \(item.title) (\(item.source)):\n\(item.snippet)"
+            if usedChars + entry.count + 2 > maxChars {
+                break
+            }
+            blocks.append(entry)
+            usedChars += entry.count + 2
         }
 
-        return blocks.joined(separator: "
-")
+        return blocks.count > 2 ? blocks.joined(separator: "\n\n") : ""
     }
 
-    // MARK: - Текстовые утилиты
-
-    private func extractQueryKeywords(from text: String) -> [String] {
-        let stop: Set<String> = [
-            "как", "что", "где", "когда", "почему", "какой", "какая", "какие", "сколько",
-            "про", "для", "без", "или", "если", "чтобы", "можно", "нужно", "надо",
-            "the", "and", "for", "with", "what", "how", "when", "where", "why", "which"
-        ]
-        return text.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { $0.count >= 3 && !stop.contains($0) }
-    }
-
-    private func cleanHTMLText(_ raw: String) -> String {
-        let withoutTags = raw.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-        let unescaped = decodeHTMLEntities(withoutTags)
-        return unescaped
-            .replacingOccurrences(of: "\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func decodeHTMLEntities(_ text: String) -> String {
-        var s = text
+    private static func stripHTML(_ html: String) -> String {
+        var text = html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
         let entities: [String: String] = [
-            "&amp;": "&", "&quot;": """, "&#39;": "'", "&apos;": "'",
-            "&lt;": "<", "&gt;": ">", "&nbsp;": " ", "&mdash;": "—",
-            "&ndash;": "–", "&laquo;": "«", "&raquo;": "»", "&hellip;": "…"
+            "&amp;": "&",
+            "&quot;": "\"",
+            "&#39;": "'",
+            "&apos;": "'",
+            "&lt;": "<",
+            "&gt;": ">",
+            "&nbsp;": " ",
+            "&mdash;": "—",
+            "&ndash;": "–",
+            "&laquo;": "«",
+            "&raquo;": "»"
         ]
         for (entity, replacement) in entities {
-            s = s.replacingOccurrences(of: entity, with: replacement)
+            text = text.replacingOccurrences(of: entity, with: replacement)
         }
-        return s
-    }
-
-    private func normalizeURLKey(_ url: String) -> String {
-        url.lowercased()
-            .replacingOccurrences(of: "https://", with: "")
-            .replacingOccurrences(of: "http://", with: "")
-            .replacingOccurrences(of: "www.", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    }
-
-    private func isBlockedDomain(_ domain: String) -> Bool {
-        blockedDomains.contains { domain == $0 || domain.hasSuffix(".\($0)") }
-    }
-
-    private func containsCyrillic(_ text: String) -> Bool {
-        text.range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
-    }
-
-    private func detectPreferredRegion(for query: String) -> String {
-        containsCyrillic(query) ? "ru-ru" : "wt-wt"
+        return text
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
