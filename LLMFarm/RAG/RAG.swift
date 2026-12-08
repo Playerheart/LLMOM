@@ -292,9 +292,22 @@ func loadExistingIndex(url: URL, name: String) async {
 public struct RAGDocumentPickerView: UIViewControllerRepresentable {
     public var allowedContentTypes: [UTType]
     public var allowsMultipleSelection: Bool
-    public var onPick: ([URL]) -> Void
+    public var onPickURLs: ([URL]) -> Void
     public var onCancel: (() -> Void)?
 
+    public init(
+        allowedContentTypes: [UTType] = ragAllowedContentTypes,
+        allowsMultipleSelection: Bool = true,
+        onPickURLs: @escaping ([URL]) -> Void,
+        onCancel: (() -> Void)? = nil
+    ) {
+        self.allowedContentTypes = allowedContentTypes
+        self.allowsMultipleSelection = allowsMultipleSelection
+        self.onPickURLs = onPickURLs
+        self.onCancel = onCancel
+    }
+
+    @_disfavoredOverload
     public init(
         allowedContentTypes: [UTType] = ragAllowedContentTypes,
         allowsMultipleSelection: Bool = true,
@@ -303,7 +316,7 @@ public struct RAGDocumentPickerView: UIViewControllerRepresentable {
     ) {
         self.allowedContentTypes = allowedContentTypes
         self.allowsMultipleSelection = allowsMultipleSelection
-        self.onPick = onPick
+        self.onPickURLs = onPick
         self.onCancel = onCancel
     }
 
@@ -316,12 +329,12 @@ public struct RAGDocumentPickerView: UIViewControllerRepresentable {
     ) {
         self.allowedContentTypes = allowedContentTypes
         self.allowsMultipleSelection = allowsMultipleSelection
-        self.onPick = onDocumentsPicked
+        self.onPickURLs = onDocumentsPicked
         self.onCancel = onCancel
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick, onCancel: onCancel)
+        Coordinator(onPickURLs: onPickURLs, onCancel: onCancel)
     }
 
     public func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
@@ -337,16 +350,16 @@ public struct RAGDocumentPickerView: UIViewControllerRepresentable {
     public func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
 
     public final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: ([URL]) -> Void
+        let onPickURLs: ([URL]) -> Void
         let onCancel: (() -> Void)?
 
-        init(onPick: @escaping ([URL]) -> Void, onCancel: (() -> Void)?) {
-            self.onPick = onPick
+        init(onPickURLs: @escaping ([URL]) -> Void, onCancel: (() -> Void)?) {
+            self.onPickURLs = onPickURLs
             self.onCancel = onCancel
         }
 
         public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            onPick(urls)
+            onPickURLs(urls)
         }
 
         public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -359,9 +372,22 @@ public struct RAGDocumentPickerView: View {
     @Environment(\.dismiss) private var dismiss
     public var allowedContentTypes: [UTType]
     public var allowsMultipleSelection: Bool
-    public var onPick: ([URL]) -> Void
+    public var onPickURLs: ([URL]) -> Void
     public var onCancel: (() -> Void)?
 
+    public init(
+        allowedContentTypes: [UTType] = ragAllowedContentTypes,
+        allowsMultipleSelection: Bool = true,
+        onPickURLs: @escaping ([URL]) -> Void,
+        onCancel: (() -> Void)? = nil
+    ) {
+        self.allowedContentTypes = allowedContentTypes
+        self.allowsMultipleSelection = allowsMultipleSelection
+        self.onPickURLs = onPickURLs
+        self.onCancel = onCancel
+    }
+
+    @_disfavoredOverload
     public init(
         allowedContentTypes: [UTType] = ragAllowedContentTypes,
         allowsMultipleSelection: Bool = true,
@@ -370,7 +396,7 @@ public struct RAGDocumentPickerView: View {
     ) {
         self.allowedContentTypes = allowedContentTypes
         self.allowsMultipleSelection = allowsMultipleSelection
-        self.onPick = onPick
+        self.onPickURLs = onPick
         self.onCancel = onCancel
     }
 
@@ -383,7 +409,7 @@ public struct RAGDocumentPickerView: View {
     ) {
         self.allowedContentTypes = allowedContentTypes
         self.allowsMultipleSelection = allowsMultipleSelection
-        self.onPick = onDocumentsPicked
+        self.onPickURLs = onDocumentsPicked
         self.onCancel = onCancel
     }
 
@@ -397,7 +423,7 @@ public struct RAGDocumentPickerView: View {
                 panel.canChooseDirectories = false
                 panel.canChooseFiles = true
                 if panel.runModal() == .OK {
-                    onPick(panel.urls)
+                    onPickURLs(panel.urls)
                 } else {
                     onCancel?()
                 }
