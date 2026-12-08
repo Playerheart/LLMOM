@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import SwiftUI
 import UniformTypeIdentifiers
 import SimilaritySearchKit
 import SimilaritySearchKitDistilbert
@@ -285,3 +286,123 @@ func loadExistingIndex(url: URL, name: String) async {
         similarityIndex = index
     }
 }
+
+#if os(iOS)
+/// Системный пикер документов для добавления файлов в RAG-базу чата.
+public struct RAGDocumentPickerView: UIViewControllerRepresentable {
+    public var allowedContentTypes: [UTType]
+    public var allowsMultipleSelection: Bool
+    public var onPick: ([URL]) -> Void
+    public var onCancel: (() -> Void)?
+
+    public init(
+        allowedContentTypes: [UTType] = ragAllowedContentTypes,
+        allowsMultipleSelection: Bool = true,
+        onPick: @escaping ([URL]) -> Void,
+        onCancel: (() -> Void)? = nil
+    ) {
+        self.allowedContentTypes = allowedContentTypes
+        self.allowsMultipleSelection = allowsMultipleSelection
+        self.onPick = onPick
+        self.onCancel = onCancel
+    }
+
+    @_disfavoredOverload
+    public init(
+        allowedContentTypes: [UTType] = ragAllowedContentTypes,
+        allowsMultipleSelection: Bool = true,
+        onDocumentsPicked: @escaping ([URL]) -> Void,
+        onCancel: (() -> Void)? = nil
+    ) {
+        self.allowedContentTypes = allowedContentTypes
+        self.allowsMultipleSelection = allowsMultipleSelection
+        self.onPick = onDocumentsPicked
+        self.onCancel = onCancel
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    public func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: allowedContentTypes,
+            asCopy: true
+        )
+        picker.allowsMultipleSelection = allowsMultipleSelection
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    public func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    public final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        let onCancel: (() -> Void)?
+
+        init(onPick: @escaping ([URL]) -> Void, onCancel: (() -> Void)?) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+
+        public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel?()
+        }
+    }
+}
+#elseif os(macOS)
+public struct RAGDocumentPickerView: View {
+    @Environment(\.dismiss) private var dismiss
+    public var allowedContentTypes: [UTType]
+    public var allowsMultipleSelection: Bool
+    public var onPick: ([URL]) -> Void
+    public var onCancel: (() -> Void)?
+
+    public init(
+        allowedContentTypes: [UTType] = ragAllowedContentTypes,
+        allowsMultipleSelection: Bool = true,
+        onPick: @escaping ([URL]) -> Void,
+        onCancel: (() -> Void)? = nil
+    ) {
+        self.allowedContentTypes = allowedContentTypes
+        self.allowsMultipleSelection = allowsMultipleSelection
+        self.onPick = onPick
+        self.onCancel = onCancel
+    }
+
+    @_disfavoredOverload
+    public init(
+        allowedContentTypes: [UTType] = ragAllowedContentTypes,
+        allowsMultipleSelection: Bool = true,
+        onDocumentsPicked: @escaping ([URL]) -> Void,
+        onCancel: (() -> Void)? = nil
+    ) {
+        self.allowedContentTypes = allowedContentTypes
+        self.allowsMultipleSelection = allowsMultipleSelection
+        self.onPick = onDocumentsPicked
+        self.onCancel = onCancel
+    }
+
+    public var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .onAppear {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = allowedContentTypes
+                panel.allowsMultipleSelection = allowsMultipleSelection
+                panel.canChooseDirectories = false
+                panel.canChooseFiles = true
+                if panel.runModal() == .OK {
+                    onPick(panel.urls)
+                } else {
+                    onCancel?()
+                }
+                dismiss()
+            }
+    }
+}
+#endif
