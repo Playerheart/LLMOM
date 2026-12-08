@@ -6,9 +6,6 @@
 import Foundation
 import SwiftUI
 import SimilaritySearchKit
-import SimilaritySearchKitDistilbert
-import SimilaritySearchKitMiniLMAll
-import SimilaritySearchKitMiniLMMultiQA
 import llmfarm_core
 
 @MainActor
@@ -23,641 +20,654 @@ final class AIChatModel: ObservableObject {
         case completed
     }
 
-    public var chat: AI?
-    public var modelURL: String = ""
-    public var numberOfTokens = 0
-    public var total_sec = 0.0
-    public var action_button_icon = "paperplane"
-    public var model_loading = false
-    public var model_name = ""
-    public var chat_name = ""
-    public var start_predicting_time = DispatchTime.now()
-    public var tok_sec: Double = 0.0
-    public var ragIndexLoaded: Bool = false
-
-    private var state_dump_path: String = ""
-    private var title_backup = ""
-    private var messages_lock = NSLock()
-
-    public var ragUrl: URL
-    private var ragTop: Int = 3
-    private var chunkSize: Int = 256
-    private var chunkOverlap: Int = 100
-    private var currentModel: EmbeddingModelType = .minilmMultiQA
-    private var comparisonAlgorithm: SimilarityMetricType = .dotproduct
-    private var chunkMethod: TextSplitterType = .recursive
-
-    @Published var isThinking: Bool = false
-    private var answerStarted: Bool = false
-    private var thinkBuffer: String = ""
-
-    private var lastUIUpdateTime: UInt64 = 0
-    private let uiUpdateIntervalNs: UInt64 = 40_000_000
-
-    @Published var predicting = false
-    @Published var AI_typing = 0
     @Published var state: State = .none
     @Published var messages: [Message] = []
-    @Published var load_progress: Float = 0.0
-    @Published var Title: String = ""
-    @Published var is_mmodal: Bool = false
-    @Published var cur_t_name: String = ""
-    @Published var cur_eval_token_num: Int = 0
-    @Published var query_tokens_count: Int = 0
+    @Published var predicting: Bool = false
+    @Published var AI_typing: Int = 0
+    @Published var statusText: String = ""
 
-    private static let defaultAssistantSystemPrompt =
-        "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, без лишней воды. Строго опирайся на проверенные факты и справочные материалы, не выдумывая сомнительные биографии или теории."
+    @Published var chat_name: String = "New Chat"
+    @Published var model_name: String = ""
+    @Published var model_url: String = ""
+    @Published var chat_config: [String: Any] = [:]
 
-    public init() {
-        LocalizationBundle.activate()
-        let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
-        ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
+    @Published var ragEnabled: Bool = false
+    @Published var webSearchEnabled: Bool = false
+    @Published var ragIndexLoaded: Bool = false
+    @Published var isIndexingRAG: Bool = false
+    @Published var ragFiles: [URL] = []
+
+    @Published var numberOfTokens: Int = 0
+    @Published var total_sec: Double = 0.0
+    @Published var start_predicting_time: DispatchTime = DispatchTime.now()
+    @Published var first_predicted_token_time: DispatchTime = DispatchTime.now()
+    @Published var tok_sec: Double = 0.0
+
+    public var chat: AI?
+    public var model_loading: Bool = false
+    public var is_mmodal: Bool = false
+    public var model_context: Int32 = 4096
+    public var model_n_batch: Int32 = 512
+
+    private var currentTask: Task<Void, Never>?
+    private var needsHistoryReplay: Bool = false
+    private var ragChunkSize: Int = 256
+    private var ragChunkOverlap: Int = 100
+    private var ragMaxAnswers: Int = 3
+    private var ragEmbeddingModel: EmbeddingModelType = .minilmMultiQA
+    private var ragSimilarityMetric: SimilarityMetricType = .dotproduct
+    private var ragTextSplitter: TextSplitterType = .recursive
+
+    private static let defaultAssistantSystemPrompt = """
+    Ты точный и внятный ИИ-ассистент. Отвечай строго на языке пользователя и сразу по сути вопроса, без вступительной воды и лишних повторов. Опирайся на контекст диалога, прикреплённые документы и результаты поиска, не выдумывая несуществующие факты.
+    """
+
+    init() {}
+
+    // MARK: - Бюджет контекстного окна под размер model_context
+
+    private struct ContextBudget {
+        let webMaxResults: Int
+        let webCharsPerSource: Int
+        let ragMaxChunks: Int
+        let ragCharsPerChunk: Int
+        let dialogueHistoryChars: Int
     }
 
-    public func ResetRAGUrl() {
-        let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
-        ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
-    }
-
-    private func model_load_progress_callback(_ progress: Float) -> Bool {
-        DispatchQueue.main.async {
-            self.load_progress = progress
-        }
-        return true
-    }
-
-    private func eval_callback(_ t: Int) -> Bool {
-        if t == 0 {
-            DispatchQueue.main.async {
-                self.cur_eval_token_num += 1
-            }
-        }
-        return false
-    }
-
-    private func after_model_load(
-        _ load_result: String,
-        in_text: String,
-        attachment: String? = nil,
-        attachment_type: String? = nil,
-        useRag: Bool = false,
-        useWebSearch: Bool = false
-    ) {
-        self.model_loading = false
-        guard load_result == "[Done]", let chatModel = self.chat?.model, chatModel.context != nil else {
-            self.finish_load(append_err_msg: true, msg_text: "Load Model Error: \(load_result)")
-            return
-        }
-
-        self.finish_load()
-        var system_prompt: String? = nil
-        if chatModel.nPast == 0 {
-            let effectiveSystemPrompt = chatModel.contextParams.system_prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? Self.defaultAssistantSystemPrompt
-                : chatModel.contextParams.system_prompt
-            system_prompt = effectiveSystemPrompt + "\n"
-        }
-        chatModel.parse_skip_tokens()
-        Task {
-            await self.Send(
-                message: in_text,
-                append_user_message: false,
-                system_prompt: system_prompt,
-                attachment: attachment,
-                attachment_type: attachment_type,
-                useRag: useRag,
-                useWebSearch: useWebSearch
+    private func computeContextBudget() -> ContextBudget {
+        let ctx = Int(model_context)
+        if ctx <= 2048 {
+            return ContextBudget(
+                webMaxResults: 3,
+                webCharsPerSource: 520,
+                ragMaxChunks: 2,
+                ragCharsPerChunk: 450,
+                dialogueHistoryChars: 900
             )
-        }
-    }
-
-    public func hard_reload_chat() {
-        self.stop_predict()
-        self.remove_dump_state()
-        self.chat?.model?.contextParams.save_load_state = false
-        self.chat = nil
-    }
-
-    public func remove_dump_state() {
-        if !self.state_dump_path.isEmpty && FileManager.default.fileExists(atPath: self.state_dump_path) {
-            try? FileManager.default.removeItem(atPath: self.state_dump_path)
-        }
-    }
-
-    public func reload_chat(_ chat_selection: Dictionary<String, String>) {
-        self.stop_predict()
-        let nextChatName = chat_selection["chat"] ?? "Not selected"
-        if self.chat?.chatName != nextChatName {
-            self.chat = nil
-        }
-        self.chat_name = nextChatName
-        self.Title = chat_selection["title"] ?? ""
-        self.is_mmodal = chat_selection["mmodal"] == "1"
-        messages_lock.lock()
-        if let chatFile = chat_selection["chat"] {
-            self.messages = load_chat_history(chatFile + ".json") ?? []
+        } else if ctx <= 4096 {
+            return ContextBudget(
+                webMaxResults: 4,
+                webCharsPerSource: 850,
+                ragMaxChunks: min(ragMaxAnswers, 3),
+                ragCharsPerChunk: 650,
+                dialogueHistoryChars: 1600
+            )
         } else {
-            self.messages = []
-        }
-        messages_lock.unlock()
-        ChatMemoryManager.shared.syncFromMessagesIfNeeded(chatName: self.chat_name, messages: self.messages)
-        self.state_dump_path = get_state_path_by_chat_name(chat_name) ?? ""
-        ResetRAGUrl()
-        self.ragIndexLoaded = false
-        self.AI_typing = -Int.random(in: 0..<100000)
-    }
-
-    private func sanitizeChatConfig(_ chat_config: inout Dictionary<String, AnyObject>) {
-        #if os(iOS)
-        chat_config["mlock"] = false as AnyObject
-        #endif
-
-        let fmt = (chat_config["prompt_format"] as? String) ?? ""
-        let trimmedFmt = fmt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedFmt.isEmpty && trimmedFmt != "{{prompt}}" {
-            chat_config["auto_chat_template"] = false as AnyObject
-        }
-    }
-
-    private func applyMinP(_ chat_config: Dictionary<String, AnyObject>,
-                           sampleParams: inout ModelSampleParams) {
-        if let minPVal = chat_config["min_p"] as? Double {
-            sampleParams.min_p = Float(minPVal)
-        } else if let minPFloat = chat_config["min_p"] as? Float {
-            sampleParams.min_p = minPFloat
-        }
-    }
-
-    public func update_chat_params() {
-        guard var chat_config = getChatInfo(self.chat?.chatName ?? "") else { return }
-        sanitizeChatConfig(&chat_config)
-        var sampleParams = get_model_sample_param_by_config(chat_config)
-        let contextParams = get_model_context_param_by_config(chat_config)
-        applyMinP(chat_config, sampleParams: &sampleParams)
-        self.chat?.model?.contextParams = contextParams
-        self.chat?.model?.sampleParams = sampleParams
-    }
-
-    public func load_model_by_chat_name_prepare(_ chat_name: String, in_text: String, attachment: String? = nil, attachment_type: String? = nil) -> Bool? {
-        guard var chat_config = getChatInfo(chat_name),
-              chat_config["model_inference"] != nil,
-              let model = chat_config["model"] as? String else {
-            return nil
-        }
-
-        self.chat = nil
-        self.model_name = model
-
-        guard let m_url = get_path_by_short_name(self.model_name) else {
-            return nil
-        }
-        self.modelURL = m_url
-
-        let modelSizeBytes = fileSize(fromPath: m_url) ?? 0
-        let kvType = (chat_config["kv_cache_type"] as? String ?? "Q8_0").uppercased()
-        let overheadMB: UInt64 = kvType == "F16" ? 512 : (kvType == "Q4_0" ? 192 : 256)
-        if modelSizeBytes > 0 && !MemoryMonitor.canSafelyLoadModel(fileSizeBytes: modelSizeBytes, contextOverheadBytes: overheadMB * 1024 * 1024) {
-            let availMB = MemoryMonitor.availableMemoryMB()
-            let needMB = Int(modelSizeBytes / (1024 * 1024))
-            self.finish_load(
-                append_err_msg: true,
-                msg_text: "Недостаточно оперативной памяти iOS: доступно \(availMB) МБ, модель требует ~\(needMB) МБ."
-            )
-            return nil
-        }
-
-        sanitizeChatConfig(&chat_config)
-
-        var model_sample_param = get_model_sample_param_by_config(chat_config)
-        var model_context_param = get_model_context_param_by_config(chat_config)
-        applyMinP(chat_config, sampleParams: &model_sample_param)
-
-        if let grammar = chat_config["grammar"] as? String, grammar != "<None>", !grammar.isEmpty {
-            model_context_param.grammar_path = get_grammar_path_by_name(grammar)
-        }
-
-        self.chunkSize = chat_config["chunk_size"] as? Int ?? self.chunkSize
-        self.chunkOverlap = chat_config["chunk_overlap"] as? Int ?? self.chunkOverlap
-        self.ragTop = chat_config["rag_top"] as? Int ?? self.ragTop
-        self.currentModel = getCurrentModelFromStr(chat_config["current_model"] as? String ?? "")
-        self.comparisonAlgorithm = getComparisonAlgorithmFromStr(chat_config["comparison_algorithm"] as? String ?? "")
-        self.chunkMethod = getChunkMethodFromStr(chat_config["chunk_method"] as? String ?? "")
-
-        self.chat = AI(_modelPath: modelURL, _chatName: chat_name)
-        guard let chat = self.chat else { return nil }
-        chat.initModel(model_context_param.model_inference, contextParams: model_context_param)
-        guard let chatModel = chat.model else { return nil }
-        chatModel.sampleParams = model_sample_param
-        chatModel.contextParams = model_context_param
-
-        return true
-    }
-
-    public func load_model_by_chat_name(
-        _ chat_name: String,
-        in_text: String,
-        attachment: String? = nil,
-        attachment_type: String? = nil,
-        useRag: Bool = false,
-        useWebSearch: Bool = false
-    ) -> Bool? {
-        self.model_loading = true
-
-        if self.chat?.model?.contextParams.save_load_state == true {
-            self.chat?.model?.contextParams.state_dump_path = get_state_path_by_chat_name(chat_name) ?? ""
-        }
-
-        self.chat?.model?.modelLoadProgressCallback = { progress in
-            self.model_load_progress_callback(progress)
-        }
-        self.chat?.model?.modelLoadCompleteCallback = { load_result in
-            self.chat?.model?.evalCallback = self.eval_callback
-            self.after_model_load(
-                load_result,
-                in_text: in_text,
-                attachment: attachment,
-                attachment_type: attachment_type,
-                useRag: useRag,
-                useWebSearch: useWebSearch
+            return ContextBudget(
+                webMaxResults: 4,
+                webCharsPerSource: 1200,
+                ragMaxChunks: max(ragMaxAnswers, 4),
+                ragCharsPerChunk: 900,
+                dialogueHistoryChars: 2400
             )
         }
-        self.chat?.loadModel()
-
-        return true
     }
 
-    private func update_last_message(_ message: inout Message, force: Bool = false) {
-        let now = DispatchTime.now().uptimeNanoseconds
-        if !force && (now - lastUIUpdateTime) < uiUpdateIntervalNs {
+    // MARK: - Пути к данным чата и RAG
+
+    var chatDocumentsDirectory: URL? {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = docs.appendingPathComponent("chats/\(chat_name)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    var ragDirectoryURL: URL? {
+        guard let chatDir = chatDocumentsDirectory else { return nil }
+        let ragDir = chatDir.appendingPathComponent("rag")
+        try? FileManager.default.createDirectory(at: ragDir, withIntermediateDirectories: true)
+        return ragDir
+    }
+
+    var ragDocsDirectoryURL: URL? {
+        guard let ragDir = ragDirectoryURL else { return nil }
+        let docsDir = ragDir.appendingPathComponent("docs")
+        try? FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        return docsDir
+    }
+
+    // MARK: - Управление файлами RAG
+
+    func refreshRAGFiles() {
+        guard let docsDir = ragDocsDirectoryURL else {
+            ragFiles = []
             return
         }
-        lastUIUpdateTime = now
-        messages_lock.lock()
-        if !messages.isEmpty {
-            messages[messages.endIndex - 1] = message
-        }
-        messages_lock.unlock()
-        self.AI_typing += 1
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: docsDir,
+            includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        ragFiles = items
+            .filter { !$0.hasDirectoryPath }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
-    public func save_chat_history_and_state() {
-        save_chat_history(self.messages, self.chat_name + ".json")
-        self.chat?.model?.save_state()
-    }
+    func addRAGFile(from sourceURL: URL) {
+        let currentChat = chat_name
+        isIndexingRAG = true
+        statusText = NSLocalizedString("rag.banner.indexing", comment: "")
 
-    private func resetThinkingState() {
-        self.isThinking = false
-        self.answerStarted = false
-        self.thinkBuffer = ""
-    }
-
-    public func stop_predict(is_error: Bool = false) {
-        self.chat?.flagExit = true
-        let elapsed = Double((DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds)) / 1_000_000_000
-        self.total_sec = max(elapsed, 0.001)
-        if let last_message = messages.last {
-            messages_lock.lock()
-            if last_message.state == .predicting || last_message.state == .none {
-                messages[messages.endIndex - 1].state = .predicted(totalSecond: self.total_sec)
-                messages[messages.endIndex - 1].tok_sec = Double(self.numberOfTokens) / self.total_sec
-            }
-            if is_error {
-                messages[messages.endIndex - 1].state = .error
-            }
-            messages_lock.unlock()
-            if !last_message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: last_message.text)
-            }
-            VoiceAssistantManager.shared.appendStreamingText(last_message.text, messageID: last_message.id, isFinal: true)
-        }
-        self.predicting = false
-        self.tok_sec = Double(self.numberOfTokens) / self.total_sec
-        self.numberOfTokens = 0
-        self.action_button_icon = "paperplane"
-        self.AI_typing = 0
-        self.resetThinkingState()
-        InferenceDiagnosticsManager.shared.finishSession(
-            reason: is_error ? "Error / Aborted" : "Stopped (stop_word or user)",
-            durationSec: self.total_sec
-        )
-        self.save_chat_history_and_state()
-        if is_error {
-            self.chat = nil
-        }
-    }
-
-    public func check_stop_words(_ token: String, _ message_text: inout String) -> Bool {
-        for stop_word in self.chat?.model?.contextParams.reverse_prompt ?? [] {
-            if token == stop_word || message_text.hasSuffix(stop_word) {
-                if !stop_word.isEmpty && message_text.count >= stop_word.count {
-                    message_text.removeLast(stop_word.count)
+        Task {
+            let relDir = "chats/\(currentChat)/rag/docs"
+            guard let copiedURL = copyDocumentForRAG(from: sourceURL, toRelativeDir: relDir),
+                  let ragDir = ragDirectoryURL else {
+                await MainActor.run {
+                    self.isIndexingRAG = false
+                    self.statusText = ""
                 }
-                return false
-            }
-        }
-        return true
-    }
-
-    public func process_predicted_str(_ str: String, _ time: Double, _ message: inout Message) -> Bool {
-        let check = check_stop_words(str, &message.text)
-        if !check {
-            self.stop_predict()
-        }
-        if !check || self.chat?.flagExit == true || self.chat_name != self.chat?.chatName {
-            return false
-        }
-
-        self.numberOfTokens += 1
-        let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
-        if shouldBreakLoop {
-            self.stop_predict()
-            return false
-        }
-
-        if self.answerStarted {
-            message.state = .predicting
-            message.text += str
-            update_last_message(&message)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
-            return true
-        }
-
-        self.thinkBuffer += str
-
-        if let range = self.thinkBuffer.range(of: "</think>") {
-            self.answerStarted = true
-            self.isThinking = false
-            let after = String(self.thinkBuffer[range.upperBound...])
-            self.thinkBuffer = ""
-            message.state = .predicting
-            message.text = after.trimmingCharacters(in: .whitespacesAndNewlines)
-            update_last_message(&message, force: true)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
-            return true
-        }
-
-        if self.thinkBuffer.contains("<think>") {
-            if !self.isThinking {
-                self.isThinking = true
-            }
-            message.state = .predicting
-            message.text = ""
-            return true
-        }
-
-        let couldBeThink = self.thinkBuffer.hasPrefix("<") && "<think>".hasPrefix(self.thinkBuffer)
-
-        if !couldBeThink {
-            self.answerStarted = true
-            let flushed = self.thinkBuffer
-            self.thinkBuffer = ""
-            message.state = .predicting
-            message.text += flushed
-            update_last_message(&message, force: true)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
-            return true
-        }
-
-        message.state = .predicting
-        return true
-    }
-
-    public func finish_load(append_err_msg: Bool = false, msg_text: String = "") {
-        if append_err_msg {
-            self.messages.append(Message(sender: .system, state: .error, text: msg_text, tok_sec: 0))
-            self.stop_predict(is_error: true)
-        }
-        self.state = .completed
-        if !self.title_backup.isEmpty {
-            self.Title = self.title_backup
-        }
-    }
-
-    public func finish_completion(_ final_str: String, _ message: inout Message, sourcesFooter: String = "") {
-        self.cur_t_name = ""
-        self.load_progress = 0
-        self.AI_typing = 0
-        let elapsed = Double((DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds)) / 1_000_000_000
-        self.total_sec = max(elapsed, 0.001)
-        if self.chat_name == self.chat?.chatName, self.chat?.flagExit != true {
-            if !self.answerStarted && !self.thinkBuffer.isEmpty && !self.isThinking {
-                message.text += self.thinkBuffer
-            }
-            let pureAnswerForMemory = message.text
-            if !sourcesFooter.isEmpty && !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                message.text = message.text.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + sourcesFooter
-            }
-            message.tok_sec = self.tok_sec != 0 ? self.tok_sec : Double(self.numberOfTokens) / self.total_sec
-            message.state = .predicted(totalSecond: self.total_sec)
-            update_last_message(&message, force: true)
-            if !pureAnswerForMemory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: pureAnswerForMemory)
-            }
-            VoiceAssistantManager.shared.appendStreamingText(pureAnswerForMemory, messageID: message.id, isFinal: true)
-        }
-        self.predicting = false
-        self.numberOfTokens = 0
-        self.action_button_icon = "paperplane"
-        if final_str.hasPrefix("[Error]") {
-            self.messages.append(Message(sender: .system, state: .error, text: "Eval \(final_str)", tok_sec: 0))
-        }
-        InferenceDiagnosticsManager.shared.finishSession(
-            reason: final_str.isEmpty ? "Completed (EOS)" : "Completed: \(final_str)",
-            durationSec: self.total_sec
-        )
-        self.resetThinkingState()
-        self.save_chat_history_and_state()
-    }
-
-    public func LoadRAGIndex(ragURL: URL) async {
-        updateIndexComponents(currentModel: currentModel, comparisonAlgorithm: comparisonAlgorithm, chunkMethod: chunkMethod)
-        await loadExistingIndex(url: ragURL, name: "RAG_index")
-        ragIndexLoaded = true
-    }
-
-    // MARK: - Сборка контекста и нейросетевого поиска
-
-    private func trimToSentenceBoundary(_ text: String, maxChars: Int) -> String {
-        guard text.count > maxChars else { return text }
-        let slice = String(text.prefix(maxChars))
-        if let lastDot = slice.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" || $0 == "\n" }),
-           slice.distance(from: slice.startIndex, to: lastDot) > maxChars / 2 {
-            return String(slice[...lastDot])
-        }
-        return slice + "…"
-    }
-
-    private func buildSourcesFooter(query: String, snippets: [WebSearchSnippet]) -> String {
-        guard !snippets.isEmpty else { return "" }
-        var seenURLs: Set<String> = []
-        var links: [String] = []
-        for item in snippets {
-            let key = item.url.isEmpty ? item.title : item.url
-            if seenURLs.contains(key) { continue }
-            seenURLs.insert(key)
-            let safeTitle = item.title
-                .replacingOccurrences(of: "[", with: "(")
-                .replacingOccurrences(of: "]", with: ")")
-            if !item.url.isEmpty {
-                links.append("[\(safeTitle) — \(item.source)](\(item.url))")
-            } else {
-                links.append("\(safeTitle) (\(item.source))")
-            }
-        }
-        return "*🔍 Поиск: «\(query)» • Источники: \(links.joined(separator: " · "))*"
-    }
-
-    public func Send(
-        message in_text: String,
-        append_user_message: Bool = true,
-        system_prompt: String? = nil,
-        attachment: String? = nil,
-        attachment_type: String? = nil,
-        useRag: Bool = false,
-        useWebSearch: Bool = false
-    ) async {
-        self.AI_typing += 1
-
-        if append_user_message {
-            let requestMessage = Message(sender: .user, state: .typed, text: in_text, tok_sec: 0, attachment: attachment, attachment_type: attachment_type)
-            self.messages.append(requestMessage)
-            ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
-        }
-
-        if self.chat == nil {
-            guard load_model_by_chat_name_prepare(chat_name, in_text: in_text, attachment: attachment, attachment_type: attachment_type) != nil else {
                 return
             }
-        }
 
-        if self.chat?.model?.context == nil {
-            self.state = .loading
-            title_backup = Title
-            Title = "loading..."
-            if self.load_model_by_chat_name(
-                self.chat_name,
-                in_text: in_text,
-                attachment: attachment,
-                attachment_type: attachment_type,
-                useRag: useRag,
-                useWebSearch: useWebSearch
-            ) == nil {
-                finish_load(append_err_msg: true, msg_text: "Model load error")
+            await addFileToIndex(
+                fileURL: copiedURL,
+                ragURL: ragDir,
+                currentModel: ragEmbeddingModel,
+                comparisonAlgorithm: ragSimilarityMetric,
+                chunkMethod: ragTextSplitter,
+                customChunkSize: ragChunkSize,
+                customChunkOverlap: ragChunkOverlap
+            )
+
+            await MainActor.run {
+                self.ragIndexLoaded = true
+                self.ragEnabled = true
+                self.isIndexingRAG = false
+                self.statusText = ""
+                self.refreshRAGFiles()
             }
-            return
         }
+    }
 
-        let ctxTokens = Int(self.chat?.model?.contextParams.context ?? 4096)
-        let externalSourcesBudgetChars = max(1400, Int(Double(ctxTokens) * 2.5 * 0.40))
+    func removeRAGFile(fileName: String) {
+        guard let docsDir = ragDocsDirectoryURL,
+              let ragDir = ragDirectoryURL else { return }
 
-        var ragChunks: [String] = []
-        var webSnippets: [WebSearchSnippet] = []
-        var sourcesFooter = ""
+        let targetFile = docsDir.appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: targetFile)
+        refreshRAGFiles()
 
-        if useRag {
-            if !self.ragIndexLoaded {
-                self.state = .ragIndexLoading
-                await self.LoadRAGIndex(ragURL: self.ragUrl)
-            }
-            self.state = .ragSearch
-            let results = await searchIndexWithQuery(query: in_text, top: self.ragTop) ?? []
-            let relevantRag = results.filter { $0.score > 0.15 }
-            for (idx, item) in relevantRag.enumerated() {
-                let sourceName = item.metadata["source"] ?? "Документ"
-                let cleanChunk = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleanChunk.isEmpty {
-                    ragChunks.append("[Документ \(idx + 1): \(sourceName)]\n\(cleanChunk)")
+        Task {
+            _ = await removeFileFromIndex(fileName: fileName, ragURL: ragDir, onlyCheck: false)
+            await MainActor.run {
+                self.refreshRAGFiles()
+                if self.ragFiles.isEmpty {
+                    self.ragIndexLoaded = false
                 }
             }
         }
+    }
 
-        if useWebSearch && WebSearchService.shouldSearchWeb(for: in_text) {
-            self.state = .webSearch
-            let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: in_text)
-            let searchOutcome = await WebSearchService.searchSnippets(
-                query: in_text,
-                topicHint: topicHint,
-                maxResults: 3
+    // MARK: - Загрузка конфигурации и модели
+
+    func prepareChat(name: String, config: [String: Any]) {
+        self.chat_name = name
+        self.chat_config = config
+        self.model_name = config["model"] as? String ?? ""
+
+        if let chunk = config["rag_chunk_size"] as? Int { self.ragChunkSize = chunk }
+        if let overlap = config["rag_chunk_overlap"] as? Int { self.ragChunkOverlap = overlap }
+        if let top = config["rag_max_answers"] as? Int { self.ragMaxAnswers = top }
+
+        refreshRAGFiles()
+        load_chat_history()
+    }
+
+    func load_model() async -> Bool {
+        if chat != nil && state == .completed {
+            return true
+        }
+        guard !model_loading else { return false }
+
+        model_loading = true
+        state = .loading
+        statusText = NSLocalizedString("chat.status.loadingModel", comment: "")
+
+        let path = resolveModelPath()
+        guard !path.isEmpty else {
+            model_loading = false
+            state = .none
+            statusText = ""
+            return false
+        }
+
+        let aiInstance = AI(_modelPath: path, _chatName: chat_name)
+        var params = ModelAndContextParams.default
+        if let ctx = chat_config["context"] as? Int32 {
+            params.context = ctx
+            self.model_context = ctx
+        }
+        if let batch = chat_config["n_batch"] as? Int32 {
+            params.n_batch = batch
+            self.model_n_batch = batch
+        }
+        if let threads = chat_config["threads"] as? Int32 {
+            params.n_threads = threads
+        }
+        if let metal = chat_config["use_metal"] as? Bool {
+            params.use_metal = metal
+        }
+        if let flash = chat_config["flash_attn"] as? Bool {
+            params.flash_attn = flash
+        }
+
+        let modelInference = chat_config["model_inference"] as? String ?? "llama"
+        do {
+            try aiInstance.loadModel(ModelInference(rawValue: modelInference) ?? .LLama_cpp, contextParams: params)
+            self.chat = aiInstance
+            self.model_loading = false
+            self.state = .completed
+            self.statusText = ""
+            self.needsHistoryReplay = !self.messages.isEmpty
+            return true
+        } catch {
+            self.model_loading = false
+            self.state = .none
+            self.statusText = error.localizedDescription
+            return false
+        }
+    }
+
+    // MARK: - Отправка сообщения, перегенерация и батчинг стриминга
+
+    func regenerateLastResponse() {
+        guard !predicting else { return }
+        if let last = messages.last, last.sender == .system {
+            messages.removeLast()
+        }
+        guard let lastUser = messages.last,
+              (lastUser.sender == .user || lastUser.sender == .user_rag) else {
+            return
+        }
+        let query = lastUser.text
+        let attachment = lastUser.attachment
+        let attachmentType = lastUser.attachment_type
+        messages.removeLast()
+        send(message: query, attachment: attachment, attachmentType: attachmentType)
+    }
+
+    func send(message text: String, attachment: String? = nil, attachmentType: String? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        stop_predict()
+
+        let userMsg = Message(
+            sender: .user,
+            state: .typed,
+            text: trimmed,
+            tok_sec: 0,
+            attachment: attachment,
+            attachment_type: attachmentType
+        )
+        messages.append(userMsg)
+        ChatMemoryManager.shared.recordTurn(chatId: chat_name, userMessage: trimmed)
+
+        let assistantPlaceholder = Message(
+            sender: .system,
+            state: .predicting,
+            text: "",
+            tok_sec: 0
+        )
+        messages.append(assistantPlaceholder)
+        let assistantIndex = messages.count - 1
+
+        predicting = true
+        AI_typing += 1
+        numberOfTokens = 0
+        total_sec = 0.0
+        tok_sec = 0.0
+
+        currentTask = Task {
+            let loaded = await load_model()
+            guard loaded, let ai = self.chat else {
+                await MainActor.run {
+                    if assistantIndex < self.messages.count {
+                        self.messages[assistantIndex].state = .error
+                        self.messages[assistantIndex].text = "Failed to load model."
+                    }
+                    self.predicting = false
+                    self.AI_typing = 0
+                    self.statusText = ""
+                }
+                return
+            }
+
+            let budget = self.computeContextBudget()
+            let historySnapshot = self.messages
+            let chatID = self.chat_name
+            let doWeb = self.webSearchEnabled
+            let doRag = self.ragEnabled
+            let ragDir = self.ragDirectoryURL
+
+            if doWeb || doRag {
+                await MainActor.run {
+                    self.state = doWeb ? .webSearch : .ragSearch
+                    self.statusText = NSLocalizedString(
+                        doWeb ? "chat.webSearch.active" : "chat.status.ragSearch",
+                        comment: ""
+                    )
+                }
+            }
+
+            // Параллельный сбор контекста из интернета и локальных документов (RAG)
+            async let webTask: WebSearchResponse? = {
+                guard doWeb else { return nil }
+                return await WebSearchService.shared.search(
+                    query: trimmed,
+                    conversationHistory: historySnapshot,
+                    chatId: chatID,
+                    maxResults: budget.webMaxResults,
+                    maxCharsPerSource: budget.webCharsPerSource
+                )
+            }()
+
+            async let ragTask: String? = {
+                guard doRag, let dir = ragDir else { return nil }
+                return await self.retrieveRAGBlock(
+                    query: trimmed,
+                    history: historySnapshot,
+                    chatId: chatID,
+                    ragDir: dir,
+                    budget: budget
+                )
+            }()
+
+            let (webResponse, ragBlock) = await (webTask, ragTask)
+
+            var supplementalBlocks: [String] = []
+            var sourcesFooter = ""
+
+            // Сохраняем контекст диалога при перезапуске/переключении чата или при активном внешнем поиске
+            let shouldInjectDialogueContext = self.needsHistoryReplay || doWeb || doRag
+            if shouldInjectDialogueContext {
+                let dialogueBlock = ChatMemoryManager.shared.buildDialogueContextForPrompt(
+                    messages: historySnapshot,
+                    chatId: chatID,
+                    maxTurns: self.needsHistoryReplay ? 6 : 3,
+                    maxTotalChars: budget.dialogueHistoryChars,
+                    includeTurnHistory: self.needsHistoryReplay || historySnapshot.count > 2
+                )
+                if !dialogueBlock.isEmpty {
+                    supplementalBlocks.append(dialogueBlock)
+                }
+            }
+
+            if let web = webResponse {
+                supplementalBlocks.append(web.formattedPromptContext)
+                if !web.results.isEmpty {
+                    let links = web.results.map { item -> String in
+                        let safeTitle = item.title
+                            .replacingOccurrences(of: "[", with: "(")
+                            .replacingOccurrences(of: "]", with: ")")
+                        return "[\(safeTitle) — \(item.domain)](\(item.url))"
+                    }
+                    sourcesFooter = "
+
+*🔎 «\(web.resolvedQuery)» • Источники: \(links.joined(separator: " · "))*"
+                }
+            }
+
+            if let rag = ragBlock, !rag.isEmpty {
+                supplementalBlocks.append(rag)
+            }
+
+            await MainActor.run {
+                self.needsHistoryReplay = false
+                self.state = .completed
+                self.statusText = NSLocalizedString("chat.status.thinking", comment: "")
+                self.start_predicting_time = DispatchTime.now()
+            }
+
+            let finalPrompt = self.assemblePrompt(
+                userQuery: trimmed,
+                supplementalContext: supplementalBlocks.joined(separator: "
+
+")
             )
-            webSnippets = searchOutcome.snippets
-            sourcesFooter = buildSourcesFooter(query: searchOutcome.effectiveQuery, snippets: webSnippets)
+
+            var accumulated = ""
+            var tokenCount = 0
+            var lastFlushTime: UInt64 = DispatchTime.now().uptimeNanoseconds
+            let flushIntervalNs: UInt64 = 45_000_000 // 45 мс батчинг для плавного UI
+
+            do {
+                try await ai.conversation(finalPrompt) { token in
+                    if Task.isCancelled { return }
+                    tokenCount += 1
+                    accumulated += token
+
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if tokenCount == 1 || (now - lastFlushTime >= flushIntervalNs) {
+                        lastFlushTime = now
+                        let visibleText = self.sanitizeStreamingOutput(accumulated)
+                        let countSnapshot = tokenCount
+                        Task { @MainActor in
+                            if countSnapshot == 1 {
+                                self.first_predicted_token_time = DispatchTime.now()
+                                self.statusText = ""
+                            }
+                            if assistantIndex < self.messages.count {
+                                self.messages[assistantIndex].text = visibleText
+                            }
+                            self.numberOfTokens = countSnapshot
+                        }
+                    }
+                }
+            } catch {
+                if !Task.isCancelled {
+                    accumulated += "
+[Error: \(error.localizedDescription)]"
+                }
+            }
+
+            let endTime = DispatchTime.now()
+            let elapsed = Double(endTime.uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000.0
+            let speed = elapsed > 0 ? Double(tokenCount) / elapsed : 0.0
+            let cleanedAnswer = self.sanitizeFinalOutput(accumulated)
+
+            await MainActor.run {
+                self.total_sec = elapsed
+                self.tok_sec = speed
+                if assistantIndex < self.messages.count {
+                    self.messages[assistantIndex].text = cleanedAnswer + sourcesFooter
+                    self.messages[assistantIndex].state = .predicted(totalSecond: elapsed)
+                    self.messages[assistantIndex].tok_sec = speed
+                    self.messages[assistantIndex].tokens_count = tokenCount
+                }
+                ChatMemoryManager.shared.recordTurn(
+                    chatId: self.chat_name,
+                    userMessage: trimmed,
+                    assistantMessage: cleanedAnswer
+                )
+                self.predicting = false
+                self.AI_typing = 0
+                self.statusText = ""
+                self.save_chat_history()
+            }
+        }
+    }
+
+    func stop_predict() {
+        currentTask?.cancel()
+        currentTask = nil
+        chat?.flagExit = true
+        predicting = false
+        AI_typing = 0
+        statusText = ""
+        if let lastIdx = messages.indices.last, messages[lastIdx].state == .predicting {
+            messages[lastIdx].state = .typed
+        }
+    }
+
+    // MARK: - RAG поиск с резолвингом контекста
+
+    private func retrieveRAGBlock(
+        query: String,
+        history: [Message],
+        chatId: String,
+        ragDir: URL,
+        budget: ContextBudget
+    ) async -> String? {
+        if !ragIndexLoaded {
+            updateIndexComponents(
+                currentModel: ragEmbeddingModel,
+                comparisonAlgorithm: ragSimilarityMetric,
+                chunkMethod: ragTextSplitter
+            )
+            await loadExistingIndex(url: ragDir, name: "RAG_index")
+            await MainActor.run { self.ragIndexLoaded = true }
         }
 
-        let nPast = self.chat?.model?.nPast ?? 0
-        let coldStartHistory = (nPast == 0)
-            ? ChatMemoryManager.shared.buildColdStartDialogueBlock(for: self.chat_name, excluding: in_text)
-            : ""
-
-        var referenceBlocks: [String] = []
-        if !ragChunks.isEmpty {
-            referenceBlocks.append("Фрагменты из прикреплённых файлов:\n" + ragChunks.joined(separator: "\n\n"))
-        }
-        if !webSnippets.isEmpty {
-            let webFormatted = webSnippets.enumerated().map { idx, item in
-                "[\(idx + 1)] \(item.title) (\(item.source))\n\(item.snippet)"
-            }.joined(separator: "\n\n")
-            referenceBlocks.append("Проверенные факты из сети:\n" + webFormatted)
-        }
-
-        let trimmedReferences = trimToSentenceBoundary(
-            referenceBlocks.joined(separator: "\n\n---\n\n"),
-            maxChars: externalSourcesBudgetChars
+        let resolvedRAGQuery = ChatMemoryManager.shared.buildContextualSearchQuery(
+            for: query,
+            messages: history,
+            chatId: chatId
         )
 
-        var promptParts: [String] = []
-        if !coldStartHistory.isEmpty {
-            promptParts.append(coldStartHistory)
-        }
-        if !trimmedReferences.isEmpty {
-            promptParts.append("""
-            Справочные данные (опирайся на точные даты, имена и цифры из этой справки; отвечай ёмко и не додумывай сомнительные детали):
-            \(trimmedReferences)
-            """)
+        guard let hits = await searchIndexWithQuery(query: resolvedRAGQuery, top: budget.ragMaxChunks),
+              !hits.isEmpty else {
+            return nil
         }
 
-        let finalPromptText: String
-        if promptParts.isEmpty {
-            finalPromptText = in_text
+        var ragLines = [
+            "[DOCUMENT RAG CONTEXT]",
+            "Answer the user's question directly using ONLY the document excerpts below. Do not invent facts."
+        ]
+        for (idx, hit) in hits.enumerated() {
+            let sourceName = hit.metadata["source"] ?? "document"
+            let excerpt = String(hit.text.prefix(budget.ragCharsPerChunk))
+            ragLines.append("(\(idx + 1)) [\(sourceName)]: \(excerpt)")
+        }
+        return ragLines.joined(separator: "
+")
+    }
+
+    // MARK: - Очистка стриминга и финального вывода от <think> и стоп-артефактов
+
+    private func sanitizeStreamingOutput(_ raw: String) -> String {
+        var text = raw
+        text = text.replacingOccurrences(
+            of: #"<think>[\s\S]*?</think>"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        if let openThink = text.range(of: "<think>", options: .caseInsensitive) {
+            let beforeThink = String(text[..<openThink.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return beforeThink.isEmpty ? "…" : beforeThink
+        }
+        return ChatMemoryManager.shared.stripArtifacts(from: text)
+    }
+
+    private func sanitizeFinalOutput(_ raw: String) -> String {
+        var text = ChatMemoryManager.shared.stripArtifacts(from: raw)
+
+        // Отрезаем случайную генерацию следующей реплики пользователя при отсутствии reverse_prompt
+        let turnLeakMarkers = ["
+User:", "
+USER:", "
+Human:", "
+Пользователь:"]
+        for marker in turnLeakMarkers {
+            if let range = text.range(of: marker) {
+                text = String(text[..<range.lowerBound])
+            }
+        }
+
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Сборка промпта
+
+    private func assemblePrompt(userQuery: String, supplementalContext: String) -> String {
+        let configuredSystem = (chat_config["system_prompt"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let effectiveSystem = configuredSystem.isEmpty
+            ? Self.defaultAssistantSystemPrompt
+            : configuredSystem
+
+        let template = (chat_config["prompt_format"] as? String ?? "{{prompt}}")
+        var userPayload = userQuery
+        if !supplementalContext.isEmpty {
+            userPayload = """
+            \(supplementalContext)
+
+            USER QUESTION (answer directly and concisely to the point):
+            \(userQuery)
+            """
+        }
+
+        if template.contains("{{system_prompt}}") {
+            return template
+                .replacingOccurrences(of: "{{system_prompt}}", with: effectiveSystem)
+                .replacingOccurrences(of: "{{prompt}}", with: userPayload)
         } else {
-            promptParts.append("Вопрос: \(in_text)")
-            finalPromptText = promptParts.joined(separator: "\n\n")
+            let combined = "\(effectiveSystem)
+
+\(userPayload)"
+            return template.replacingOccurrences(of: "{{prompt}}", with: combined)
         }
+    }
 
-        if !ragChunks.isEmpty {
-            let ragPreview = ragChunks.joined(separator: "\n\n---\n\n")
-            let requestMessage = Message(sender: .user_rag, state: .typed, text: in_text, tok_sec: 0, attachment: ragPreview, attachment_type: "rag")
-            self.messages.append(requestMessage)
+    // MARK: - История и пути модели
+
+    private func resolveModelPath() -> String {
+        if !model_url.isEmpty && FileManager.default.fileExists(atPath: model_url) {
+            return model_url
         }
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return ""
+        }
+        let candidate = docs.appendingPathComponent("models/\(model_name)").path
+        return FileManager.default.fileExists(atPath: candidate) ? candidate : ""
+    }
 
-        self.state = .completed
-        self.chat?.chatName = self.chat_name
-        self.chat?.flagExit = false
+    private struct StoredMessage: Codable {
+        let sender: String
+        let text: String
+        let tok_sec: Double
+    }
 
-        self.resetThinkingState()
-        self.lastUIUpdateTime = 0
+    func save_chat_history() {
+        guard let dir = chatDocumentsDirectory else { return }
+        let fileURL = dir.appendingPathComponent("history.json")
+        let payload = messages.map { msg -> StoredMessage in
+            let role: String
+            switch msg.sender {
+            case .user: role = "user"
+            case .user_rag: role = "user_rag"
+            case .system: role = "system"
+            }
+            return StoredMessage(sender: role, text: msg.text, tok_sec: msg.tok_sec)
+        }
+        if let encoded = try? JSONEncoder().encode(payload) {
+            try? encoded.write(to: fileURL, options: .atomic)
+        }
+    }
 
-        var message = Message(sender: .system, text: "", tok_sec: 0)
-        self.messages.append(message)
-        VoiceAssistantManager.shared.beginStreamingSession(for: message.id)
-        self.numberOfTokens = 0
-        self.total_sec = 0.0
-        self.predicting = true
-        self.action_button_icon = "stop.circle"
-        InferenceDiagnosticsManager.shared.beginSession(
-            chatName: self.chat_name,
-            modelName: self.model_name,
-            promptText: finalPromptText,
-            systemPrompt: system_prompt,
-            contextParams: self.chat?.model?.contextParams,
-            sampleParams: self.chat?.model?.sampleParams
-        )
-
-        let img_real_path = get_path_by_short_name(attachment ?? "unknown", dest: "cache/images")
-        self.start_predicting_time = DispatchTime.now()
-        self.chat?.conversation(finalPromptText, { str, time in
-            _ = self.process_predicted_str(str, time, &message)
-        }, { _, _ in }, { final_str in
-            self.finish_completion(final_str, &message, sourcesFooter: sourcesFooter)
-        }, system_prompt: system_prompt, img_path: img_real_path)
+    func load_chat_history() {
+        guard let dir = chatDocumentsDirectory else { return }
+        let fileURL = dir.appendingPathComponent("history.json")
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode([StoredMessage].self, from: data) {
+            self.messages = decoded.map { item in
+                let sender: Message.Sender
+                switch item.sender {
+                case "user": sender = .user
+                case "user_rag": sender = .user_rag
+                default: sender = .system
+                }
+                return Message(sender: sender, state: .typed, text: item.text, tok_sec: item.tok_sec)
+            }
+            self.needsHistoryReplay = !self.messages.isEmpty
+            ChatMemoryManager.shared.hydrateFromHistory(chatId: self.chat_name, messages: self.messages)
+        } else {
+            self.messages = []
+            self.needsHistoryReplay = false
+        }
     }
 }
