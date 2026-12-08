@@ -1,177 +1,332 @@
 //
-//  MessageView.swift
-//  LLMFarm
+// MessageView.swift
+// LLMFarm
 //
 
 import SwiftUI
 import MarkdownUI
 
 struct MessageView: View {
-    let message: Message
-    var chatStyle: String = "Basic"
-    var onRegenerate: (() -> Void)? = nil
+    var message: Message
+    @Binding var chatStyle: String
+    @State var status: String?
+    var currentModel: String = "LLM"
 
-    @State private var copied: Bool = false
+    @ObservedObject private var voiceManager = VoiceAssistantManager.shared
+    @State private var copiedAll: Bool = false
+    @State private var copiedCode: Bool = false
 
-    private var isUser: Bool {
-        message.sender == .user || message.sender == .user_rag
+    private struct SenderView: View {
+        var sender: Message.Sender
+        var current_model: String = "LLM"
+
+        var body: some View {
+            switch sender {
+            case .user:
+                Text("message.sender.you")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.secondary)
+            case .user_rag:
+                Label("RAG", systemImage: "doc.text.magnifyingglass")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.accentColor)
+            case .system:
+                Text(current_model)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.accentColor)
+            }
+        }
     }
 
-    private var isStreaming: Bool {
-        message.state == .predicting
+    private struct MessageContentView: View {
+        var message: Message
+        @Binding var chatStyle: String
+        @Binding var status: String?
+        var sender: Message.Sender
+        @State var showRag = false
+
+        /// Подготавливает потоковый текст для живого рендеринга Markdown:
+        /// корректно закрывает незавершённый блок кода ``` без лишних пустых строк и мерцания.
+        private func streamingMarkdownReadyText(_ raw: String) -> String {
+            var normalized = raw
+            if normalized.hasSuffix("``") && !normalized.hasSuffix("```") {
+                normalized.removeLast(2)
+            } else if normalized.hasSuffix("`") && !normalized.hasSuffix("``") {
+                normalized.removeLast(1)
+            }
+
+            let fenceCount = normalized.components(separatedBy: "```").count - 1
+            if fenceCount % 2 != 0 {
+                return normalized.hasSuffix("\n") ? normalized + "```" : normalized + "\n```"
+            }
+            return normalized
+        }
+
+        @ViewBuilder
+        private func styledMarkdownView(_ text: String) -> some View {
+            switch chatStyle {
+            case "DocC":
+                Markdown(text).markdownTheme(.docC).textSelection(.enabled)
+            case "Basic":
+                Markdown(text).markdownTheme(.basic).textSelection(.enabled)
+            case "GitHub":
+                Markdown(text).markdownTheme(.gitHub).textSelection(.enabled)
+            default:
+                Text(verbatim: text).textSelection(.enabled)
+            }
+        }
+
+        var body: some View {
+            switch message.state {
+            case .none:
+                VStack(alignment: .leading) {
+                    ProgressView()
+                    if let statusText = status {
+                        Text(statusText)
+                            .font(.footnote)
+                    }
+                }
+
+            case .error:
+                Text(verbatim: message.text)
+                    .foregroundColor(Color.red)
+                    .textSelection(.enabled)
+
+            case .typed:
+                VStack(alignment: .leading) {
+                    if !message.header.isEmpty {
+                        Text(verbatim: message.header)
+                            .font(.footnote)
+                            .foregroundColor(Color.gray)
+                            .textSelection(.enabled)
+                    }
+                    MessageImage(message: message)
+                    if sender == .user_rag {
+                        VStack(alignment: .leading) {
+                            Button {
+                                showRag.toggle()
+                            } label: {
+                                Text(showRag ? "message.hide" : "message.showText")
+                                    .font(.footnote)
+                            }
+                            .buttonStyle(.borderless)
+                            if showRag {
+                                Text(verbatim: message.text)
+                                    .font(.footnote)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    } else {
+                        Text(verbatim: message.text)
+                            .textSelection(.enabled)
+                    }
+                }
+
+            case .predicting:
+                VStack(alignment: .leading, spacing: 6) {
+                    if !message.text.isEmpty {
+                        styledMarkdownView(streamingMarkdownReadyText(message.text))
+                    }
+                    ProgressView()
+                        .scaleEffect(0.75)
+                }
+
+            case .predicted(totalSecond: let totalSecond):
+                VStack(alignment: .leading, spacing: 6) {
+                    styledMarkdownView(message.text)
+                    if message.tokens_count == 0 {
+                        Text(String(
+                            format: NSLocalizedString("message.stats.timeAndSpeed", comment: ""),
+                            totalSecond,
+                            message.tok_sec
+                        ))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                    } else {
+                        Text(String(
+                            format: NSLocalizedString("message.stats.tokensTimeSpeed", comment: ""),
+                            message.tokens_count,
+                            totalSecond,
+                            message.tok_sec
+                        ))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                    }
+                }
+            }
+        }
+    }
+
+    private var isSpeakingThisMessage: Bool {
+        voiceManager.isSpeaking && voiceManager.speakingMessageID == message.id
+    }
+
+    private var isCurrentlyPredicting: Bool {
+        if case .predicting = message.state {
+            return true
+        }
+        return false
+    }
+
+    private var isPredictedFinished: Bool {
+        if case .predicted = message.state {
+            return true
+        }
+        return false
     }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            if isUser {
-                Spacer(minLength: 42)
+        HStack {
+            if message.sender == .user {
+                Spacer(minLength: 36)
             }
 
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
-                bubbleContent
+            VStack(alignment: message.sender == .user ? .trailing : .leading, spacing: 4) {
+                SenderView(sender: message.sender, current_model: currentModel)
 
-                if !isStreaming && !message.text.isEmpty {
-                    footerBar
+                MessageContentView(
+                    message: message,
+                    chatStyle: $chatStyle,
+                    status: $status,
+                    sender: message.sender
+                )
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(message.sender == .user ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.13))
+                )
+
+                if message.sender == .system && (isCurrentlyPredicting || isPredictedFinished) {
+                    HStack(spacing: 14) {
+                        speakButton
+                        if isPredictedFinished {
+                            copyAllButton
+                            if !codeBlocks.isEmpty {
+                                copyCodeButton
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, 2)
                 }
             }
 
-            if !isUser {
+            if message.sender != .user {
                 Spacer(minLength: 24)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 3)
     }
 
-    @ViewBuilder
-    private var bubbleContent: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if isUser {
-                Text(message.text)
-                    .font(.body)
-                    .foregroundColor(.white)
-                    .textSelection(.enabled)
-            } else if message.text.isEmpty && isStreaming {
-                ThreeDots()
-                    .padding(.vertical, 4)
-            } else {
-                StreamingMessageTextView(
-                    text: message.text,
-                    isStreaming: isStreaming,
-                    chatStyle: chatStyle
-                )
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(isUser ? Color.accentColor : Color(UIColor.secondarySystemBackground))
-        )
+    private var codeBlocks: [String] {
+        MessageView.extractCodeBlocks(from: message.text)
     }
 
-    private var footerBar: some View {
-        HStack(spacing: 12) {
-            if !isUser && message.tok_sec > 0 {
-                Text(String(format: "%.2f t/s", message.tok_sec))
+    private var speakButton: some View {
+        Button {
+            voiceManager.toggleSpeak(text: message.text, messageID: message.id, isPredicting: isCurrentlyPredicting)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isSpeakingThisMessage ? "stop.circle.fill" : "speaker.wave.2")
+                    .font(.footnote)
+                    .foregroundColor(isSpeakingThisMessage ? .accentColor : .secondary)
+                Text(LocalizedStringKey(isSpeakingThisMessage ? "message.voice.stop" : "message.voice.speak"))
                     .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
-
-            Button {
-                UIPasteboard.general.string = message.text
-                copied = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    copied = false
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    Text(NSLocalizedString(copied ? "message.copied.all" : "message.copy.all", comment: ""))
-                }
-                .font(.caption2)
-                .foregroundColor(.secondary)
-            }
-            .buttonStyle(.plain)
-
-            if !isUser, let regenerate = onRegenerate {
-                Button {
-                    regenerate()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
+                    .foregroundColor(isSpeakingThisMessage ? .accentColor : .secondary)
             }
         }
-        .padding(.horizontal, 4)
+        .buttonStyle(.plain)
     }
-}
 
-// MARK: - Стабилизированный рендер потокового текста без вертикального дрожания
+    private var copyAllButton: some View {
+        Button {
+            copyToClipboard(message.text)
+            withAnimation(.easeInOut(duration: 0.15)) {
+                copiedAll = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    copiedAll = false
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copiedAll ? "checkmark" : "doc.on.doc")
+                    .font(.footnote)
+                    .foregroundColor(copiedAll ? .green : .secondary)
+                Text(LocalizedStringKey(copiedAll ? "message.copied.all" : "message.copy.all"))
+                    .font(.caption2)
+                    .foregroundColor(copiedAll ? .green : .secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
-struct StreamingMessageTextView: View {
-    let text: String
-    let isStreaming: Bool
-    let chatStyle: String
+    private var copyCodeButton: some View {
+        Button {
+            let code = codeBlocks.joined(separator: "\n\n")
+            copyToClipboard(code)
+            withAnimation(.easeInOut(duration: 0.15)) {
+                copiedCode = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    copiedCode = false
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copiedCode ? "checkmark" : "chevron.left.forwardslash.chevron.right")
+                    .font(.footnote)
+                    .foregroundColor(copiedCode ? .green : .secondary)
+                Text(LocalizedStringKey(copiedCode ? "message.copied.code" : "message.copy.code"))
+                    .font(.caption2)
+                    .foregroundColor(copiedCode ? .green : .secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
-    @State private var bufferedText: String = ""
-    @State private var lastSyncTime: TimeInterval = 0
+    private func copyToClipboard(_ text: String) {
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+    }
 
-    var body: some View {
-        Group {
-            if isStreaming || chatStyle == "None" {
-                Text(bufferedText.isEmpty ? text : bufferedText)
-                    .font(.body)
-                    .lineSpacing(3)
-                    .foregroundColor(.primary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .transaction { transaction in
-                        transaction.animation = nil
+    static func extractCodeBlocks(from text: String) -> [String] {
+        var blocks: [String] = []
+        let lines = text.components(separatedBy: "\n")
+        var inCode = false
+        var current: [String] = []
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    if !current.isEmpty {
+                        blocks.append(current.joined(separator: "\n"))
                     }
-            } else {
-                Markdown(text)
-                    .markdownTheme(resolvedTheme)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .onAppear {
-            bufferedText = text
-            lastSyncTime = CACurrentMediaTime()
-        }
-        .onChange(of: text) { newValue in
-            if !isStreaming {
-                bufferedText = newValue
-                return
-            }
-            let now = CACurrentMediaTime()
-            if now - lastSyncTime >= 0.035 {
-                lastSyncTime = now
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) {
-                    bufferedText = newValue
+                    current = []
+                    inCode = false
+                } else {
+                    inCode = true
+                    current = []
                 }
+            } else if inCode {
+                current.append(line)
             }
         }
-        .onChange(of: isStreaming) { streaming in
-            if !streaming {
-                bufferedText = text
-            }
-        }
-    }
 
-    private var resolvedTheme: Theme {
-        switch chatStyle {
-        case "GitHub":
-            return .gitHub
-        case "DocC":
-            return .docC
-        default:
-            return .basic
+        if inCode && !current.isEmpty {
+            blocks.append(current.joined(separator: "\n"))
         }
+
+        return blocks
     }
 }
