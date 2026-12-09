@@ -72,6 +72,14 @@ final class AIChatModel: ObservableObject {
     private var lastUIUpdateTime: UInt64 = 0
     private let uiUpdateIntervalNs: UInt64 = 55_000_000
 
+    // Кэш непустых стоп-слов и максимальной длины окна проверки (16 символов) для быстрого цикла генерации
+    private var activeStopWords: [(word: String, length: Int)] = []
+    private static let stopWordWindowLength: Int = 16
+    private static let searchTagCleanupRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "\\[SEARCH:[^\\]]*\\]",
+        options: [.caseInsensitive]
+    )
+
     @Published var predicting = false
     @Published var AI_typing = 0
     @Published var state: State = .none
@@ -259,11 +267,33 @@ final class AIChatModel: ObservableObject {
         chat_config["mlock"] = false as AnyObject
         #endif
 
+        // При авто-выборе потоков (0) назначаем строго количество производительных P-ядер,
+        // чтобы энергоэффективные E-ядра не тормозили барьеры синхронизации ggml на фазе decode.
+        let configuredThreads = (chat_config["numberOfThreads"] as? NSNumber)?.int32Value ?? 0
+        if configuredThreads <= 0 {
+            chat_config["numberOfThreads"] = NSNumber(value: Self.optimalPerformanceCoreCount())
+        }
+
         let fmt = (chat_config["prompt_format"] as? String) ?? ""
         let trimmedFmt = fmt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedFmt.isEmpty && trimmedFmt != "{{prompt}}" {
             chat_config["auto_chat_template"] = false as AnyObject
         }
+    }
+
+    /// Возвращает количество производительных ядер (P-cores) устройства через sysctl (`hw.perflevel0.physicalcpu`).
+    /// На iPhone это 2 ядра, на iPad/Mac с чипами M-серии — 4 и более производительных ядра.
+    private static func optimalPerformanceCoreCount() -> Int32 {
+        var perfLevel0Cores: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &perfLevel0Cores, &size, nil, 0) == 0, perfLevel0Cores > 0 {
+            return perfLevel0Cores
+        }
+        #if os(iOS)
+        return 2
+        #else
+        return 4
+        #endif
     }
 
     private func applyMinP(
@@ -326,6 +356,9 @@ final class AIChatModel: ObservableObject {
 
         var model_sample_param = get_model_sample_param_by_config(chat_config)
         var model_context_param = get_model_context_param_by_config(chat_config)
+        if model_context_param.numberOfThreads <= 0 {
+            model_context_param.numberOfThreads = Self.optimalPerformanceCoreCount()
+        }
         applyMinP(chat_config, sampleParams: &model_sample_param)
 
         if let grammar = chat_config["grammar"] as? String, grammar != "<None>", !grammar.isEmpty {
@@ -497,15 +530,26 @@ final class AIChatModel: ObservableObject {
     }
 
     public func check_stop_words(_ token: String, _ message_text: inout String) -> Bool {
-        for stop_word in self.chat?.model?.contextParams.reverse_prompt ?? [] {
-            if token == stop_word || message_text.hasSuffix(stop_word) {
-                if !stop_word.isEmpty && message_text.count >= stop_word.count {
-                    message_text.removeLast(stop_word.count)
+        guard !activeStopWords.isEmpty else { return true }
+
+        // Проверяем только хвост буфера (последние 16 символов) вместо сканирования всей строки ответа
+        let tailWindow = message_text.suffix(Self.stopWordWindowLength)
+
+        for entry in activeStopWords {
+            if token == entry.word || tailWindow.hasSuffix(entry.word) {
+                if message_text.count >= entry.length {
+                    message_text.removeLast(entry.length)
                 }
                 return false
             }
         }
         return true
+    }
+
+    private func prepareActiveStopWords(from contextParams: ModelContextParams) {
+        self.activeStopWords = contextParams.reverse_prompt
+            .filter { !$0.isEmpty }
+            .map { (word: $0, length: $0.count) }
     }
 
     /// Проверяет, не сгенерировала ли модель команду `[SEARCH: ...]` в начале ответа.
@@ -788,6 +832,7 @@ final class AIChatModel: ObservableObject {
         self.numberOfTokens = 0
         self.action_button_icon = "stop.circle"
         self.resetThinkingState()
+        self.prepareActiveStopWords(from: chatModel.contextParams)
         self.start_predicting_time = DispatchTime.now()
 
         let assistantMsg: Message
@@ -1161,12 +1206,11 @@ final class AIChatModel: ObservableObject {
             cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
         }
 
-        // Вырезаем случайные остатки команды [SEARCH: ...] если модель сгенерировала её внутри ответа
-        cleaned = cleaned.replacingOccurrences(
-            of: "\\[SEARCH:[^\\]]*\\]",
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        )
+        // Вырезаем случайные остатки команды [SEARCH: ...] с помощью предкомпилированного regex
+        if let regex = Self.searchTagCleanupRegex {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "")
+        }
 
         let turnLeakMarkers = ["\nUser:", "\nAssistant:", "\nПользователь:", "\nАссистент:", "<|im_end|>", "</s>"]
         for marker in turnLeakMarkers {
