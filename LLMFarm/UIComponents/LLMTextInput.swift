@@ -71,30 +71,71 @@ public struct LLMTextInput: View {
     @State private var isAttachmentPopoverPresented: Bool = false
     @State private var isImportingRagDoc: Bool = false
     @State private var isIndexingRagDoc: Bool = false
-    @State private var attachedRagFiles: [String] = []
+    @State private var isRagPanelExpanded: Bool = false
+    @State private var isRagInfoPopoverPresented: Bool = false
+    @State private var confirmingDeleteFileName: String? = nil
 
     private let targetDocExts = [".pdf", ".txt", ".md", ".log", ".csv", ".json", ".swift", ".py", ".yml", ".yaml"]
 
+    private var ragDocs: [RAGDocumentRecord] {
+        aiChatModel.ragDocuments
+    }
+
+    private var activeRagDocs: [RAGDocumentRecord] {
+        ragDocs.filter { $0.isSelected }
+    }
+
+    private var canAddMoreRagFiles: Bool {
+        ragDocs.count < maxRagFilesPerChat
+    }
+
     private func refreshRagFilesList() {
+        Task {
+            await aiChatModel.refreshRAGDocumentsState()
+            if aiChatModel.ragDocuments.isEmpty {
+                isRagPanelExpanded = false
+                confirmingDeleteFileName = nil
+            }
+        }
+    }
+
+    private func deleteRagFile(named fileName: String) {
         let docsRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name) + "/docs"
-        let list = getFileListByExts(dir: docsRelDir, exts: targetDocExts) ?? []
-        attachedRagFiles = list.compactMap { $0["file_name"] }
+        let itemToRemove: [[String: String]] = [["file_name": fileName]]
+        _ = removeFile(itemToRemove, dest: docsRelDir)
+        confirmingDeleteFileName = nil
+
+        Task {
+            aiChatModel.ResetRAGUrl()
+            await removeFileFromIndex(fileName: fileName, ragURL: aiChatModel.ragUrl)
+            aiChatModel.ragIndexLoaded = false
+            await aiChatModel.refreshRAGDocumentsState()
+            if aiChatModel.ragDocuments.isEmpty {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    isRagPanelExpanded = false
+                }
+            }
+        }
     }
 
     private func quickImportRagDocuments(from selectedFiles: [URL]) {
         guard !selectedFiles.isEmpty else { return }
+        let remainingSlots = max(0, maxRagFilesPerChat - ragDocs.count)
+        guard remainingSlots > 0 else { return }
+
+        let allowedFiles = Array(selectedFiles.prefix(remainingSlots))
         isIndexingRagDoc = true
         Task {
             let docsRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name) + "/docs"
             aiChatModel.ResetRAGUrl()
             let info = getChatInfo(aiChatModel.chat_name)
-            let cSize = info?["chunk_size"] as? Int ?? 256
-            let cOverlap = info?["chunk_overlap"] as? Int ?? 100
+            let cSize = max(info?["chunk_size"] as? Int ?? 850, 850)
+            let cOverlap = max(info?["chunk_overlap"] as? Int ?? 160, 160)
             let embModel = getCurrentModelFromStr(info?["current_model"] as? String ?? "")
             let metric = getComparisonAlgorithmFromStr(info?["comparison_algorithm"] as? String ?? "")
             let splitter = getChunkMethodFromStr(info?["chunk_method"] as? String ?? "")
 
-            for selectedFile in selectedFiles {
+            for selectedFile in allowedFiles {
                 guard let destinationFile = copyDocumentForRAG(
                     from: selectedFile,
                     toRelativeDir: docsRelDir
@@ -113,10 +154,190 @@ public struct LLMTextInput: View {
                 )
             }
             aiChatModel.ragIndexLoaded = true
-            refreshRagFilesList()
+            await aiChatModel.refreshRAGDocumentsState()
             isIndexingRagDoc = false
         }
     }
+
+    // MARK: - Справка «ⓘ» по возможностям RAG с учётом размера документов и ОЗУ устройства
+
+    private var ragCapabilitiesInfoPopover: some View {
+        let totalBytes = ragDocs.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+        let totalChars = ragDocs.reduce(0) { $0 + $1.charCount }
+        let totalPages = ragDocs.reduce(0) { $0 + $1.pageCount }
+        let availRAM = MemoryMonitor.availableMemoryMB()
+
+        let totalSizeKB = Double(totalBytes) / 1024.0
+        let sizeFormatted = totalSizeKB >= 1024.0
+            ? String(format: "%.2f МБ", totalSizeKB / 1024.0)
+            : String(format: "%.0f КБ", max(totalSizeKB, totalChars > 0 ? 1 : 0))
+
+        let recommendationKey: String = {
+            if availRAM < 1400 {
+                return "rag.info.ramLow"
+            } else if totalChars > 120_000 {
+                return "rag.info.docsLarge"
+            } else {
+                return "rag.info.ramOptimal"
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill")
+                    .foregroundColor(.accentColor)
+                Text("rag.info.title")
+                    .font(.subheadline.weight(.semibold))
+            }
+
+            Text("rag.info.description")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("rag.info.currentDocs")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text("\(ragDocs.count)/\(maxRagFilesPerChat) (\(sizeFormatted), \(totalPages) стр.)")
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
+                }
+                HStack {
+                    Text("rag.info.availableRam")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text("\(availRAM) МБ")
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
+                }
+            }
+
+            Text(LocalizedStringKey(recommendationKey))
+                .font(.caption2)
+                .foregroundColor(.accentColor)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: 285)
+        .padding(14)
+        .presentationCompactAdaptation(.popover)
+    }
+
+    // MARK: - Кнопка «+ Добавить файл» (единая позиция в закрытом виде и на 3-й строке в раскрытом)
+
+    private var addRagFileCapsuleButton: some View {
+        Button {
+            focusedField.wrappedValue = nil
+            isAttachmentPopoverPresented = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                isImportingRagDoc = true
+            }
+        } label: {
+            Label(
+                canAddMoreRagFiles ? "rag.banner.addFile" : "rag.banner.maxFilesReached",
+                systemImage: canAddMoreRagFiles ? "plus.circle.fill" : "checkmark.circle"
+            )
+            .font(.caption.weight(.medium))
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.accentColor.opacity(canAddMoreRagFiles ? 0.16 : 0.08))
+            .foregroundColor(canAddMoreRagFiles ? .accentColor : .secondary)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isIndexingRagDoc || !canAddMoreRagFiles)
+    }
+
+    // MARK: - Строка управления конкретным RAG-файлом (круглый чекбокс + имя + Удалить / Да / Нет)
+
+    @ViewBuilder
+    private func ragExpandedFileRow(for doc: RAGDocumentRecord) -> some View {
+        let isConfirming = (confirmingDeleteFileName == doc.fileName)
+
+        HStack(spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    aiChatModel.toggleRAGDocumentSelection(fileName: doc.fileName, isSelected: !doc.isSelected)
+                }
+            } label: {
+                Image(systemName: doc.isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundColor(doc.isSelected ? .accentColor : .secondary)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+
+            Text(doc.fileName)
+                .font(.caption.weight(doc.isSelected ? .medium : .regular))
+                .foregroundColor(doc.isSelected ? .primary : .secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 6)
+
+            // Кнопка удаления сохраняет фиксированную ширину ~112pt, чтобы при разделении на Да / Нет ничего не скакало
+            ZStack {
+                if isConfirming {
+                    HStack(spacing: 4) {
+                        Button {
+                            deleteRagFile(named: doc.fileName)
+                        } label: {
+                            Text("rag.banner.confirmYes")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(Color.red)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                confirmingDeleteFileName = nil
+                            }
+                        } label: {
+                            Text("rag.banner.confirmNo")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(Color.green)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .transition(.opacity)
+                } else {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            confirmingDeleteFileName = doc.fileName
+                        }
+                    } label: {
+                        Text("rag.banner.deleteFile")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.red)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity)
+                }
+            }
+            .frame(width: 114)
+        }
+        .frame(height: 26)
+    }
+
+    // MARK: - Верхняя выноска RAG и Web Search
 
     @ViewBuilder
     private var activeToolsBanner: some View {
@@ -144,50 +365,122 @@ public struct LLMTextInput: View {
                 }
 
                 if enableRAG {
-                    HStack(spacing: 8) {
-                        Image(systemName: attachedRagFiles.isEmpty ? "exclamationmark.triangle.fill" : "doc.text.fill")
-                            .foregroundColor(attachedRagFiles.isEmpty ? .orange : .accentColor)
-                            .font(.caption)
+                    if isRagPanelExpanded && !ragDocs.isEmpty {
+                        // Раскрытое состояние: ровно 3 строки по высоте, плавно разворачивается вверх
+                        VStack(alignment: .leading, spacing: 6) {
+                            // Строка 1: первый файл
+                            ragExpandedFileRow(for: ragDocs[0])
 
-                        if isIndexingRagDoc {
-                            ProgressView()
-                                .scaleEffect(0.7)
-                            Text("rag.banner.indexing")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        } else if attachedRagFiles.isEmpty {
-                            Text("rag.banner.noFiles")
-                                .font(.caption)
-                                .foregroundColor(.orange)
-                        } else {
-                            Text(String(
-                                format: NSLocalizedString("rag.banner.filesCount", comment: ""),
-                                attachedRagFiles.count,
-                                attachedRagFiles.joined(separator: ", ")
-                            ))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                        }
-
-                        Spacer()
-
-                        Button {
-                            focusedField.wrappedValue = nil
-                            isAttachmentPopoverPresented = false
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                isImportingRagDoc = true
+                            // Строка 2: второй файл или пустой слот
+                            if ragDocs.count > 1 {
+                                ragExpandedFileRow(for: ragDocs[1])
+                            } else {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "circle")
+                                        .font(.system(size: 16))
+                                        .foregroundColor(.secondary.opacity(0.35))
+                                        .frame(width: 20, height: 20)
+                                    Text("rag.banner.secondSlotHint")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary.opacity(0.75))
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                                .frame(height: 26)
                             }
-                        } label: {
-                            Label("rag.banner.addFile", systemImage: "plus.circle.fill")
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.accentColor.opacity(0.15))
-                                .clipShape(Capsule())
+
+                            // Строка 3: сворачивание слева и кнопка «Добавить файл» на своей прежней позиции справа
+                            HStack(spacing: 8) {
+                                Button {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        isRagPanelExpanded = false
+                                        confirmingDeleteFileName = nil
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "chevron.down")
+                                            .font(.caption2.weight(.semibold))
+                                        Text("rag.banner.collapse")
+                                            .font(.caption2.weight(.medium))
+                                    }
+                                    .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                Spacer()
+
+                                addRagFileCapsuleButton
+                            }
+                            .frame(height: 26)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isIndexingRagDoc)
+                    } else {
+                        // Закрытое состояние: 1 строка с кнопкой «ⓘ» перед иконкой файла
+                        HStack(spacing: 7) {
+                            Button {
+                                isRagInfoPopoverPresented = true
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(.accentColor)
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.plain)
+                            #if os(macOS)
+                            .sheet(isPresented: $isRagInfoPopoverPresented) {
+                                ragCapabilitiesInfoPopover
+                            }
+                            #else
+                            .popover(isPresented: $isRagInfoPopoverPresented) {
+                                ragCapabilitiesInfoPopover
+                            }
+                            #endif
+
+                            Button {
+                                guard !ragDocs.isEmpty && !isIndexingRagDoc else { return }
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    isRagPanelExpanded.toggle()
+                                    confirmingDeleteFileName = nil
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: ragDocs.isEmpty ? "exclamationmark.triangle.fill" : "doc.text.fill")
+                                        .foregroundColor(ragDocs.isEmpty ? .orange : .accentColor)
+                                        .font(.caption)
+
+                                    if isIndexingRagDoc {
+                                        ProgressView()
+                                            .scaleEffect(0.7)
+                                        Text("rag.banner.indexing")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    } else if ragDocs.isEmpty {
+                                        Text("rag.banner.noFiles")
+                                            .font(.caption)
+                                            .foregroundColor(.orange)
+                                            .lineLimit(1)
+                                    } else {
+                                        let activeNames = activeRagDocs.map { $0.fileName }.joined(separator: ", ")
+                                        Text(String(
+                                            format: NSLocalizedString("rag.banner.activeFilesCount", comment: ""),
+                                            activeRagDocs.count,
+                                            ragDocs.count,
+                                            activeNames
+                                        ))
+                                        .font(.caption)
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Spacer(minLength: 4)
+
+                            addRagFileCapsuleButton
+                        }
+                        .frame(height: 26)
                     }
                 }
             }
@@ -195,7 +488,7 @@ public struct LLMTextInput: View {
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 12)
-                    .fill((enableRAG && attachedRagFiles.isEmpty) ? Color.orange.opacity(0.12) : Color.accentColor.opacity(0.1))
+                    .fill((enableRAG && ragDocs.isEmpty) ? Color.orange.opacity(0.12) : Color.accentColor.opacity(0.1))
             )
             .padding(.horizontal, 16)
             .padding(.top, 6)
@@ -300,6 +593,7 @@ public struct LLMTextInput: View {
 #if os(iOS)
         .sheet(isPresented: $isImportingRagDoc) {
             RAGDocumentPickerView(
+                allowsMultipleSelection: (maxRagFilesPerChat - ragDocs.count) > 1,
                 onPickURLs: { urls in
                     isImportingRagDoc = false
                     quickImportRagDocuments(from: urls)
@@ -314,7 +608,7 @@ public struct LLMTextInput: View {
         .fileImporter(
             isPresented: $isImportingRagDoc,
             allowedContentTypes: ragAllowedContentTypes,
-            allowsMultipleSelection: true
+            allowsMultipleSelection: (maxRagFilesPerChat - ragDocs.count) > 1
         ) { result in
             switch result {
             case .success(let urls):
@@ -328,9 +622,14 @@ public struct LLMTextInput: View {
         .onChange(of: enableRAG) { isEnabled in
             if isEnabled {
                 refreshRagFilesList()
+            } else {
+                isRagPanelExpanded = false
+                confirmingDeleteFileName = nil
             }
         }
         .onChange(of: aiChatModel.chat_name) { _ in
+            isRagPanelExpanded = false
+            confirmingDeleteFileName = nil
             if enableRAG {
                 refreshRagFilesList()
             }
@@ -404,7 +703,7 @@ public struct LLMTextInput: View {
                 }
             }
 
-            if enableRAG {
+            if enableRAG && canAddMoreRagFiles {
                 Button {
                     focusedField.wrappedValue = nil
                     isAttachmentPopoverPresented = false
