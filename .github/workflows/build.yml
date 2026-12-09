@@ -93,6 +93,9 @@ jobs:
           exit 1
         fi
 
+    - name: Configure Swift MTP speculative decoding helper
+      run: python3 .github/scripts/patch_mtp_speculative.py
+
     - name: Cache Swift Package Manager
       uses: actions/cache@v4
       with:
