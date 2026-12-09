@@ -60,7 +60,7 @@ enum WebSearchService {
     }
 
     /// Главный поисковый конвейер:
-    /// 1. Query Rewriting + исправление опечаток через подсказки Wikipedia
+    /// 1. Query Rewriting + очистка голосового мусора + исправление опечаток через Wikipedia
     /// 2. Параллельный сбор кандидатов:
     ///    - Реальный веб-поиск по страницам интернета (DuckDuckGo HTML SERP)
     ///    - Wikidata Knowledge Graph (структурированные факты: даты, высота, авторы)
@@ -89,7 +89,7 @@ enum WebSearchService {
         }
 
         let entityQuery = extractPrimaryEntityQuery(from: resolvedQuery, topicHint: topicHint)
-        let serpQuery = buildSerpQuery(currentQuery: trimmed, resolvedQuery: resolvedQuery, topicHint: topicHint)
+        let serpQuery = buildSerpQuery(currentQuery: rawCleanQuery, resolvedQuery: resolvedQuery, topicHint: topicHint)
 
         async let liveWebTask = searchLiveWebPages(query: serpQuery, isCyrillic: isCyrillic, limit: 5)
         async let kgTask = fetchWikidataKnowledgeCard(entityQuery: entityQuery, lang: primaryLang)
@@ -155,7 +155,8 @@ enum WebSearchService {
             "пришли", "найди", "поищи", "подробно", "кратко", "немного", "понятно", "непонятно",
             "слово", "слова", "здание", "здания", "объект", "это", "этот", "эта", "эти",
             "того", "этого", "нём", "нем", "ней", "них", "его", "её", "их", "пожалуйста",
-            "можешь", "подскажи", "происхождении", "происхождение",
+            "можешь", "подскажи", "происхождении", "происхождение", "выше", "были", "было", "был",
+            "описание", "учитывая", "ценовом", "эквиваленте", "торговых", "сетях", "сорта", "сорт",
             "what", "does", "mean", "which", "where", "when", "tell", "about", "word", "building"
         ]
 
@@ -183,8 +184,10 @@ enum WebSearchService {
             "это", "этого", "нём", "нем", "ней", "него", "неё", "здание", "слово", "город", "он", "она", "оно", "it", "this"
         ].contains(where: { lower.contains($0) })
 
-        var baseQuery = keywords.isEmpty ? currentQuery : keywords.joined(separator: " ")
-        if !cleanTopic.isEmpty && (hasPronounOrEllipsis || keywords.count <= 2) {
+        // Ограничиваем до 6 самых информативных слов, чтобы поисковик не терялся в длинных голосовых фразах
+        let trimmedKeywords = Array(keywords.prefix(6))
+        var baseQuery = trimmedKeywords.isEmpty ? currentQuery : trimmedKeywords.joined(separator: " ")
+        if !cleanTopic.isEmpty && (hasPronounOrEllipsis || trimmedKeywords.count <= 2) {
             if !baseQuery.lowercased().contains(cleanTopic.lowercased()) {
                 baseQuery = "\(cleanTopic) \(baseQuery)"
             }
@@ -453,7 +456,6 @@ enum WebSearchService {
         return amount.trimmingCharacters(in: CharacterSet(charactersIn: "+"))
     }
 
-    /// Загружает не только первый абзац Wikipedia, но и ключевые разделы статьи (`exchars=2200` без `exintro=1`).
     private static func searchWikipediaPassages(query: String, lang: String, maxArticles: Int) async -> [WebSearchSnippet] {
         guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://\(lang).wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=\(encoded)&gsrlimit=\(maxArticles)&prop=extracts|info&explaintext=1&exchars=2200&inprop=url&format=json") else {
