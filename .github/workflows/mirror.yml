@@ -1,13 +1,12 @@
 name: Mirror to Private Repo
 on:
-  workflow_dispatch:
-
+workflow_dispatch:
 jobs:
-  mirror:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Clone bare repository
-        run: |
-          git clone --bare https://github.com/Playerheart/LLMFarm.git repo.git
-          cd repo.git
-          git push --mirror https://Playerheart:${{ secrets.MIRROR_TOKEN }}@github.com/Playerheart/LLMFarm-Private.git
+mirror:
+runs-on: ubuntu-latest
+steps:
+- name: Clone bare repository
+run: |
+git clone --bare https://github.com/Playerheart/LLMFarm.git repo.git
+cd repo.git
+git push --mirror https://Playerheart:${{ secrets.MIRROR_TOKEN }}@github.com/Playerheart/LLMOM.git
