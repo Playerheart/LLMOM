@@ -33,55 +33,62 @@ enum WebSearchService {
         cache.removeAll()
     }
 
-    /// Быстрый маршрутизатор: отсекает чисто генеративные задачи (код, перевод, рерайт).
-    static func shouldSearchWeb(for query: String) -> Bool {
+    /// Определяет, требуется ли МГНОВЕННЫЙ поиск до запуска модели (явная команда пользователя, погода, курсы, свежие новости).
+    /// Для остальных вопросов (общие знания, наука, кулинария, диалог) модель сначала отвечает сама и при необходимости вызывает `[SEARCH: ...]`.
+    static func requiresImmediateSearch(for query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 3 else { return false }
+        guard trimmed.count >= 4 else { return false }
         let lower = trimmed.lowercased()
 
-        let explicitSearchTriggers = [
-            "найди", "поищи", "загугли", "в интернете", "в сети", "search", "google", "википед",
-            "новости", "сегодня", "вчера", "курс", "погода", "цена", "сколько стоит", "когда вышел"
+        // Исключаем мета-реплики и запрет поиска («не ищи в интернете», «я не шутила» и т.д.)
+        let negativeSearchPhrases = [
+            "не ищи", "не надо искать", "без интернета", "сам ответь", "своими словами"
         ]
-        if explicitSearchTriggers.contains(where: { lower.contains($0) }) {
-            return true
-        }
-
-        let pureGenerationPrefixes = [
-            "напиши код", "исправь код", "напиши функцию", "переведи", "сократи текст",
-            "перепиши", "придумай", "сочини", "объясни проще", "повтори", "продолжи",
-            "write code", "translate", "fix this code", "rewrite"
-        ]
-        if pureGenerationPrefixes.contains(where: { lower.hasPrefix($0) }) {
+        if negativeSearchPhrases.contains(where: { lower.contains($0) }) {
             return false
         }
 
-        return true
+        let explicitOrRealtimeTriggers = [
+            "найди ", "поищи ", "загугли", "в интернете", "в сети", "search ", "google ",
+            "новости", "сегодня", "вчера", "сейчас", "курс доллар", "курс евро", "курс тенге", "курс рубл",
+            "погода", "прогноз погоды", "сколько стоит", "цена на", "когда вышел", "расписание"
+        ]
+        return explicitOrRealtimeTriggers.contains(where: { lower.contains($0) })
+    }
+
+    /// Обратная совместимость
+    static func shouldSearchWeb(for query: String) -> Bool {
+        return requiresImmediateSearch(for: query)
     }
 
     /// Главный поисковый конвейер:
-    /// 1. Query Rewriting + очистка голосового мусора + исправление опечаток через Wikipedia
+    /// 1. Если запрос сгенерирован самой моделью (`isModelGeneratedQuery == true`), используем его напрямую без искажения `NLTagger`
     /// 2. Параллельный сбор кандидатов:
     ///    - Реальный веб-поиск по страницам интернета (DuckDuckGo HTML SERP)
     ///    - Wikidata Knowledge Graph (структурированные факты: даты, высота, авторы)
-    ///    - Wikipedia (вводный абзац + ключевые разделы статьи без обрезки exintro)
+    ///    - Wikipedia (вводный абзац + ключевые разделы статьи)
     ///    - DuckDuckGo Instant Answer API
     /// 3. Гибридный реранкинг (русские леммы NLTagger + точные совпадения + эмбеддинги)
     static func searchSnippets(
         query: String,
         topicHint: String = "",
-        maxResults: Int = 4
+        maxResults: Int = 4,
+        isModelGeneratedQuery: Bool = false
     ) async -> (snippets: [WebSearchSnippet], effectiveQuery: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return ([], query)
         }
 
-        let rawCleanQuery = buildCleanSearchQuery(currentQuery: trimmed, topicHint: topicHint)
+        let rawCleanQuery = isModelGeneratedQuery
+            ? trimmed
+            : buildCleanSearchQuery(currentQuery: trimmed, topicHint: topicHint)
         let isCyrillic = (trimmed + " " + topicHint).range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
         let primaryLang = isCyrillic ? "ru" : "en"
 
-        let resolvedQuery = await resolveCanonicalSearchQuery(rawCleanQuery, lang: primaryLang)
+        let resolvedQuery = isModelGeneratedQuery
+            ? rawCleanQuery
+            : await resolveCanonicalSearchQuery(rawCleanQuery, lang: primaryLang)
 
         let cacheKey = "\(resolvedQuery.lowercased())|\(trimmed.lowercased())"
         if let cached = cache[cacheKey], Date().timeIntervalSince(cached.timestamp) < cacheTTLSeconds {
@@ -89,7 +96,9 @@ enum WebSearchService {
         }
 
         let entityQuery = extractPrimaryEntityQuery(from: resolvedQuery, topicHint: topicHint)
-        let serpQuery = buildSerpQuery(currentQuery: rawCleanQuery, resolvedQuery: resolvedQuery, topicHint: topicHint)
+        let serpQuery = isModelGeneratedQuery
+            ? rawCleanQuery
+            : buildSerpQuery(currentQuery: rawCleanQuery, resolvedQuery: resolvedQuery, topicHint: topicHint)
 
         async let liveWebTask = searchLiveWebPages(query: serpQuery, isCyrillic: isCyrillic, limit: 5)
         async let kgTask = fetchWikidataKnowledgeCard(entityQuery: entityQuery, lang: primaryLang)
@@ -156,7 +165,6 @@ enum WebSearchService {
             "слово", "слова", "здание", "здания", "объект", "это", "этот", "эта", "эти",
             "того", "этого", "нём", "нем", "ней", "них", "его", "её", "их", "пожалуйста",
             "можешь", "подскажи", "происхождении", "происхождение", "выше", "были", "было", "был",
-            "описание", "учитывая", "ценовом", "эквиваленте", "торговых", "сетях", "сорта", "сорт",
             "what", "does", "mean", "which", "where", "when", "tell", "about", "word", "building"
         ]
 
@@ -184,7 +192,6 @@ enum WebSearchService {
             "это", "этого", "нём", "нем", "ней", "него", "неё", "здание", "слово", "город", "он", "она", "оно", "it", "this"
         ].contains(where: { lower.contains($0) })
 
-        // Ограничиваем до 6 самых информативных слов, чтобы поисковик не терялся в длинных голосовых фразах
         let trimmedKeywords = Array(keywords.prefix(6))
         var baseQuery = trimmedKeywords.isEmpty ? currentQuery : trimmedKeywords.joined(separator: " ")
         if !cleanTopic.isEmpty && (hasPronounOrEllipsis || trimmedKeywords.count <= 2) {
@@ -356,7 +363,7 @@ enum WebSearchService {
         return host.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
     }
 
-    // MARK: - 3. Wikidata Knowledge Graph + Wikipedia (Full Sections) + DuckDuckGo Instant
+    // MARK: - 3. Wikidata Knowledge Graph + Wikipedia + DuckDuckGo Instant
 
     private static func fetchWikidataKnowledgeCard(entityQuery: String, lang: String) async -> WebSearchSnippet? {
         guard let encoded = entityQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
@@ -655,6 +662,7 @@ enum WebSearchService {
         return denom > 0 ? (dot / denom) : 0
     }
 
+    /// Knowledge Fusion (слияние знаний по принципу Gemini): модель использует свои базовые знания и дополняет их проверенными фактами из поиска.
     static func buildPromptContext(
         snippets: [WebSearchSnippet],
         resolvedQuery: String,
@@ -667,8 +675,8 @@ enum WebSearchService {
         let today = formatter.string(from: Date())
 
         var blocks: [String] = [
-            "[WEB SEARCH CONTEXT | Date: \(today) | Query: \"\(resolvedQuery)\"]",
-            "ПРАВИЛА ОТВЕТА ПО РЕЗУЛЬТАТАМ ПОИСКА:\n1. Отвечай строго на основе приведённых ниже фактов из сети на русском языке.\n2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО додумывать цифры, даты, имена или события, которых нет в этих источниках.\n3. Если в источниках нет прямого ответа на вопрос пользователя — честно сообщи об этом."
+            "[РЕЗУЛЬТАТЫ ПОИСКА В ИНТЕРНЕТЕ | Дата: \(today) | Запрос: \"\(resolvedQuery)\"]",
+            "ПРАВИЛА СИНТЕЗА ОТВЕТА:\n1. Объедини свои собственные знания с найденными ниже фактами, чтобы дать точный, связный ответ на русском языке.\n2. Если в источниках есть актуальные цифры, даты или свежие события — опирайся на них.\n3. Если найденные результаты оказались нерелевантными вопросу пользователя — проигнорируй их и ответь на основе своих проверенных знаний, не упоминая неудачный поиск."
         ]
 
         var usedChars = blocks.joined(separator: "\n").count
