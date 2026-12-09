@@ -225,7 +225,7 @@ enum WebSearchService {
 
     private static func fetchWikidataKnowledgeCard(entityQuery: String, lang: String) async -> WebSearchSnippet? {
         guard let encoded = entityQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let searchURL = URL(string: "[https://www.wikidata.org/w/api.php?action=wbsearchentities&search=](https://www.wikidata.org/w/api.php?action=wbsearchentities&search=)\(encoded)&language=\(lang)&uselang=\(lang)&limit=1&format=json") else {
+              let searchURL = URL(string: "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=\(encoded)&language=\(lang)&uselang=\(lang)&limit=1&format=json") else {
             return nil
         }
 
@@ -245,7 +245,7 @@ enum WebSearchService {
             let label = (first["label"] as? String) ?? entityQuery
             let description = (first["description"] as? String) ?? ""
 
-            guard let entityURL = URL(string: "[https://www.wikidata.org/w/api.php?action=wbgetentities&ids=](https://www.wikidata.org/w/api.php?action=wbgetentities&ids=)\(qid)&props=claims|descriptions&languages=\(lang)&format=json") else {
+            guard let entityURL = URL(string: "https://www.wikidata.org/w/api.php?action=wbgetentities&ids=\(qid)&props=claims|descriptions&languages=\(lang)&format=json") else {
                 return nil
             }
 
@@ -287,7 +287,7 @@ enum WebSearchService {
             return WebSearchSnippet(
                 title: "\(label) (Wikidata)",
                 snippet: facts.joined(separator: ". "),
-                url: "[https://www.wikidata.org/wiki/](https://www.wikidata.org/wiki/)\(qid)",
+                url: "https://www.wikidata.org/wiki/\(qid)",
                 source: "Wikidata",
                 relevanceScore: 0.92
             )
@@ -370,7 +370,7 @@ enum WebSearchService {
 
     private static func searchDuckDuckGoWeb(query: String, limit: Int) async -> [WebSearchSnippet] {
         guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "[https://api.duckduckgo.com/?q=](https://api.duckduckgo.com/?q=)\(encoded)&format=json&no_html=1&skip_disambig=1") else {
+              let url = URL(string: "https://api.duckduckgo.com/?q=\(encoded)&format=json&no_html=1&skip_disambig=1") else {
             return []
         }
 
