@@ -589,8 +589,6 @@ struct InferenceDiagnosticRecord: Identifiable, Codable {
     let chatName: String
     let modelName: String
     let contextLength: Int32
-    let batchSize: Int32
-    let kvCacheType: String
     let temperature: Float
     let minP: Float
     let topP: Float
@@ -614,13 +612,16 @@ final class InferenceDiagnosticsManager: ObservableObject {
     @Published private(set) var records: [InferenceDiagnosticRecord] = []
     @Published var autoSaveToDocuments: Bool = true
 
+    /// Псевдоним для совместимости с `AdditionalSettingsView`.
+    var sessions: [InferenceDiagnosticRecord] {
+        records
+    }
+
     private let lock = NSLock()
     private var activeStartTime: Date?
     private var activeChatName: String = ""
     private var activeModelName: String = ""
     private var activeContextLen: Int32 = 0
-    private var activeBatchSize: Int32 = 0
-    private var activeKvType: String = "Q8_0"
     private var activeTemp: Float = 0.0
     private var activeMinP: Float = 0.0
     private var activeTopP: Float = 0.0
@@ -650,8 +651,6 @@ final class InferenceDiagnosticsManager: ObservableObject {
         activeChatName = chatName
         activeModelName = modelName
         activeContextLen = contextParams.context
-        activeBatchSize = contextParams.n_batch
-        activeKvType = contextParams.kv_cache_type
         activeTemp = sampleParams.temp
         activeMinP = sampleParams.min_p
         activeTopP = sampleParams.top_p
@@ -706,8 +705,6 @@ final class InferenceDiagnosticsManager: ObservableObject {
             chatName: activeChatName,
             modelName: activeModelName,
             contextLength: activeContextLen,
-            batchSize: activeBatchSize,
-            kvCacheType: activeKvType,
             temperature: activeTemp,
             minP: activeMinP,
             topP: activeTopP,
@@ -752,6 +749,11 @@ final class InferenceDiagnosticsManager: ObservableObject {
             return "[]"
         }
         return str
+    }
+
+    /// Экспортирует отчёт диагностики в файл в `Documents` и возвращает его URL.
+    func exportReportFileURL() -> URL? {
+        return persistJSONToDocuments()
     }
 
     @discardableResult
