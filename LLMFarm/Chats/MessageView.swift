@@ -45,17 +45,66 @@ struct MessageView: View {
         var sender: Message.Sender
         @State var showRag = false
 
+        /// Нормализует нестандартные или неполные Markdown-конструкции от LLM, чтобы MarkdownUI корректно рендерил заголовки и жирный текст без сырых `**` и `###`.
+        private func normalizeMarkdownForDisplay(_ raw: String) -> String {
+            var lines = raw.components(separatedBy: "\n")
+            var inCodeBlock = false
+
+            for i in 0..<lines.count {
+                let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("```") {
+                    inCodeBlock.toggle()
+                    continue
+                }
+                if inCodeBlock { continue }
+
+                // Исправляем заголовки без пробела после решёток (например, "###Заголовок" -> "### Заголовок")
+                lines[i] = lines[i].replacingOccurrences(
+                    of: "^(\\s{0,3}#{1,6})([^#\\s])",
+                    with: "$1 $2",
+                    options: .regularExpression
+                )
+
+                // Исправляем пробелы внутри парных звёздочек ("** текст **" -> "**текст**")
+                lines[i] = lines[i].replacingOccurrences(
+                    of: "\\*\\*\\s+([^*]+?)\\s+\\*\\*",
+                    with: "**$1**",
+                    options: .regularExpression
+                )
+            }
+
+            var result = lines.joined(separator: "\n")
+            // Если после завершения ответа осталась висящая непарная пара "**", убираем её, чтобы она не торчала сырым символом
+            let boldTokenCount = result.components(separatedBy: "**").count - 1
+            if boldTokenCount % 2 != 0, let lastRange = result.range(of: "**", options: .backwards) {
+                result.removeSubrange(lastRange)
+            }
+            return result
+        }
+
+        /// Очищает текст от сырых Markdown-разметок (`**`, `###`, `` ` ``) для режима «Обычный текст» (`None`) и живого стриминга.
+        private func stripRawMarkdownMarkers(_ raw: String) -> String {
+            var text = raw
+            text = text.replacingOccurrences(of: "(?m)^\\s{0,3}#{1,6}\\s*", with: "", options: .regularExpression)
+            text = text.replacingOccurrences(of: "\\*\\*([^*]+)\\*\\*", with: "$1", options: .regularExpression)
+            text = text.replacingOccurrences(of: "__([^_]+)__", with: "$1", options: .regularExpression)
+            text = text.replacingOccurrences(of: "**", with: "")
+            return text
+        }
+
         @ViewBuilder
         private func styledMarkdownView(_ text: String) -> some View {
+            let normalized = normalizeMarkdownForDisplay(text)
             switch chatStyle {
-            case "DocC":
-                Markdown(text).markdownTheme(.docC).textSelection(.enabled)
+            case "None":
+                Text(verbatim: stripRawMarkdownMarkers(normalized)).textSelection(.enabled)
             case "Basic":
-                Markdown(text).markdownTheme(.basic).textSelection(.enabled)
+                Markdown(normalized).markdownTheme(.basic).textSelection(.enabled)
             case "GitHub":
-                Markdown(text).markdownTheme(.gitHub).textSelection(.enabled)
+                Markdown(normalized).markdownTheme(.gitHub).textSelection(.enabled)
             default:
-                Text(verbatim: text).textSelection(.enabled)
+                // По умолчанию (включая "DocC" и пустое значение) всегда рендерим красивый Markdown
+                Markdown(normalized).markdownTheme(.docC).textSelection(.enabled)
             }
         }
 
@@ -116,9 +165,8 @@ struct MessageView: View {
             case .predicting:
                 VStack(alignment: .leading, spacing: 6) {
                     if !message.text.isEmpty {
-                        // Во время стриминга используем стабильный нативный Text без пересборки MarkdownUI-дерева,
-                        // чтобы исключить дрожание строк от незакрытых тегов (** или списков).
-                        Text(verbatim: message.text)
+                        // Во время стриминга убираем сырые символы ** и ###, чтобы текст выглядел аккуратно ещё до финального рендера MarkdownUI
+                        Text(verbatim: stripRawMarkdownMarkers(message.text))
                             .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
