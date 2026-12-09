@@ -560,15 +560,18 @@ final class AIChatModel: ObservableObject {
         )
 
         let imgPath: String? = (attachment_type == "img") ? attachment : nil
+        var completionResult = ""
 
         do {
-            let result: String = try await chatObj.conversation(
+            try await chatObj.conversation(
                 groundedPrompt,
                 { str, time in
                     _ = self.process_predicted_str(str, time, &assistantMsg)
                 },
                 nil,
-                nil,
+                { finalStr in
+                    completionResult = finalStr
+                },
                 system_prompt: finalSystemPrompt,
                 img_path: imgPath
             )
@@ -577,7 +580,7 @@ final class AIChatModel: ObservableObject {
                 let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
                 self.total_sec = max(elapsed, 0.001)
                 let baseText = assistantMsg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? result
+                    ? completionResult
                     : assistantMsg.text
                 var finalAnswer = self.sanitizeAssistantResponse(baseText)
                 if !finalAnswer.isEmpty && !sourcesFooter.isEmpty {
