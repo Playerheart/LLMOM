@@ -589,61 +589,52 @@ final class AIChatModel: ObservableObject {
         let imgPath: String? = (attachment_type == "img") ? attachment : nil
         var completionResult = ""
 
-        do {
-            try await chatObj.conversation(
-                groundedPrompt,
-                { str, time in
-                    _ = self.process_predicted_str(str, time, &assistantMsg)
-                },
-                nil,
-                { finalStr in
-                    completionResult = finalStr
-                },
-                system_prompt: finalSystemPrompt,
-                img_path: imgPath
-            )
+        chatObj.conversation(
+            groundedPrompt,
+            { str, time in
+                _ = self.process_predicted_str(str, time, &assistantMsg)
+            },
+            nil,
+            { finalStr in
+                completionResult = finalStr
+            },
+            system_prompt: finalSystemPrompt,
+            img_path: imgPath
+        )
 
-            if !chatObj.flagExit && self.predicting {
-                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
-                self.total_sec = max(elapsed, 0.001)
-                let baseText = assistantMsg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? completionResult
-                    : assistantMsg.text
-                var finalAnswer = self.sanitizeAssistantResponse(baseText)
-                if !finalAnswer.isEmpty && !sourcesFooter.isEmpty {
-                    finalAnswer += sourcesFooter
-                }
-
-                assistantMsg.text = finalAnswer
-                assistantMsg.state = .predicted(totalSecond: self.total_sec)
-                assistantMsg.tok_sec = Double(self.numberOfTokens) / self.total_sec
-                self.update_last_message(&assistantMsg, force: true)
-
-                if !finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: finalAnswer)
-                }
-                VoiceAssistantManager.shared.appendStreamingText(finalAnswer, messageID: assistantMsg.id, isFinal: true)
-
-                self.predicting = false
-                self.tok_sec = assistantMsg.tok_sec
-                self.numberOfTokens = 0
-                self.action_button_icon = "paperplane"
-                self.AI_typing = 0
-                self.resetThinkingState()
-                self.state = .completed
-                InferenceDiagnosticsManager.shared.finishSession(
-                    reason: "Completed",
-                    durationSec: self.total_sec
-                )
-                self.save_chat_history_and_state()
+        if !chatObj.flagExit && self.predicting {
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
+            self.total_sec = max(elapsed, 0.001)
+            let baseText = assistantMsg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? completionResult
+                : assistantMsg.text
+            var finalAnswer = self.sanitizeAssistantResponse(baseText)
+            if !finalAnswer.isEmpty && !sourcesFooter.isEmpty {
+                finalAnswer += sourcesFooter
             }
-        } catch {
-            var accumulated = assistantMsg.text
-            accumulated += "\n[Error: \(error.localizedDescription)]"
-            assistantMsg.text = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
-            assistantMsg.state = .error
+
+            assistantMsg.text = finalAnswer
+            assistantMsg.state = .predicted(totalSecond: self.total_sec)
+            assistantMsg.tok_sec = Double(self.numberOfTokens) / self.total_sec
             self.update_last_message(&assistantMsg, force: true)
-            self.stop_predict(is_error: true)
+
+            if !finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: finalAnswer)
+            }
+            VoiceAssistantManager.shared.appendStreamingText(finalAnswer, messageID: assistantMsg.id, isFinal: true)
+
+            self.predicting = false
+            self.tok_sec = assistantMsg.tok_sec
+            self.numberOfTokens = 0
+            self.action_button_icon = "paperplane"
+            self.AI_typing = 0
+            self.resetThinkingState()
+            self.state = .completed
+            InferenceDiagnosticsManager.shared.finishSession(
+                reason: "Completed",
+                durationSec: self.total_sec
+            )
+            self.save_chat_history_and_state()
         }
     }
 
