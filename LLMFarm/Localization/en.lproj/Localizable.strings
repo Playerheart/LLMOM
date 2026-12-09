@@ -26,7 +26,9 @@
 "chat.status.loadingModel" = "Loading model into memory…";
 "chat.status.ragIndexLoading" = "Loading RAG index…";
 "chat.status.ragSearch" = "Searching documents…";
+"chat.status.webSearch" = "Searching the web…";
 "chat.status.thinking" = "Thinking…";
+"chat.status.generating" = "Generating…";
 "chat.clear.title" = "Clear history?";
 "chat.clear.button.cancel" = "Cancel";
 "chat.clear.button.clear" = "Clear";
@@ -40,7 +42,22 @@
 "rag.banner.indexing" = "Indexing document…";
 "rag.banner.noFiles" = "No documents attached for RAG";
 "rag.banner.filesCount" = "Files (%d): %@";
+"rag.banner.activeFilesCount" = "Active (%d/%d): %@";
+"rag.banner.limitStatus" = "%d of %d files attached";
 "rag.banner.addFile" = "Add file";
+"rag.banner.maxFilesReached" = "Max 2 files";
+"rag.banner.deleteFile" = "Delete";
+"rag.banner.confirmYes" = "Yes";
+"rag.banner.confirmNo" = "No";
+"rag.banner.collapse" = "Collapse";
+"rag.banner.secondSlotHint" = "Slot 2: add a second file to compare revisions";
+"rag.info.title" = "Document Analysis Capabilities (RAG)";
+"rag.info.description" = "Up to 2 files can be attached per chat. With 1 file selected, deep clause and table analysis is used. With 2 files selected, word-level revision comparison (before/after) is enabled automatically.";
+"rag.info.currentDocs" = "Attached documents:";
+"rag.info.availableRam" = "Available device RAM:";
+"rag.info.ramOptimal" = "Available RAM is optimal for accurate analysis and comparison of contracts up to 30–50 pages.";
+"rag.info.ramLow" = "Low free RAM: working with 1 document up to 10–15 pages and 4096 context length is recommended.";
+"rag.info.docsLarge" = "Large document size: ask specific questions mentioning clause numbers or figures for highest accuracy.";
 
 /* --- Voice Assistant & TTS --- */
 "voice.error.permissionDenied" = "Speech recognition permission denied. Enable it in iOS Settings.";
@@ -71,7 +88,7 @@
 "chatSettings.section.basic" = "Basic Settings";
 "chatSettings.section.model" = "Model";
 "chatSettings.section.prediction" = "Prediction Settings";
-"chatSettings.section.sampling" = "Sampling Settings";
+"chatSettings.section.sampling": "Sampling Settings";
 "chatSettings.section.other" = "Other Settings";
 "chatSettings.section.appManage" = "App & Models";
 "chatSettings.autoSummary.title" = "Automatic Configuration";
@@ -279,7 +296,7 @@
 "models.empty.addModel" = "Add model";
 "downloadModels.title" = "Download models";
 "modelDownloadItem.undefined" = "Undefined";
-"modelDownloadItem.quantization" = "Quantization";
+"modelDownloadItem.quantization": "Quantization";
 "about.section.about" = "About";
 "about.credits" = "LLMFarm v%@\nAuthor: Artem Savkin\nContinued by: Ilnar Nabiullin\n2024–2026";
 "about.section.help" = "Help";
