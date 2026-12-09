@@ -493,7 +493,7 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "sampling.topK": "Top-K:",
         "sampling.topK.desc": "Keeps only the top K most likely tokens. 20–30 filters out low-probability noise.",
         "sampling.topP": "Top-P:",
-        "sampling.topP.desc": "Nucleus sampling threshold. 0.85 selects only the most reliable continuations.";
+        "sampling.topP.desc": "Nucleus sampling threshold. 0.85 selects only the most reliable continuations.",
         "sampling.minP": "Min-P:",
         "sampling.minP.desc": "Discards tokens below a fraction of the top token probability. 0.08 prevents incoherent output.",
         "sampling.mirostatEta": "Mirostat Eta:",
