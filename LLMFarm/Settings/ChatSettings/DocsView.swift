@@ -74,7 +74,7 @@ struct DocsView: View {
         docsPreviews = getFileListByExts(dir: dir, exts: targetExts) ?? []
         let fname = fileToDelete.first?["file_name"]
         Task {
-            await removeFileFromIndex(fileName: fname, ragURL: ragUrl)
+            _ = await removeFileFromIndex(fileName: fname, ragURL: ragUrl)
             aiChatModel.ragIndexLoaded = false
             await aiChatModel.refreshRAGDocumentsState()
         }
@@ -86,7 +86,7 @@ struct DocsView: View {
         let fname = elem["file_name"]
         docsPreviews = getFileListByExts(dir: dir, exts: targetExts) ?? []
         Task {
-            await removeFileFromIndex(fileName: fname, ragURL: ragUrl)
+            _ = await removeFileFromIndex(fileName: fname, ragURL: ragUrl)
             aiChatModel.ragIndexLoaded = false
             await aiChatModel.refreshRAGDocumentsState()
         }
