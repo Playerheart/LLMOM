@@ -95,6 +95,9 @@ final class AIChatModel: ObservableObject {
     private static let defaultAssistantSystemPrompt =
         "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, без лишней воды. Опирайся на проверенные факты и справочные материалы, не выдумывая сомнительные биографии или теории."
 
+    private static let deepThoughtSTEMSystemPrompt =
+        "Ты Deep Thought — научный и инженерный ИИ-ассистент (математика, физика, химия, биология, программирование). Проводи строгие пошаговые рассуждения внутри <think>...</think>, проверяй формулы и расчёты, а итоговый ответ формулируй чётко, структурированно и на языке пользователя."
+
     private static let agenticSearchSystemInstruction = """
     [ДОСТУП К ПОИСКУ В ИНТЕРНЕТЕ]
     1. Сначала проверь свои собственные знания. Если ты точно знаешь ответ (наука, технологии, история, кулинария, программирование, общие факты) — отвечай сразу сам, полно и точно, НЕ вызывая поиск.
@@ -187,6 +190,11 @@ final class AIChatModel: ObservableObject {
         return false
     }
 
+    private func isDeepThoughtQwen35Model(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("deepthought") || (lower.contains("qwen3.5") && lower.contains("stem"))
+    }
+
     private func after_model_load(
         _ load_result: String,
         in_text: String,
@@ -204,8 +212,11 @@ final class AIChatModel: ObservableObject {
         self.finish_load()
         var system_prompt: String? = nil
         if chatModel.nPast == 0 {
+            let fallbackSystem = isDeepThoughtQwen35Model(self.model_name)
+                ? Self.deepThoughtSTEMSystemPrompt
+                : Self.defaultAssistantSystemPrompt
             let effectiveSystemPrompt = chatModel.contextParams.system_prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? Self.defaultAssistantSystemPrompt
+                ? fallbackSystem
                 : chatModel.contextParams.system_prompt
             system_prompt = effectiveSystemPrompt + "\n"
         }
@@ -262,10 +273,61 @@ final class AIChatModel: ObservableObject {
         }
     }
 
+    /// Автоматически применяет рекомендуемые параметры сэмплирования, контекста и ChatML-шаблона
+    /// для семейства Qwen3.5 / DeepThought-STEM (thinking mode: temp 0.65, top_p 0.95, top_k 20, min_p 0.0, ctx >= 8192).
+    private func applyRecommendedModelPresetsIfNeeded(
+        _ chat_config: inout Dictionary<String, AnyObject>,
+        modelFileName: String
+    ) {
+        let lowerModel = modelFileName.lowercased()
+        let isDeepThought = lowerModel.contains("deepthought")
+        let isQwen35 = lowerModel.contains("qwen3.5") || lowerModel.contains("qwen3_5")
+
+        guard isDeepThought || isQwen35 else { return }
+
+        // Оптимальные параметры сэмплирования по спецификации Qwen3.5 + DeepThought-STEM (thinking/reasoning)
+        chat_config["temp"] = 0.65 as AnyObject
+        chat_config["top_p"] = 0.95 as AnyObject
+        chat_config["top_k"] = 20 as AnyObject
+        chat_config["min_p"] = 0.0 as AnyObject
+        chat_config["repeat_penalty"] = 1.05 as AnyObject
+        chat_config["repeat_last_n"] = 64 as AnyObject
+
+        // Развёрнутый контекст для цепочек рассуждений <think>...</think> (учитывая доступную ОЗУ устройства)
+        let currentCtx = (chat_config["context"] as? NSNumber)?.int32Value ?? 4096
+        let availRAM = MemoryMonitor.availableMemoryMB()
+        let recommendedCtx: Int32 = availRAM >= 3200 ? 8192 : 6144
+        if currentCtx < recommendedCtx {
+            chat_config["context"] = NSNumber(value: recommendedCtx)
+        }
+
+        // Ускорение KV-кэша и Metal
+        chat_config["flash_attn"] = true as AnyObject
+        chat_config["use_metal"] = true as AnyObject
+        if (chat_config["kv_cache_type"] as? String ?? "").isEmpty {
+            chat_config["kv_cache_type"] = "Q8_0" as AnyObject
+        }
+
+        // ChatML шаблон Qwen3.5 с поддержкой <think>
+        let currentFmt = ((chat_config["prompt_format"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentFmt.isEmpty || currentFmt == "{{prompt}}" {
+            chat_config["prompt_format"] = "<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n" as AnyObject
+        }
+        chat_config["reverse_prompt"] = "<|im_end|>" as AnyObject
+        chat_config["skip_tokens"] = "<|im_start|>" as AnyObject
+        chat_config["parse_special_tokens"] = true as AnyObject
+        chat_config["add_bos_token"] = false as AnyObject
+        chat_config["add_eos_token"] = false as AnyObject
+    }
+
     private func sanitizeChatConfig(_ chat_config: inout Dictionary<String, AnyObject>) {
         #if os(iOS)
         chat_config["mlock"] = false as AnyObject
         #endif
+
+        if let modelFile = chat_config["model"] as? String, !modelFile.isEmpty {
+            applyRecommendedModelPresetsIfNeeded(&chat_config, modelFileName: modelFile)
+        }
 
         // При авто-выборе потоков (0) назначаем строго количество производительных P-ядер,
         // чтобы энергоэффективные E-ядра не тормозили барьеры синхронизации ggml на фазе decode.
@@ -865,9 +927,13 @@ final class AIChatModel: ObservableObject {
         // Если веб-поиск включён, но вопрос из общих знаний — даём модели сначала ответить самой и при необходимости вызвать [SEARCH: ...]
         let allowAgenticSearchProbe = useWebSearch && !isImmediateWebSearch && !useRag
 
+        let fallbackSystem = isDeepThoughtQwen35Model(self.model_name)
+            ? Self.deepThoughtSTEMSystemPrompt
+            : Self.defaultAssistantSystemPrompt
+
         var effectiveRawSystemPrompt = system_prompt
         if allowAgenticSearchProbe {
-            let baseSys = (system_prompt ?? Self.defaultAssistantSystemPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseSys = (system_prompt ?? fallbackSystem).trimmingCharacters(in: .whitespacesAndNewlines)
             effectiveRawSystemPrompt = baseSys + "\n\n" + Self.agenticSearchSystemInstruction
         }
 
