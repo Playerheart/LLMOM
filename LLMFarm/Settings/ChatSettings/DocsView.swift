@@ -25,6 +25,8 @@ struct indexUpdatePopoverContent: View {
 
 struct DocsView: View {
 
+    @EnvironmentObject var aiChatModel: AIChatModel
+
     public var dir: String
     @State var searchText: String = ""
     @State var docsPreviews: [Dictionary<String, String>]
@@ -62,6 +64,10 @@ struct DocsView: View {
         self._chunkMethod = chunkMethod
     }
 
+    private var canAddMoreFiles: Bool {
+        docsPreviews.count < maxRagFilesPerChat
+    }
+
     func delete(at offsets: IndexSet) {
         let fileToDelete = offsets.map { self.docsPreviews[$0] }
         _ = removeFile(fileToDelete, dest: dir)
@@ -69,6 +75,8 @@ struct DocsView: View {
         let fname = fileToDelete.first?["file_name"]
         Task {
             await removeFileFromIndex(fileName: fname, ragURL: ragUrl)
+            aiChatModel.ragIndexLoaded = false
+            await aiChatModel.refreshRAGDocumentsState()
         }
     }
 
@@ -79,6 +87,8 @@ struct DocsView: View {
         docsPreviews = getFileListByExts(dir: dir, exts: targetExts) ?? []
         Task {
             await removeFileFromIndex(fileName: fname, ragURL: ragUrl)
+            aiChatModel.ragIndexLoaded = false
+            await aiChatModel.refreshRAGDocumentsState()
         }
     }
 
@@ -90,9 +100,13 @@ struct DocsView: View {
 
     private func handlePickedFiles(_ selectedFiles: [URL]) {
         guard !selectedFiles.isEmpty else { return }
+        let remainingSlots = max(0, maxRagFilesPerChat - docsPreviews.count)
+        guard remainingSlots > 0 else { return }
+
+        let allowedSelection = Array(selectedFiles.prefix(remainingSlots))
         Task {
             isIndexUpdatePopoverPresented = true
-            for selectedFile in selectedFiles {
+            for selectedFile in allowedSelection {
                 importStatus = String(
                     format: NSLocalizedString("docs.import.copying", comment: ""),
                     selectedFile.lastPathComponent
@@ -123,6 +137,8 @@ struct DocsView: View {
                     localSandboxURL.lastPathComponent
                 )
             }
+            aiChatModel.ragIndexLoaded = false
+            await aiChatModel.refreshRAGDocumentsState()
             isIndexUpdatePopoverPresented = false
         }
     }
@@ -143,7 +159,7 @@ struct DocsView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundColor(.primary)
                                 .multilineTextAlignment(.center)
-                            Text("PDF, TXT, MD, LOG, JSON, Swift")
+                            Text("PDF, TXT, MD, LOG, JSON, Swift (\(maxRagFilesPerChat) max)")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -154,18 +170,25 @@ struct DocsView: View {
                     Spacer()
                 } else {
                     HStack {
+                        Text(String(format: NSLocalizedString("rag.banner.limitStatus", comment: ""), docsPreviews.count, maxRagFilesPerChat))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                         Spacer()
                         Button {
                             isImporting = true
                         } label: {
-                            Label("rag.banner.addFile", systemImage: addButtonIcon)
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color.accentColor.opacity(0.14))
-                                .cornerRadius(8)
+                            Label(
+                                canAddMoreFiles ? "rag.banner.addFile" : "rag.banner.maxFilesReached",
+                                systemImage: canAddMoreFiles ? addButtonIcon : "checkmark.circle"
+                            )
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.accentColor.opacity(canAddMoreFiles ? 0.14 : 0.08))
+                            .cornerRadius(8)
                         }
                         .buttonStyle(.plain)
+                        .disabled(!canAddMoreFiles)
                     }
 
                     List(selection: $docSelection) {
@@ -203,6 +226,7 @@ struct DocsView: View {
 #if os(iOS)
             .sheet(isPresented: $isImporting) {
                 RAGDocumentPickerView(
+                    allowsMultipleSelection: (maxRagFilesPerChat - docsPreviews.count) > 1,
                     onPickURLs: { urls in
                         isImporting = false
                         handlePickedFiles(urls)
@@ -217,7 +241,7 @@ struct DocsView: View {
             .fileImporter(
                 isPresented: $isImporting,
                 allowedContentTypes: ragAllowedContentTypes,
-                allowsMultipleSelection: true
+                allowsMultipleSelection: (maxRagFilesPerChat - docsPreviews.count) > 1
             ) { result in
                 if case .success(let urls) = result {
                     handlePickedFiles(urls)
