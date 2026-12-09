@@ -103,7 +103,6 @@ public func setRAGDocumentSelected(fileName: String, isSelected: Bool, ragURL: U
     if !isSelected {
         let otherSelectedCount = manifest.documents.enumerated().filter { $0.offset != targetIdx && $0.element.isSelected }.count
         if otherSelectedCount == 0 {
-            // Не позволяем снять последнюю галочку, чтобы поиск не оставался пустым
             return manifest.documents
         }
     }
@@ -149,6 +148,44 @@ public func syncRAGManifestWithDocs(docsRelDir: String, ragURL: URL) async -> [R
         saveRAGManifest(manifest, ragURL: ragURL)
     }
     return manifest.documents
+}
+
+/// Гарантирует, что все документы из манифеста действительно присутствуют в `similarityIndex` (решает проблему пустого поиска при уже лежащем на диске файле).
+public func ensureDocumentsIndexed(ragURL: URL, chunkSize: Int = 850, chunkOverlap: Int = 160) async {
+    let manifest = loadRAGManifest(ragURL: ragURL)
+    guard !manifest.documents.isEmpty else { return }
+
+    if similarityIndex == nil {
+        await loadExistingIndex(url: ragURL, name: "RAG_index")
+    }
+    if similarityIndex == nil {
+        similarityIndex = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
+    }
+    guard let index = similarityIndex else { return }
+
+    let indexedSources = Set(index.indexItems.compactMap { $0.metadata["source"] })
+    var didAddAny = false
+
+    for record in manifest.documents where !indexedSources.contains(record.fileName) {
+        let builtChunks = buildSmartChunksForDocument(
+            record: record,
+            chunkSize: max(chunkSize, defaultSmartChunkSize),
+            chunkOverlap: max(chunkOverlap, defaultSmartChunkOverlap)
+        )
+        if !builtChunks.isEmpty {
+            await index.addItems(
+                ids: builtChunks.map { $0.id },
+                texts: builtChunks.map { $0.text },
+                metadata: builtChunks.map { $0.metadata }
+            )
+            didAddAny = true
+        }
+    }
+
+    if didAddAny {
+        similarityIndex = index
+        saveIndex(url: ragURL, name: "RAG_index")
+    }
 }
 
 // MARK: - Безопасное копирование файла
@@ -247,7 +284,6 @@ private func extractPagesFromDocument(at fileURL: URL) -> [ParsedPageContent] {
 }
 
 private func normalizeAndCleanPages(_ rawPages: [(Int, String)]) -> [ParsedPageContent] {
-    // Находим повторяющиеся строки-шапки/подвалы реквизитов, встречающиеся на 3+ страницах
     var lineFrequency: [String: Int] = [:]
     for (_, text) in rawPages {
         let uniqueLines = Set(
@@ -275,7 +311,6 @@ private func normalizeAndCleanPages(_ rawPages: [(Int, String)]) -> [ParsedPageC
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
 
-            // Пропускаем повторяющиеся реквизиты после первого вхождения
             if pageNum > 6 && repeatedBoilerplate.contains(line) {
                 continue
             }
@@ -285,7 +320,6 @@ private func normalizeAndCleanPages(_ rawPages: [(Int, String)]) -> [ParsedPageC
                 activeTableHeaders = []
             }
 
-            // Обработка табличных строк вида `| кол1 | кол2 |`
             if line.contains("|") {
                 let cells = line
                     .split(separator: "|", omittingEmptySubsequences: false)
@@ -415,12 +449,10 @@ private func buildDocumentRecord(from fileURL: URL, isSelected: Bool) -> RAGDocu
     )
 }
 
-/// Строит компактный структурный «Паспорт документа» (~1 100 символов), чтобы модель всегда видела картину всего файла.
 private func generateDocumentPassport(fileName: String, pages: [ParsedPageContent], fullText: String) -> String {
     var lines: [String] = []
     lines.append("ПАСПОРТ ДОКУМЕНТА «\(fileName)» (Всего страниц: \(pages.count), объём: \(fullText.count) знаков):")
 
-    // 1. Первые вводные строки документа (шапка, стороны, номер, дата)
     if let firstPage = pages.first {
         let headerSnippet = firstPage.cleanedText
             .components(separatedBy: .newlines)
@@ -429,13 +461,11 @@ private func generateDocumentPassport(fileName: String, pages: [ParsedPageConten
         lines.append("• Реквизиты/Вводная часть: \(String(headerSnippet.prefix(340)))")
     }
 
-    // 2. Ключевые суммы, даты, ИИН/БИН и коды
     let numbersSummary = extractKeyEntitiesSummary(from: fullText)
     if !numbersSummary.isEmpty {
         lines.append("• Ключевые суммы, даты и идентификаторы: \(numbersSummary)")
     }
 
-    // 3. Постраничное оглавление разделов
     var pageMap: [String] = []
     for p in pages {
         let preview = p.cleanedText
@@ -676,9 +706,8 @@ public func hybridSearchDocuments(
     let activeFileNames = Set(activeDocs.map { $0.fileName })
     guard !activeFileNames.isEmpty else { return [] }
 
-    if similarityIndex == nil {
-        await loadExistingIndex(url: ragURL, name: "RAG_index")
-    }
+    await ensureDocumentsIndexed(ragURL: ragURL)
+
     guard let index = similarityIndex else { return [] }
 
     let candidateItems = index.indexItems.filter { item in
@@ -689,14 +718,12 @@ public func hybridSearchDocuments(
     }
     guard !candidateItems.isEmpty else { return [] }
 
-    // 1. Векторные оценки (если индекс вернул результаты)
     let rawVectorResults = await index.search(query, top: max(top * 4, 16), metric: distanceMetric)
     var vectorScoresById: [String: Float] = [:]
     for res in rawVectorResults {
         vectorScoresById[res.id] = max(0, res.score)
     }
 
-    // 2. Лексические оценки по русским леммам и точным цифрам/кодам
     let queryLemmas = extractRussianLemmas(from: query)
     let queryNumbers = extractExactNumbers(from: query)
 
@@ -731,7 +758,6 @@ public func hybridSearchDocuments(
 
     let sorted = scoredHits.sorted { $0.score > $1.score }
 
-    // 3. Multi-Doc Quota: если выбраны 2 файла, гарантируем минимум 2 лучших фрагмента из каждого файла
     if activeFileNames.count >= 2 {
         var balanced: [RAGHybridSearchHit] = []
         let perDocQuota = max(2, top / activeFileNames.count)
@@ -748,7 +774,7 @@ public func hybridSearchDocuments(
         return balanced
     }
 
-    return Array(sorted.prefix(max(top, 5)))
+    return Array(sorted.prefix(max(top, 6)))
 }
 
 private func extractRussianLemmas(from text: String) -> Set<String> {
@@ -798,7 +824,6 @@ public func isComparisonQuery(_ query: String) -> Bool {
     return triggers.contains { lower.contains($0) }
 }
 
-/// Строит компактный отчёт о различиях с подсветкой «игры слов» (`[-было-] / [+стало+]`) между двумя активными файлами.
 public func buildActiveDocumentsDiffReport(ragURL: URL, maxChars: Int = 2600) -> String {
     let manifest = loadRAGManifest(ragURL: ragURL)
     let activeDocs = manifest.documents.filter { $0.isSelected }
@@ -808,9 +833,6 @@ public func buildActiveDocumentsDiffReport(ragURL: URL, maxChars: Int = 2600) ->
     let docB = activeDocs[1]
 
     var diffBlocks: [String] = []
-    let maxCount = max(docA.clauses.count, docB.clauses.count)
-
-    // Сопоставляем пункты по clauseId или позиции
     var matchedBIndices = Set<Int>()
 
     for clauseA in docA.clauses {
@@ -824,7 +846,6 @@ public func buildActiveDocumentsDiffReport(ragURL: URL, maxChars: Int = 2600) ->
                 diffBlocks.append("• [Пункт \(clauseA.clauseId) | Стр. \(clauseA.page) -> Стр. \(clauseB.page) — ИЗМЕНЁН]:\n  \(wordDiff)")
             }
         } else {
-            // Ищем наиболее похожий пункт в docB
             if let bestMatch = findBestMatchingClause(for: clauseA, in: docB.clauses, excluding: matchedBIndices) {
                 matchedBIndices.insert(bestMatch.index)
                 let clauseB = docB.clauses[bestMatch.index]
@@ -842,7 +863,6 @@ public func buildActiveDocumentsDiffReport(ragURL: URL, maxChars: Int = 2600) ->
         diffBlocks.append("• [Пункт \(clauseB.clauseId) | Стр. \(clauseB.page) — ДОБАВЛЕН в «\(docB.fileName)»]:\n  [+ \(String(clauseB.text.prefix(260))) +]")
     }
 
-    _ = maxCount
     if diffBlocks.isEmpty {
         return "[СРАВНЕНИЕ ДОКУМЕНТОВ: «\(docA.fileName)» и «\(docB.fileName)»]\nТексты обоих документов полностью идентичны, различий не обнаружено."
     }
@@ -895,7 +915,6 @@ private func findBestMatchingClause(
     return nil
 }
 
-/// Подсвечивает отличия на уровне слов с помощью стандартного Swift `CollectionDifference`.
 private func highlightWordLevelDiff(oldText: String, newText: String) -> String {
     let oldTokens = oldText.split(separator: " ").map(String.init)
     let newTokens = newText.split(separator: " ").map(String.init)
