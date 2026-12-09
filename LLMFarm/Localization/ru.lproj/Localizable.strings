@@ -1,10 +1,4 @@
-/* =========================================================
-   LLMFarm — Русская локализация
-   ========================================================= */
-
 "common.done" = "Готово";
-
-/* --- Загрузка моделей --- */
 "download.status.unknown" = "Неизвестный статус";
 "download.qwen3.title" = "Qwen3 — поддержка модели";
 "download.qwen3.message" = "Для корректной работы рекомендуется 4 ГБ и более свободной памяти.\n\nПродолжить загрузку?";
@@ -18,8 +12,6 @@
 "download.error.button.ok" = "ОК";
 "download.error.invalidURL" = "Некорректная ссылка: %@";
 "download.error.corrupted" = "Файл повреждён (размер %lld Б). Ответ сервера: %@";
-
-/* --- Чат --- */
 "chat.defaultTitle" = "Новый чат";
 "chat.input.placeholder" = "Введите сообщение...";
 "chat.input.defaultPlaceholder" = "Сообщение";
@@ -37,8 +29,6 @@
 "chat.webSearch.toggle" = "Поиск в сети (Web)";
 "chat.webSearch.active" = "Поиск в интернете включён";
 "chat.attach.image" = "Прикрепить фото";
-
-/* --- Выноска RAG в чате --- */
 "rag.banner.indexing" = "Индексация файла…";
 "rag.banner.noFiles" = "Нет прикреплённых файлов для RAG";
 "rag.banner.filesCount" = "Файлов (%d): %@";
@@ -58,8 +48,6 @@
 "rag.info.ramOptimal" = "Оперативной памяти достаточно для точного анализа и сравнения договоров объёмом до 30–50 страниц.";
 "rag.info.ramLow" = "Мало свободной ОЗУ: рекомендуется работать с 1 документом до 10–15 страниц и контекстом 4096 токенов.";
 "rag.info.docsLarge" = "Большой объём текста: для максимальной точности используйте поиск по конкретным пунктам и цифрам.";
-
-/* --- Голосовой помощник и TTS --- */
 "voice.error.permissionDenied" = "Нет разрешения на распознавание речи. Включите его в Настройках iOS.";
 "voice.error.micDenied" = "Нет доступа к микрофону. Разрешите доступ в Настройках iOS.";
 "voice.error.unavailable" = "Распознавание речи временно недоступно на этом устройстве.";
@@ -75,16 +63,12 @@
 "voice.preset.male" = "Дмитрий (мужской)";
 "voice.autoStream.toggle" = "Озвучивать сразу во время ответа";
 "voice.autoStream.desc" = "Автоматически зачитывает предложения вслух по мере генерации ответа, не дожидаясь окончания всего текста.";
-
-/* --- Список чатов --- */
 "chat.list.title" = "Чаты";
 "chat.list.duplicate" = "Дублировать чат";
 "chat.list.remove" = "Удалить чат";
 "chat.list.startNew" = "Новый чат";
 "chat.list.settings" = "Настройки";
 "chat.list.modelsAndDownloads" = "Модели и загрузки";
-
-/* --- Настройки чата --- */
 "chatSettings.section.basic" = "Основные";
 "chatSettings.section.model" = "Модель";
 "chatSettings.section.prediction" = "Параметры генерации";
@@ -97,14 +81,10 @@
 "chatSettings.advanced.open" = "Продвинутые настройки";
 "chatSettings.advanced.back" = "Назад к основным";
 "chatSettings.advanced.backShort" = "Назад";
-
-/* --- Режим рассуждений (<think>) --- */
 "chatSettings.thinking.section" = "Режим рассуждений";
 "chatSettings.thinking.toggle" = "Глубокое мышление (<think>)";
 "chatSettings.thinking.desc" = "Включает внутренний пошаговый анализ перед ответом у моделей Qwen3 и DeepSeek R1. Для быстрых ответов держите выключенным.";
 "chatSettings.thinking.slowWarning" = "Внимание: генерация ответа станет значительно медленнее, так как модель сначала прописывает цепочку рассуждений.";
-
-/* --- Иконки чата --- */
 "icon.name.chat" = "Диалог";
 "icon.name.processor" = "Процессор";
 "icon.name.ai" = "ИИ / Искры";
@@ -113,8 +93,6 @@
 "icon.name.brain" = "Интеллект";
 "icon.name.voice" = "Голос";
 "icon.name.idea" = "Идея";
-
-/* --- Заголовок настроек --- */
 "settingsHeader.cancel" = "Отмена";
 "settingsHeader.title.edit" = "Настройки чата";
 "settingsHeader.title.add" = "Новый чат";
@@ -122,21 +100,15 @@
 "settingsHeader.add" = "Создать";
 "settingsHeader.modelNotSelected.title" = "Сначала выберите файл модели.";
 "settingsHeader.modelNotSelected.ok" = "ОК";
-
-/* --- Вкладки продвинутых настроек --- */
 "chatSettings.tab.basic" = "Движок";
 "chatSettings.tab.prompt" = "Промпт";
 "chatSettings.tab.sampling" = "Сэмплы";
 "chatSettings.tab.rag" = "RAG";
 "chatSettings.tab.docs" = "Файлы";
 "chatSettings.tab.other" = "Прочее";
-
-/* --- Базовые настройки --- */
 "basicSettings.title.placeholder" = "Название чата...";
 "basicSettings.settingsTemplate" = "Шаблон настроек:";
 "basicSettings.autoPresetStatus" = "Определённый тип модели:";
-
-/* --- Выбор модели --- */
 "modelSettings.importFromFile" = "Импортировать из файла...";
 "modelSettings.downloadModels" = "Скачать модели...";
 "modelSettings.selectModel" = "Выбрать модель...";
@@ -147,8 +119,6 @@
 "modelSettings.scalePlaceholder" = "Вес..";
 "modelSettings.clipToggle" = "Зрение (CLIP)";
 "modelSettings.clipToggle.desc" = "Включает поддержку изображений для мультимодальных моделей (Qwen2.5-VL, Gemma 3). Требует выбора дополнительного mmproj-файла.";
-
-/* --- Пресеты числовых параметров --- */
 "preset.customManual" = "Задать вручную…";
 "preset.threads.auto" = "0 — Авто (рекомендуется)";
 "preset.threads.4" = "4 потока";
@@ -176,8 +146,6 @@
 "preset.rag.top.3" = "3 — Баланс скорости и точности";
 "preset.rag.top.5" = "5 — Подробный анализ";
 "preset.rag.top.8" = "8 — Глубокий поиск (медленнее)";
-
-/* --- Параметры генерации (Prediction) --- */
 "prediction.threads" = "Потоки CPU:";
 "prediction.threads.desc" = "Количество потоков процессора. Значение 0 автоматически использует только быстрые производительные ядра Apple Silicon.";
 "prediction.metal" = "Ускорение Metal GPU";
@@ -198,8 +166,6 @@
 "prediction.predictCount.desc" = "Максимальная длина одного ответа. 0 — без искусственного ограничения до заполнения контекста.";
 "prediction.kvCache" = "Точность KV-кэша:";
 "prediction.kvCache.desc" = "Сжатие памяти контекста. Q8_0 сохраняет качество F16, но экономит до 40% оперативной памяти.";
-
-/* --- Сэмплирование (Sampling) --- */
 "sampling.mode.temperature" = "Температура";
 "sampling.mode.greedy" = "Строгий (Greedy)";
 "sampling.mode.mirostat" = "Mirostat";
@@ -224,8 +190,6 @@
 "sampling.mirostatTau.desc" = "Целевая энтропия текста в режиме Mirostat. По умолчанию 5.0.";
 "sampling.grammar" = "Грамматика (GBNF):";
 "sampling.grammar.desc" = "Строгое ограничение формата ответа по правилам GBNF (например, только валидный JSON).";
-
-/* --- Промпт (Prompt) --- */
 "promptSettings.autoTemplate.title" = "Шаблон из метаданных GGUF";
 "promptSettings.autoTemplate.desc" = "Автоматически извлекает встроенный шаблон диалога из самого файла модели GGUF.";
 "promptSettings.autoTemplate.toggle" = "Автоопределение шаблона GGUF";
@@ -242,8 +206,6 @@
 "promptSettings.bos.desc" = "Добавлять токен начала последовательности в начало запроса.";
 "promptSettings.eos" = "Добавлять EOS-токен";
 "promptSettings.eos.desc" = "Добавлять токен конца последовательности в конец запроса.";
-
-/* --- Дополнительные настройки --- */
 "additional.saveAsTemplate" = "Сохранить как шаблон:";
 "additional.saveAsTemplate.desc" = "Сохраняет текущую конфигурацию в список пользовательских шаблонов.";
 "additional.newTemplatePlaceholder" = "Название шаблона...";
@@ -255,8 +217,6 @@
 "additional.chatStyle.docc" = "DocC";
 "additional.chatStyle.basic" = "Базовый Markdown";
 "additional.chatStyle.github" = "GitHub";
-
-/* --- RAG --- */
 "rag.section.settings" = "Настройки поиска по документам (RAG)";
 "rag.chunkSize" = "Размер фрагмента:";
 "rag.chunkSize.desc" = "Длина одного кусочка текста при нарезке файла. Меньше (128–256) — точнее поиск строк и логов; больше (512–1024) — шире контекст абзаца, но медленнее ответ.";
@@ -277,16 +237,12 @@
 "rag.debug.searchPlaceholder" = "Поисковый запрос";
 "rag.debug.loaded" = "Загружено";
 "rag.debug.sec" = "сек";
-
-/* --- Документы RAG --- */
 "docs.section.title" = "Документы и логи для RAG";
 "docs.contextMenu.delete" = "Удалить";
 "docs.empty.addFile" = "Добавить документ или лог";
 "docs.import.copying" = "Копирование %@…";
 "docs.import.addingToIndex" = "Индексация %@…";
 "docs.import.done" = "Файл %@ добавлен.";
-
-/* --- Общие настройки и модели --- */
 "appSettings.title" = "Настройки";
 "appSettings.tab.models" = "Модели";
 "appSettings.tab.download" = "Загрузки";
@@ -301,8 +257,6 @@
 "about.credits" = "LLMFarm v%@\nАвтор: Artem Savkin\nРазвитие: Ilnar Nabiullin\n2024–2026";
 "about.section.help" = "Справка";
 "about.link.documentation" = "Документация LLMFarm";
-
-/* --- Сообщения --- */
 "message.sender.you" = "Вы";
 "message.hide" = "Скрыть";
 "message.showText" = "Показать фрагменты";
