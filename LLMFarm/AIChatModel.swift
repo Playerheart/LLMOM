@@ -46,11 +46,16 @@ final class AIChatModel: ObservableObject {
     private var messages_lock = NSLock()
     private var activeGenerationID: UUID? = nil
 
-    // Кэш стабильного префикса (системный промпт + паспорт активных RAG-документов) без вмешательства в ядро
+    // Кэш стабильного префикса (системный промпт + паспорт активных RAG-документов)
     private var cachedPrefix: CachedPrefixPayload? = nil
     // Учёт уже использованных фрагментов/тем по ходам для ротации старых чанков
     private var lastTurnSnippetSignatures: Set<String> = []
     private var turnsSinceLastHeavyContext: Int = 0
+
+    // Буфер перехвата команды [SEARCH: ...] в начале генерации (Agentic Search по принципу Gemini)
+    private var searchProbeBuffer: String = ""
+    private var searchProbeResolved: Bool = false
+    private var pendingModelSearchQuery: String? = nil
 
     public var ragUrl: URL
     private var ragTop: Int = 5
@@ -80,7 +85,15 @@ final class AIChatModel: ObservableObject {
     @Published var ragDocuments: [RAGDocumentRecord] = []
 
     private static let defaultAssistantSystemPrompt =
-        "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, без лишней воды. Строго опирайся на проверенные факты и справочные материалы, не выдумывая сомнительные биографии или теории."
+        "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, без лишней воды. Опирайся на проверенные факты и справочные материалы, не выдумывая сомнительные биографии или теории."
+
+    private static let agenticSearchSystemInstruction = """
+    [ДОСТУП К ПОИСКУ В ИНТЕРНЕТЕ]
+    1. Сначала проверь свои собственные знания. Если ты точно знаешь ответ (наука, технологии, история, кулинария, программирование, общие факты) — отвечай сразу сам, полно и точно, НЕ вызывая поиск.
+    2. Вызывай поиск ТОЛЬКО если нужны свежие данные (новости, цены, курсы валют, погода, события 2025–2026 гг.) или точные узкие факты/даты, в которых ты не уверен.
+    3. Чтобы выполнить поиск, напиши в самом начале ответа СТРОГО одну команду без лишнего текста:
+    [SEARCH: точный поисковый запрос из 3-5 слов]
+    """
 
     public init() {
         LocalizationBundle.activate()
@@ -124,7 +137,6 @@ final class AIChatModel: ObservableObject {
         cachedPrefix = nil
     }
 
-    /// Загружает RAG-индекс из директории чата и при необходимости доиндексирует документы из манифеста.
     public func LoadRAGIndex(ragURL: URL) async {
         updateIndexComponents(
             currentModel: self.currentModel,
@@ -393,6 +405,8 @@ final class AIChatModel: ObservableObject {
         self.isThinking = false
         self.answerStarted = false
         self.thinkBuffer = ""
+        self.searchProbeBuffer = ""
+        self.searchProbeResolved = false
     }
 
     private func finalizeGeneration(
@@ -494,7 +508,69 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
-    public func process_predicted_str(_ str: String, _ time: Double, _ message: inout Message, generationID: UUID) -> Bool {
+    /// Проверяет, не сгенерировала ли модель команду `[SEARCH: ...]` в начале ответа.
+    /// Возвращает: `.pending` (пока ждём закрывающую `]`), `.triggered(query)` (команда поймана), `.normalText(flushed)` (обычный ответ).
+    private enum SearchProbeResult {
+        case pending
+        case triggered(String)
+        case normalText(String)
+    }
+
+    private func evaluateAgenticSearchProbe(_ chunk: String, allowProbe: Bool) -> SearchProbeResult {
+        if !allowProbe || self.searchProbeResolved {
+            return .normalText(chunk)
+        }
+
+        self.searchProbeBuffer += chunk
+        let trimmed = self.searchProbeBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.isEmpty {
+            return .pending
+        }
+
+        // Проверяем, может ли начало буфера быть тегом [SEARCH:
+        let targetPrefix = "[SEARCH:"
+        let upperTrimmed = trimmed.uppercased()
+
+        if targetPrefix.hasPrefix(upperTrimmed) {
+            return .pending
+        }
+
+        if upperTrimmed.hasPrefix(targetPrefix) {
+            if let closeBracket = trimmed.firstIndex(of: "]") {
+                let startContent = trimmed.index(trimmed.startIndex, offsetBy: targetPrefix.count)
+                let rawQuery = String(trimmed[startContent..<closeBracket]).trimmingCharacters(in: .whitespacesAndNewlines)
+                self.searchProbeResolved = true
+                self.searchProbeBuffer = ""
+                if !rawQuery.isEmpty {
+                    return .triggered(rawQuery)
+                }
+                return .normalText("")
+            }
+            if trimmed.count > 140 {
+                self.searchProbeResolved = true
+                let flushed = self.searchProbeBuffer
+                self.searchProbeBuffer = ""
+                return .normalText(flushed)
+            }
+            return .pending
+        }
+
+        // Обычный ответ модели — сбрасываем буфер в текст
+        self.searchProbeResolved = true
+        let flushed = self.searchProbeBuffer
+        self.searchProbeBuffer = ""
+        return .normalText(flushed)
+    }
+
+    public func process_predicted_str(
+        _ str: String,
+        _ time: Double,
+        _ message: inout Message,
+        generationID: UUID,
+        allowAgenticSearchProbe: Bool = false,
+        onAgenticSearchTriggered: ((String) -> Void)? = nil
+    ) -> Bool {
         guard self.activeGenerationID == generationID else {
             return false
         }
@@ -512,11 +588,20 @@ final class AIChatModel: ObservableObject {
         self.numberOfTokens += 1
 
         if self.answerStarted {
-            message.state = .predicting
-            message.text += str
-            update_last_message(&message)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
-            return true
+            switch evaluateAgenticSearchProbe(str, allowProbe: allowAgenticSearchProbe) {
+            case .pending:
+                return true
+            case .triggered(let modelQuery):
+                onAgenticSearchTriggered?(modelQuery)
+                return false
+            case .normalText(let textChunk):
+                guard !textChunk.isEmpty else { return true }
+                message.state = .predicting
+                message.text += textChunk
+                update_last_message(&message)
+                VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
+                return true
+            }
         }
 
         self.thinkBuffer += str
@@ -524,13 +609,24 @@ final class AIChatModel: ObservableObject {
         if let range = self.thinkBuffer.range(of: "</think>") {
             self.answerStarted = true
             self.isThinking = false
-            let after = String(self.thinkBuffer[range.upperBound...])
+            let after = String(self.thinkBuffer[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             self.thinkBuffer = ""
-            message.state = .predicting
-            message.text = after.trimmingCharacters(in: .whitespacesAndNewlines)
-            update_last_message(&message, force: true)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
-            return true
+
+            switch evaluateAgenticSearchProbe(after, allowProbe: allowAgenticSearchProbe) {
+            case .pending:
+                message.state = .predicting
+                message.text = ""
+                return true
+            case .triggered(let modelQuery):
+                onAgenticSearchTriggered?(modelQuery)
+                return false
+            case .normalText(let textChunk):
+                message.state = .predicting
+                message.text = textChunk
+                update_last_message(&message, force: true)
+                VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
+                return true
+            }
         }
 
         if self.thinkBuffer.contains("<think>") {
@@ -548,11 +644,21 @@ final class AIChatModel: ObservableObject {
             self.answerStarted = true
             let flushed = self.thinkBuffer
             self.thinkBuffer = ""
-            message.state = .predicting
-            message.text += flushed
-            update_last_message(&message, force: true)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
-            return true
+
+            switch evaluateAgenticSearchProbe(flushed, allowProbe: allowAgenticSearchProbe) {
+            case .pending:
+                message.state = .predicting
+                return true
+            case .triggered(let modelQuery):
+                onAgenticSearchTriggered?(modelQuery)
+                return false
+            case .normalText(let textChunk):
+                message.state = .predicting
+                message.text += textChunk
+                update_last_message(&message, force: true)
+                VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
+                return true
+            }
         }
 
         return true
@@ -570,7 +676,6 @@ final class AIChatModel: ObservableObject {
         let availableTokens = max(160, totalTokens - usedTokens - reserveForReplyTokens)
         let avgCharsPerToken = 2.25
         let rawChars = Int(Double(availableTokens) * avgCharsPerToken)
-        // Защита от скачков памяти при почти заполненном окне
         return min(max(rawChars, 420), max(1200, Int(Double(totalTokens) * avgCharsPerToken)))
     }
 
@@ -598,8 +703,9 @@ final class AIChatModel: ObservableObject {
         var passportParts: [String] = []
         var used = 0
         for doc in activeDocs {
-            let trimmedPassport = self.trimContextPayload(doc.passportSummary, maxChars: max(250, passportBudgetChars / max(activeDocs.count, 1)))
-            if !trimmedPassport.isEmpty && used + trimmedPassport.count + 8 <= passportBudgetChars {
+            let perDocMax = max(420, passportBudgetChars / max(activeDocs.count, 1))
+            let trimmedPassport = self.trimContextPayload(doc.passportSummary, maxChars: perDocMax)
+            if !trimmedPassport.isEmpty && used + trimmedPassport.count + 8 <= max(passportBudgetChars, 460) {
                 passportParts.append(trimmedPassport)
                 used += trimmedPassport.count + 8
             }
@@ -624,24 +730,27 @@ final class AIChatModel: ObservableObject {
         attachment: String? = nil,
         attachment_type: String? = nil,
         useRag: Bool = false,
-        useWebSearch: Bool = false
+        useWebSearch: Bool = false,
+        forcedModelSearchQuery: String? = nil
     ) async {
         let trimmedInput = in_text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty || attachment != nil else { return }
 
-        if append_user_message {
-            let userMsg = Message(
-                sender: .user,
-                state: .typed,
-                text: in_text,
-                tok_sec: 0,
-                attachment: attachment,
-                attachment_type: attachment_type
-            )
-            appendMessageSafe(userMsg)
-            ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
-        } else {
-            ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
+        if forcedModelSearchQuery == nil {
+            if append_user_message {
+                let userMsg = Message(
+                    sender: .user,
+                    state: .typed,
+                    text: in_text,
+                    tok_sec: 0,
+                    attachment: attachment,
+                    attachment_type: attachment_type
+                )
+                appendMessageSafe(userMsg)
+                ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
+            } else {
+                ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
+            }
         }
 
         if self.chat == nil {
@@ -673,6 +782,7 @@ final class AIChatModel: ObservableObject {
 
         let generationID = UUID()
         self.activeGenerationID = generationID
+        self.pendingModelSearchQuery = nil
         chatObj.flagExit = false
         self.predicting = true
         self.numberOfTokens = 0
@@ -680,8 +790,17 @@ final class AIChatModel: ObservableObject {
         self.resetThinkingState()
         self.start_predicting_time = DispatchTime.now()
 
-        let assistantMsg = Message(sender: .system, state: .none, text: "", tok_sec: 0)
-        appendMessageSafe(assistantMsg)
+        let assistantMsg: Message
+        if forcedModelSearchQuery != nil, let existingLast = self.messages.last, existingLast.sender == .system {
+            assistantMsg = existingLast
+            messages_lock.lock()
+            self.messages[self.messages.endIndex - 1].text = ""
+            self.messages[self.messages.endIndex - 1].state = .none
+            messages_lock.unlock()
+        } else {
+            assistantMsg = Message(sender: .system, state: .none, text: "", tok_sec: 0)
+            appendMessageSafe(assistantMsg)
+        }
         self.AI_typing += 1
 
         // 1. Динамический бюджет по оставшемуся контексту (context - nPast)
@@ -692,10 +811,24 @@ final class AIChatModel: ObservableObject {
         )
 
         let activeDocs = useRag ? self.ragDocuments.filter { $0.isSelected } : []
-        let passportBudget = activeDocs.isEmpty ? 0 : min(1400, dynamicBudgetChars / 4)
+        let passportBudget = activeDocs.isEmpty ? 0 : max(460, min(1400, dynamicBudgetChars / 4))
+
+        // Решаем, нужен ли мгновенный поиск (явный запрос про погоду/новости/«найди в интернете» или уже сформулированный моделью запрос)
+        let isImmediateWebSearch = useWebSearch && (
+            forcedModelSearchQuery != nil || WebSearchService.requiresImmediateSearch(for: in_text)
+        )
+        // Если веб-поиск включён, но вопрос из общих знаний — даём модели сначала ответить самой и при необходимости вызвать [SEARCH: ...]
+        let allowAgenticSearchProbe = useWebSearch && !isImmediateWebSearch && !useRag
+
+        var effectiveRawSystemPrompt = system_prompt
+        if allowAgenticSearchProbe {
+            let baseSys = (system_prompt ?? Self.defaultAssistantSystemPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
+            effectiveRawSystemPrompt = baseSys + "\n\n" + Self.agenticSearchSystemInstruction
+        }
+
         let prefixBundle = self.resolveCachedPrefix(
-            rawSystemPrompt: system_prompt,
-            maxSystemChars: max(500, dynamicBudgetChars / 4),
+            rawSystemPrompt: effectiveRawSystemPrompt,
+            maxSystemChars: max(900, dynamicBudgetChars / 3),
             activeDocs: activeDocs,
             passportBudgetChars: passportBudget
         )
@@ -704,7 +837,8 @@ final class AIChatModel: ObservableObject {
         let dynamicCtx = await self.prepareDynamicContext(
             query: in_text,
             useRag: useRag,
-            useWebSearch: useWebSearch,
+            performWebSearchNow: isImmediateWebSearch,
+            forcedWebQuery: forcedModelSearchQuery,
             isColdStart: chatModel.nPast == 0,
             prefixPassportBlock: prefixBundle.passportBlock,
             maxChars: remainingForTurnContext
@@ -743,7 +877,6 @@ final class AIChatModel: ObservableObject {
 
         let streamLock = NSLock()
         var bufferedRawText = ""
-        var completionArrived = false
         var completionFinalString = ""
 
         chatObj.conversation(
@@ -770,23 +903,49 @@ final class AIChatModel: ObservableObject {
                     }
                     self.messages_lock.unlock()
 
-                    _ = self.process_predicted_str(str, time, &msgCopy, generationID: generationID)
+                    _ = self.process_predicted_str(
+                        str,
+                        time,
+                        &msgCopy,
+                        generationID: generationID,
+                        allowAgenticSearchProbe: allowAgenticSearchProbe,
+                        onAgenticSearchTriggered: { modelSearchQuery in
+                            self.pendingModelSearchQuery = modelSearchQuery
+                            chatObj.flagExit = true
+                        }
+                    )
                 }
             },
             nil,
             { finalStr in
                 streamLock.lock()
-                completionArrived = true
                 completionFinalString = finalStr
                 let fallbackAccumulated = bufferedRawText
                 streamLock.unlock()
 
-                _ = completionArrived
                 let resolvedText = completionFinalString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? fallbackAccumulated
                     : completionFinalString
 
                 DispatchQueue.main.async {
+                    if let triggeredQuery = self.pendingModelSearchQuery, self.activeGenerationID == generationID {
+                        self.pendingModelSearchQuery = nil
+                        self.activeGenerationID = nil
+                        Task {
+                            await self.Send(
+                                message: in_text,
+                                append_user_message: false,
+                                system_prompt: system_prompt,
+                                attachment: attachment,
+                                attachment_type: attachment_type,
+                                useRag: useRag,
+                                useWebSearch: true,
+                                forcedModelSearchQuery: triggeredQuery
+                            )
+                        }
+                        return
+                    }
+
                     self.finalizeGeneration(
                         generationID: generationID,
                         completionText: resolvedText,
@@ -804,14 +963,15 @@ final class AIChatModel: ObservableObject {
     private func prepareDynamicContext(
         query: String,
         useRag: Bool,
-        useWebSearch: Bool,
+        performWebSearchNow: Bool,
+        forcedWebQuery: String?,
         isColdStart: Bool,
         prefixPassportBlock: String,
         maxChars: Int
     ) async -> (supplementalContext: String, webSnippets: [WebSearchSnippet], resolvedQuery: String) {
         var supplementalBlocks: [String] = []
         var webSnippets: [WebSearchSnippet] = []
-        var resolvedQuery = query
+        var resolvedQuery = forcedWebQuery ?? query
 
         if isColdStart {
             let coldBudget = min(1000, max(250, maxChars / 4))
@@ -827,7 +987,7 @@ final class AIChatModel: ObservableObject {
 
         if useRag {
             self.state = .ragSearch
-            let ragBudget = useWebSearch ? Int(Double(maxChars) * 0.65) : Int(Double(maxChars) * 0.85)
+            let ragBudget = performWebSearchNow ? Int(Double(maxChars) * 0.65) : Int(Double(maxChars) * 0.85)
             let ragContext = await self.retrieveRagSnippets(
                 query: query,
                 prefixPassportBlock: prefixPassportBlock,
@@ -838,15 +998,18 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        if useWebSearch && WebSearchService.shouldSearchWeb(for: query) {
+        if performWebSearchNow {
             self.state = .webSearch
-            let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: query)
+            let searchInput = forcedWebQuery ?? query
+            let topicHint = (forcedWebQuery != nil)
+                ? ""
+                : ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: query)
             let searchRes = await WebSearchService.searchSnippets(
-                query: query,
+                query: searchInput,
                 topicHint: topicHint,
-                maxResults: 4
+                maxResults: 4,
+                isModelGeneratedQuery: forcedWebQuery != nil
             )
-            // Фильтруем уже использованные на прошлом ходу веб-сниппеты для ротации контекста
             let freshSnippets = searchRes.snippets.filter { item in
                 let sig = String(item.snippet.prefix(90)).lowercased()
                 return !self.lastTurnSnippetSignatures.contains(sig)
@@ -867,9 +1030,8 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        if !useRag && !(useWebSearch && !webSnippets.isEmpty) {
+        if !useRag && !(performWebSearchNow && !webSnippets.isEmpty) {
             self.turnsSinceLastHeavyContext += 1
-            // Через 2 обычных хода сбрасываем кэш отработавших чанков, чтобы при возврате к теме их можно было найти заново
             if self.turnsSinceLastHeavyContext >= 2 {
                 self.lastTurnSnippetSignatures.removeAll()
             }
@@ -911,9 +1073,11 @@ final class AIChatModel: ObservableObject {
 
         var usedChars = sections.joined(separator: "\n").count
 
-        if !prefixPassportBlock.isEmpty && usedChars + prefixPassportBlock.count + 10 <= maxChars {
-            sections.append(prefixPassportBlock)
-            usedChars += prefixPassportBlock.count + 10
+        if !prefixPassportBlock.isEmpty {
+            let availableForPassport = max(420, maxChars - usedChars - 350)
+            let fittedPassport = self.trimContextPayload(prefixPassportBlock, maxChars: availableForPassport)
+            sections.append(fittedPassport)
+            usedChars += fittedPassport.count + 10
         }
 
         if activeDocs.count == 2 {
@@ -927,11 +1091,9 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        // Динамически подбираем top-K под оставшийся бюджет
         let adaptiveTop = maxChars < 1200 ? 2 : (maxChars < 2400 ? 4 : max(self.ragTop, 6))
         let hits = await hybridSearchDocuments(query: query, ragURL: self.ragUrl, top: adaptiveTop)
 
-        // Ротация: сначала берём свежие чанки, которых не было на предыдущем ходу; если их меньше — дополняем остальными
         let freshHits = hits.filter { !self.lastTurnSnippetSignatures.contains(self.snippetSignature($0.text)) }
         let orderedHits = freshHits.isEmpty ? hits : (freshHits + hits.filter { self.lastTurnSnippetSignatures.contains(self.snippetSignature($0.text)) })
 
@@ -998,6 +1160,13 @@ final class AIChatModel: ObservableObject {
            thinkOpen.lowerBound < thinkClose.upperBound {
             cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
         }
+
+        // Вырезаем случайные остатки команды [SEARCH: ...] если модель сгенерировала её внутри ответа
+        cleaned = cleaned.replacingOccurrences(
+            of: "\\[SEARCH:[^\\]]*\\]",
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
 
         let turnLeakMarkers = ["\nUser:", "\nAssistant:", "\nПользователь:", "\nАссистент:", "<|im_end|>", "</s>"]
         for marker in turnLeakMarkers {
