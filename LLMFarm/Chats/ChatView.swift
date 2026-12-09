@@ -122,14 +122,17 @@ struct ChatView: View {
     }
 
     func scrollToBottom(with_animation: Bool = false) {
-        if !autoScroll { return }
-        guard !visibleMessages.isEmpty, scrollProxy != nil else { return }
+        guard autoScroll, !visibleMessages.isEmpty, let proxy = scrollProxy else { return }
         if with_animation {
-            withAnimation {
-                scrollProxy?.scrollTo("latest", anchor: .bottom)
+            withAnimation(.easeOut(duration: 0.16)) {
+                proxy.scrollTo("latest", anchor: .bottom)
             }
         } else {
-            scrollProxy?.scrollTo("latest", anchor: .bottom)
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                proxy.scrollTo("latest", anchor: .bottom)
+            }
         }
     }
 
@@ -178,8 +181,6 @@ struct ChatView: View {
         .id("thinkingIndicator")
     }
 
-    /// Автоматически обновляет заголовок чата (2–3 слова) по первому сообщению пользователя,
-    /// не вызывая перезагрузку активной сессии генерации.
     private func autoUpdateTitleIfNeeded(from messages: [Message]) {
         guard !didAutoRenameCurrentChat else { return }
         let defaultTitles = ["Welcome Chat", "New Chat", "Новый чат", "Chat", ""]
@@ -232,7 +233,7 @@ struct ChatView: View {
                     }
 
                     Color.clear
-                        .frame(height: 1)
+                        .frame(height: 12)
                         .id("latest")
                         .listRowSeparator(.hidden)
                         .onAppear {
@@ -265,7 +266,7 @@ struct ChatView: View {
                 }
                 .onChange(of: aiChatModel.messages.count) { _ in
                     autoUpdateTitleIfNeeded(from: aiChatModel.messages)
-                    scrollToBottom(with_animation: false)
+                    scrollToBottom(with_animation: true)
                 }
                 .disabled(chatSelection == nil)
                 .onAppear {
