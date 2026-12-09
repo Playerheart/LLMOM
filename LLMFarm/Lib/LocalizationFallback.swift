@@ -611,6 +611,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
 
     @Published private(set) var records: [InferenceDiagnosticRecord] = []
     @Published var autoSaveToDocuments: Bool = true
+    @Published var autoStopOnLoop: Bool = true
 
     /// Псевдоним для совместимости с `AdditionalSettingsView`.
     var sessions: [InferenceDiagnosticRecord] {
@@ -676,7 +677,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
                 recentNGrams[tailWindow] = count
                 if count >= 4 {
                     loopTriggered = true
-                    return true
+                    return autoStopOnLoop
                 }
             }
         }
