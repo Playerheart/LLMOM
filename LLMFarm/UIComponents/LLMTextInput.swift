@@ -107,7 +107,7 @@ public struct LLMTextInput: View {
 
         Task {
             aiChatModel.ResetRAGUrl()
-            await removeFileFromIndex(fileName: fileName, ragURL: aiChatModel.ragUrl)
+            _ = await removeFileFromIndex(fileName: fileName, ragURL: aiChatModel.ragUrl)
             aiChatModel.ragIndexLoaded = false
             await aiChatModel.refreshRAGDocumentsState()
             if aiChatModel.ragDocuments.isEmpty {
@@ -281,7 +281,7 @@ public struct LLMTextInput: View {
 
             Spacer(minLength: 6)
 
-            // Кнопка удаления сохраняет фиксированную ширину ~112pt, чтобы при разделении на Да / Нет ничего не скакало
+            // Кнопка удаления сохраняет фиксированную ширину ~114pt, чтобы при разделении на Да / Нет ничего не скакало
             ZStack {
                 if isConfirming {
                     HStack(spacing: 4) {
