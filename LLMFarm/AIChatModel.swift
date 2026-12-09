@@ -23,6 +23,12 @@ final class AIChatModel: ObservableObject {
         case completed
     }
 
+    private struct CachedPrefixPayload {
+        let signature: String
+        let systemPrompt: String
+        let passportBlock: String
+    }
+
     public var chat: AI?
     public var modelURL: String = ""
     public var numberOfTokens = 0
@@ -39,6 +45,12 @@ final class AIChatModel: ObservableObject {
     private var title_backup = ""
     private var messages_lock = NSLock()
     private var activeGenerationID: UUID? = nil
+
+    // Кэш стабильного префикса (системный промпт + паспорт активных RAG-документов) без вмешательства в ядро
+    private var cachedPrefix: CachedPrefixPayload? = nil
+    // Учёт уже использованных фрагментов/тем по ходам для ротации старых чанков
+    private var lastTurnSnippetSignatures: Set<String> = []
+    private var turnsSinceLastHeavyContext: Int = 0
 
     public var ragUrl: URL
     private var ragTop: Int = 5
@@ -81,21 +93,35 @@ final class AIChatModel: ObservableObject {
         ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
     }
 
+    public func invalidatePrefixCache() {
+        cachedPrefix = nil
+        lastTurnSnippetSignatures.removeAll()
+        turnsSinceLastHeavyContext = 0
+    }
+
     public func refreshRAGDocumentsState() async {
+        let previousSignature = ragDocuments.map { "\($0.fileName):\($0.isSelected):\($0.charCount)" }.joined(separator: "|")
         ResetRAGUrl()
         guard !self.chat_name.isEmpty else {
             self.ragDocuments = []
+            invalidatePrefixCache()
             return
         }
         let docsRelDir = GetRagDirRelPath(chat_name: self.chat_name) + "/docs"
         let records = await syncRAGManifestWithDocs(docsRelDir: docsRelDir, ragURL: self.ragUrl)
         self.ragDocuments = records
+
+        let nextSignature = records.map { "\($0.fileName):\($0.isSelected):\($0.charCount)" }.joined(separator: "|")
+        if previousSignature != nextSignature {
+            cachedPrefix = nil
+        }
     }
 
     public func toggleRAGDocumentSelection(fileName: String, isSelected: Bool) {
         ResetRAGUrl()
         let updated = setRAGDocumentSelected(fileName: fileName, isSelected: isSelected, ragURL: self.ragUrl)
         self.ragDocuments = updated
+        cachedPrefix = nil
     }
 
     /// Загружает RAG-индекс из директории чата и при необходимости доиндексирует документы из манифеста.
@@ -110,6 +136,7 @@ final class AIChatModel: ObservableObject {
         self.ragDocuments = await syncRAGManifestWithDocs(docsRelDir: docsRelDir, ragURL: ragURL)
         await ensureDocumentsIndexed(ragURL: ragURL, chunkSize: self.chunkSize, chunkOverlap: self.chunkOverlap)
         self.ragIndexLoaded = true
+        cachedPrefix = nil
     }
 
     private func appendMessageSafe(_ message: Message) {
@@ -179,6 +206,7 @@ final class AIChatModel: ObservableObject {
     public func hard_reload_chat() {
         self.stop_predict()
         self.remove_dump_state()
+        self.invalidatePrefixCache()
         self.chat?.model?.contextParams.save_load_state = false
         self.chat = nil
     }
@@ -194,6 +222,7 @@ final class AIChatModel: ObservableObject {
         let nextChatName = chat_selection["chat"] ?? "Not selected"
         if self.chat?.chatName != nextChatName {
             self.chat = nil
+            self.invalidatePrefixCache()
         }
         self.chat_name = nextChatName
         self.Title = chat_selection["title"] ?? ""
@@ -244,6 +273,7 @@ final class AIChatModel: ObservableObject {
         applyMinP(chat_config, sampleParams: &sampleParams)
         self.chat?.model?.contextParams = contextParams
         self.chat?.model?.sampleParams = sampleParams
+        self.cachedPrefix = nil
     }
 
     public func load_model_by_chat_name_prepare(
@@ -259,6 +289,7 @@ final class AIChatModel: ObservableObject {
         }
 
         self.chat = nil
+        self.invalidatePrefixCache()
         self.model_name = model
 
         guard let m_url = get_path_by_short_name(self.model_name) else {
@@ -364,7 +395,6 @@ final class AIChatModel: ObservableObject {
         self.thinkBuffer = ""
     }
 
-    /// Единая точка завершения генерации (вызывается как из `completion` C++, так и при принудительной остановке `stop_predict`).
     private func finalizeGeneration(
         generationID: UUID,
         completionText: String = "",
@@ -426,6 +456,7 @@ final class AIChatModel: ObservableObject {
 
         if isError {
             self.chat = nil
+            self.invalidatePrefixCache()
         }
     }
 
@@ -447,6 +478,7 @@ final class AIChatModel: ObservableObject {
         self.resetThinkingState()
         if is_error {
             self.chat = nil
+            self.invalidatePrefixCache()
         }
     }
 
@@ -526,6 +558,65 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
+    // MARK: - Динамический бюджет контекста (context - nPast)
+
+    private func computeRemainingContextBudgetChars(
+        contextTotal: Int32,
+        nPast: Int32,
+        reserveForReplyTokens: Int = 512
+    ) -> Int {
+        let totalTokens = max(Int(contextTotal), 512)
+        let usedTokens = max(Int(nPast), 0)
+        let availableTokens = max(160, totalTokens - usedTokens - reserveForReplyTokens)
+        let avgCharsPerToken = 2.25
+        let rawChars = Int(Double(availableTokens) * avgCharsPerToken)
+        // Защита от скачков памяти при почти заполненном окне
+        return min(max(rawChars, 420), max(1200, Int(Double(totalTokens) * avgCharsPerToken)))
+    }
+
+    // MARK: - Кэш префикса (системный промпт + паспорт документов)
+
+    private func resolveCachedPrefix(
+        rawSystemPrompt: String?,
+        maxSystemChars: Int,
+        activeDocs: [RAGDocumentRecord],
+        passportBudgetChars: Int
+    ) -> (systemPrompt: String?, passportBlock: String) {
+        let normalizedSys = self.trimSystemPrompt(rawSystemPrompt, maxChars: maxSystemChars) ?? ""
+        let docsSig = activeDocs
+            .map { "\($0.fileName)#\($0.charCount)#\($0.passportSummary.hashValue)" }
+            .joined(separator: ";")
+        let signature = "\(normalizedSys.hashValue)|\(docsSig)|\(passportBudgetChars)"
+
+        if let cached = self.cachedPrefix, cached.signature == signature {
+            return (
+                systemPrompt: cached.systemPrompt.isEmpty ? nil : cached.systemPrompt,
+                passportBlock: cached.passportBlock
+            )
+        }
+
+        var passportParts: [String] = []
+        var used = 0
+        for doc in activeDocs {
+            let trimmedPassport = self.trimContextPayload(doc.passportSummary, maxChars: max(250, passportBudgetChars / max(activeDocs.count, 1)))
+            if !trimmedPassport.isEmpty && used + trimmedPassport.count + 8 <= passportBudgetChars {
+                passportParts.append(trimmedPassport)
+                used += trimmedPassport.count + 8
+            }
+        }
+
+        let builtPassport = passportParts.joined(separator: "\n\n")
+        self.cachedPrefix = CachedPrefixPayload(
+            signature: signature,
+            systemPrompt: normalizedSys,
+            passportBlock: builtPassport
+        )
+        return (
+            systemPrompt: normalizedSys.isEmpty ? nil : normalizedSys,
+            passportBlock: builtPassport
+        )
+    }
+
     public func Send(
         message in_text: String,
         append_user_message: Bool = true,
@@ -593,18 +684,35 @@ final class AIChatModel: ObservableObject {
         appendMessageSafe(assistantMsg)
         self.AI_typing += 1
 
-        let contextBudgetChars = max(2800, Int(Double(chatModel.contextParams.context) * 2.3))
+        // 1. Динамический бюджет по оставшемуся контексту (context - nPast)
+        let dynamicBudgetChars = self.computeRemainingContextBudgetChars(
+            contextTotal: chatModel.contextParams.context,
+            nPast: chatModel.nPast,
+            reserveForReplyTokens: 512
+        )
+
+        let activeDocs = useRag ? self.ragDocuments.filter { $0.isSelected } : []
+        let passportBudget = activeDocs.isEmpty ? 0 : min(1400, dynamicBudgetChars / 4)
+        let prefixBundle = self.resolveCachedPrefix(
+            rawSystemPrompt: system_prompt,
+            maxSystemChars: max(500, dynamicBudgetChars / 4),
+            activeDocs: activeDocs,
+            passportBudgetChars: passportBudget
+        )
+
+        let remainingForTurnContext = max(320, dynamicBudgetChars - prefixBundle.passportBlock.count)
         let dynamicCtx = await self.prepareDynamicContext(
             query: in_text,
             useRag: useRag,
             useWebSearch: useWebSearch,
             isColdStart: chatModel.nPast == 0,
-            maxChars: contextBudgetChars
+            prefixPassportBlock: prefixBundle.passportBlock,
+            maxChars: remainingForTurnContext
         )
 
         self.state = .none
 
-        let finalSystemPrompt = self.trimSystemPrompt(system_prompt, maxChars: max(700, contextBudgetChars / 3))
+        let finalSystemPrompt = prefixBundle.systemPrompt
         let groundedPrompt = self.buildGroundedPrompt(
             userQuery: in_text,
             supplementalContext: dynamicCtx.supplementalContext
@@ -633,7 +741,6 @@ final class AIChatModel: ObservableObject {
         let imgPath: String? = (attachment_type == "img") ? attachment : nil
         let capturedSourcesFooter = sourcesFooter
 
-        // Потокобезопасный буфер для синхронного приёма токенов из C++ до переключения на MainActor
         let streamLock = NSLock()
         var bufferedRawText = ""
         var completionArrived = false
@@ -642,7 +749,6 @@ final class AIChatModel: ObservableObject {
         chatObj.conversation(
             groundedPrompt,
             { str, time in
-                // Синхронно фиксируем каждый токен в диагностике до любых async-очередей
                 let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
                 streamLock.lock()
                 bufferedRawText += str
@@ -700,6 +806,7 @@ final class AIChatModel: ObservableObject {
         useRag: Bool,
         useWebSearch: Bool,
         isColdStart: Bool,
+        prefixPassportBlock: String,
         maxChars: Int
     ) async -> (supplementalContext: String, webSnippets: [WebSearchSnippet], resolvedQuery: String) {
         var supplementalBlocks: [String] = []
@@ -707,10 +814,11 @@ final class AIChatModel: ObservableObject {
         var resolvedQuery = query
 
         if isColdStart {
+            let coldBudget = min(1000, max(250, maxChars / 4))
             let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
                 for: self.chat_name,
                 excluding: query,
-                maxChars: min(1200, maxChars / 3)
+                maxChars: coldBudget
             )
             if !coldDialogue.isEmpty {
                 supplementalBlocks.append(coldDialogue)
@@ -720,7 +828,11 @@ final class AIChatModel: ObservableObject {
         if useRag {
             self.state = .ragSearch
             let ragBudget = useWebSearch ? Int(Double(maxChars) * 0.65) : Int(Double(maxChars) * 0.85)
-            let ragContext = await self.retrieveRagSnippets(query: query, maxChars: ragBudget)
+            let ragContext = await self.retrieveRagSnippets(
+                query: query,
+                prefixPassportBlock: prefixPassportBlock,
+                maxChars: max(250, ragBudget)
+            )
             if !ragContext.isEmpty {
                 supplementalBlocks.append(ragContext)
             }
@@ -734,16 +846,32 @@ final class AIChatModel: ObservableObject {
                 topicHint: topicHint,
                 maxResults: 4
             )
-            webSnippets = searchRes.snippets
+            // Фильтруем уже использованные на прошлом ходу веб-сниппеты для ротации контекста
+            let freshSnippets = searchRes.snippets.filter { item in
+                let sig = String(item.snippet.prefix(90)).lowercased()
+                return !self.lastTurnSnippetSignatures.contains(sig)
+            }
+            webSnippets = freshSnippets.isEmpty ? searchRes.snippets : freshSnippets
             resolvedQuery = searchRes.effectiveQuery
+
             let webBudget = useRag ? Int(Double(maxChars) * 0.35) : Int(Double(maxChars) * 0.70)
             let webBlock = WebSearchService.buildPromptContext(
                 snippets: webSnippets,
                 resolvedQuery: resolvedQuery,
-                maxChars: webBudget
+                maxChars: max(220, webBudget)
             )
             if !webBlock.isEmpty {
                 supplementalBlocks.append(webBlock)
+                self.lastTurnSnippetSignatures = Set(webSnippets.map { String($0.snippet.prefix(90)).lowercased() })
+                self.turnsSinceLastHeavyContext = 0
+            }
+        }
+
+        if !useRag && !(useWebSearch && !webSnippets.isEmpty) {
+            self.turnsSinceLastHeavyContext += 1
+            // Через 2 обычных хода сбрасываем кэш отработавших чанков, чтобы при возврате к теме их можно было найти заново
+            if self.turnsSinceLastHeavyContext >= 2 {
+                self.lastTurnSnippetSignatures.removeAll()
             }
         }
 
@@ -755,7 +883,11 @@ final class AIChatModel: ObservableObject {
         )
     }
 
-    private func retrieveRagSnippets(query: String, maxChars: Int) async -> String {
+    private func retrieveRagSnippets(
+        query: String,
+        prefixPassportBlock: String,
+        maxChars: Int
+    ) async -> String {
         ResetRAGUrl()
         await self.refreshRAGDocumentsState()
         guard !self.ragDocuments.isEmpty else { return "" }
@@ -779,15 +911,13 @@ final class AIChatModel: ObservableObject {
 
         var usedChars = sections.joined(separator: "\n").count
 
-        for doc in activeDocs {
-            if usedChars + doc.passportSummary.count + 20 <= maxChars {
-                sections.append(doc.passportSummary)
-                usedChars += doc.passportSummary.count + 20
-            }
+        if !prefixPassportBlock.isEmpty && usedChars + prefixPassportBlock.count + 10 <= maxChars {
+            sections.append(prefixPassportBlock)
+            usedChars += prefixPassportBlock.count + 10
         }
 
         if activeDocs.count == 2 {
-            let diffBudget = isComparisonQuery(query) ? min(2600, maxChars - usedChars) : min(1400, (maxChars - usedChars) / 2)
+            let diffBudget = isComparisonQuery(query) ? min(2200, maxChars - usedChars) : min(1100, (maxChars - usedChars) / 2)
             if diffBudget > 350 {
                 let diffReport = buildActiveDocumentsDiffReport(ragURL: self.ragUrl, maxChars: diffBudget)
                 if !diffReport.isEmpty && usedChars + diffReport.count <= maxChars {
@@ -797,22 +927,37 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        let hits = await hybridSearchDocuments(query: query, ragURL: self.ragUrl, top: max(self.ragTop, 6))
-        if !hits.isEmpty {
-            var hitLines: [String] = ["[НАЙДЕННЫЕ ФРАГМЕНТЫ ДОКУМЕНТОВ (\(hits.count))]"]
-            for hit in hits {
+        // Динамически подбираем top-K под оставшийся бюджет
+        let adaptiveTop = maxChars < 1200 ? 2 : (maxChars < 2400 ? 4 : max(self.ragTop, 6))
+        let hits = await hybridSearchDocuments(query: query, ragURL: self.ragUrl, top: adaptiveTop)
+
+        // Ротация: сначала берём свежие чанки, которых не было на предыдущем ходу; если их меньше — дополняем остальными
+        let freshHits = hits.filter { !self.lastTurnSnippetSignatures.contains(self.snippetSignature($0.text)) }
+        let orderedHits = freshHits.isEmpty ? hits : (freshHits + hits.filter { self.lastTurnSnippetSignatures.contains(self.snippetSignature($0.text)) })
+
+        if !orderedHits.isEmpty {
+            var hitLines: [String] = ["[НАЙДЕННЫЕ ФРАГМЕНТЫ ДОКУМЕНТОВ (\(orderedHits.count))]"]
+            var nextSignatures: Set<String> = []
+            for hit in orderedHits {
                 let clean = hit.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { continue }
                 if usedChars + clean.count + 8 > maxChars { break }
                 hitLines.append(clean)
                 usedChars += clean.count + 8
+                nextSignatures.insert(self.snippetSignature(clean))
             }
             if hitLines.count > 1 {
                 sections.append(hitLines.joined(separator: "\n\n"))
+                self.lastTurnSnippetSignatures = nextSignatures
+                self.turnsSinceLastHeavyContext = 0
             }
         }
 
         return sections.count > 1 ? sections.joined(separator: "\n\n") : ""
+    }
+
+    private func snippetSignature(_ text: String) -> String {
+        String(text.prefix(110)).lowercased()
     }
 
     private func buildGroundedPrompt(
