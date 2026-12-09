@@ -79,6 +79,29 @@ final class AIChatModel: ObservableObject {
         ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
     }
 
+    /// Загружает RAG-индекс из директории чата (используется в том числе из `OneShortQuery`).
+    public func LoadRAGIndex(ragURL: URL) async {
+        updateIndexComponents(
+            currentModel: self.currentModel,
+            comparisonAlgorithm: self.comparisonAlgorithm,
+            chunkMethod: self.chunkMethod
+        )
+        await loadExistingIndex(url: ragURL, name: "RAG_index")
+        self.ragIndexLoaded = true
+    }
+
+    private func appendMessageSafe(_ message: Message) {
+        messages_lock.lock()
+        self.messages.append(message)
+        messages_lock.unlock()
+    }
+
+    private func replaceMessagesSafe(_ newMessages: [Message]) {
+        messages_lock.lock()
+        self.messages = newMessages
+        messages_lock.unlock()
+    }
+
     private func model_load_progress_callback(_ progress: Float) -> Bool {
         DispatchQueue.main.async {
             self.load_progress = progress
@@ -153,13 +176,11 @@ final class AIChatModel: ObservableObject {
         self.chat_name = nextChatName
         self.Title = chat_selection["title"] ?? ""
         self.is_mmodal = chat_selection["mmodal"] == "1"
-        messages_lock.lock()
         if let chatFile = chat_selection["chat"] {
-            self.messages = load_chat_history(chatFile + ".json") ?? []
+            replaceMessagesSafe(load_chat_history(chatFile + ".json") ?? [])
         } else {
-            self.messages = []
+            replaceMessagesSafe([])
         }
-        messages_lock.unlock()
         ChatMemoryManager.shared.syncFromMessagesIfNeeded(chatName: self.chat_name, messages: self.messages)
         self.state_dump_path = get_state_path_by_chat_name(chat_name) ?? ""
         ResetRAGUrl()
@@ -461,9 +482,7 @@ final class AIChatModel: ObservableObject {
                 attachment: attachment,
                 attachment_type: attachment_type
             )
-            messages_lock.lock()
-            self.messages.append(userMsg)
-            messages_lock.unlock()
+            appendMessageSafe(userMsg)
             ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
         } else {
             ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
@@ -504,9 +523,7 @@ final class AIChatModel: ObservableObject {
         self.start_predicting_time = DispatchTime.now()
 
         var assistantMsg = Message(sender: .system, state: .none, text: "", tok_sec: 0)
-        messages_lock.lock()
-        self.messages.append(assistantMsg)
-        messages_lock.unlock()
+        appendMessageSafe(assistantMsg)
         self.AI_typing += 1
 
         let contextBudgetChars = max(1200, Int(chatModel.contextParams.context) * 2)
@@ -523,8 +540,7 @@ final class AIChatModel: ObservableObject {
         let finalSystemPrompt = self.trimSystemPrompt(system_prompt, maxChars: max(600, contextBudgetChars / 3))
         let groundedPrompt = self.buildGroundedPrompt(
             userQuery: in_text,
-            supplementalContext: dynamicCtx.supplementalContext,
-            effectiveSystem: finalSystemPrompt
+            supplementalContext: dynamicCtx.supplementalContext
         )
 
         var sourcesFooter = ""
@@ -543,14 +559,18 @@ final class AIChatModel: ObservableObject {
             promptChars: groundedPrompt.count
         )
 
+        let imgPath: String? = (attachment_type == "img") ? attachment : nil
+
         do {
-            let result = try await chatObj.conversation(
+            let result: String = try await chatObj.conversation(
                 groundedPrompt,
                 { str, time in
                     _ = self.process_predicted_str(str, time, &assistantMsg)
                 },
-                attachment: attachment,
-                attachment_type: attachment_type
+                nil,
+                nil,
+                system_prompt: finalSystemPrompt,
+                img_path: imgPath
             )
 
             if !chatObj.flagExit && self.predicting {
@@ -657,43 +677,35 @@ final class AIChatModel: ObservableObject {
 
     private func retrieveRagSnippets(query: String, maxChars: Int) async -> String {
         guard FileManager.default.fileExists(atPath: self.ragUrl.path) else { return "" }
-        let searchIndex = SearchIndex()
-        do {
-            try await searchIndex.loadIndex(fromDirectory: self.ragUrl, name: "index")
-            let results = await searchIndex.search(with: query, top: self.ragTop)
-            guard !results.isEmpty else { return "" }
-
-            var ragLines: [String] = ["[DOCUMENT RAG CONTEXT]"]
-            var usedChars = 0
-            for item in results {
-                let clean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else { continue }
-                if usedChars + clean.count > maxChars { break }
-                ragLines.append("- \(clean)")
-                usedChars += clean.count
-            }
-            return ragLines.count > 1 ? ragLines.joined(separator: "\n") : ""
-        } catch {
+        if !self.ragIndexLoaded {
+            await self.LoadRAGIndex(ragURL: self.ragUrl)
+        }
+        guard let results = await searchIndexWithQuery(query: query, top: self.ragTop), !results.isEmpty else {
             return ""
         }
+
+        var ragLines: [String] = ["[DOCUMENT RAG CONTEXT]"]
+        var usedChars = 0
+        for item in results {
+            let clean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            if usedChars + clean.count > maxChars { break }
+            ragLines.append("- \(clean)")
+            usedChars += clean.count
+        }
+        return ragLines.count > 1 ? ragLines.joined(separator: "\n") : ""
     }
 
     private func buildGroundedPrompt(
         userQuery: String,
-        supplementalContext: String,
-        effectiveSystem: String?
+        supplementalContext: String
     ) -> String {
         var payloadParts: [String] = []
         if !supplementalContext.isEmpty {
             payloadParts.append(supplementalContext)
         }
         payloadParts.append("Вопрос пользователя:\n\(userQuery)")
-        let userPayload = payloadParts.joined(separator: "\n\n")
-
-        if let sys = effectiveSystem, !sys.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "\(sys.trimmingCharacters(in: .whitespacesAndNewlines))\n\n\(userPayload)"
-        }
-        return userPayload
+        return payloadParts.joined(separator: "\n\n")
     }
 
     private func trimSystemPrompt(_ prompt: String?, maxChars: Int) -> String? {
@@ -737,9 +749,7 @@ final class AIChatModel: ObservableObject {
         self.model_loading = false
         self.state = .none
         if append_err_msg && !msg_text.isEmpty {
-            messages_lock.lock()
-            self.messages.append(Message(sender: .system, state: .error, text: msg_text, tok_sec: 0))
-            messages_lock.unlock()
+            appendMessageSafe(Message(sender: .system, state: .error, text: msg_text, tok_sec: 0))
             self.AI_typing += 1
         }
     }
