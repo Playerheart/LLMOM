@@ -26,7 +26,9 @@
 "chat.status.loadingModel" = "Загрузка модели в память…";
 "chat.status.ragIndexLoading" = "Загрузка индекса документов…";
 "chat.status.ragSearch" = "Поиск по документам…";
+"chat.status.webSearch" = "Поиск в интернете…";
 "chat.status.thinking" = "Анализ запроса…";
+"chat.status.generating" = "Генерация…";
 "chat.clear.title" = "Очистить историю?";
 "chat.clear.button.cancel" = "Отмена";
 "chat.clear.button.clear" = "Очистить";
@@ -40,7 +42,22 @@
 "rag.banner.indexing" = "Индексация файла…";
 "rag.banner.noFiles" = "Нет прикреплённых файлов для RAG";
 "rag.banner.filesCount" = "Файлов (%d): %@";
+"rag.banner.activeFilesCount" = "Активно (%d/%d): %@";
+"rag.banner.limitStatus" = "Загружено %d из %d файлов";
 "rag.banner.addFile" = "Добавить файл";
+"rag.banner.maxFilesReached" = "Макс. 2 файла";
+"rag.banner.deleteFile" = "Удалить";
+"rag.banner.confirmYes" = "Да";
+"rag.banner.confirmNo" = "Нет";
+"rag.banner.collapse" = "Свернуть";
+"rag.banner.secondSlotHint" = "Слот 2: можно добавить второй файл для сравнения";
+"rag.info.title" = "Возможности анализа документов (RAG)";
+"rag.info.description" = "В чат можно добавить до 2 файлов. Если выбран 1 файл — выполняется глубокий анализ его разделов и таблиц. Если выбраны 2 файла — автоматически включается пословное сравнение редакций (до и после).";
+"rag.info.currentDocs" = "Загружено документов:";
+"rag.info.availableRam" = "Свободная ОЗУ устройства:";
+"rag.info.ramOptimal" = "Оперативной памяти достаточно для точного анализа и сравнения договоров объёмом до 30–50 страниц.";
+"rag.info.ramLow" = "Мало свободной ОЗУ: рекомендуется работать с 1 документом до 10–15 страниц и контекстом 4096 токенов.";
+"rag.info.docsLarge" = "Большой объём текста: для максимальной точности используйте поиск по конкретным пунктам и цифрам.";
 
 /* --- Голосовой помощник и TTS --- */
 "voice.error.permissionDenied" = "Нет разрешения на распознавание речи. Включите его в Настройках iOS.";
