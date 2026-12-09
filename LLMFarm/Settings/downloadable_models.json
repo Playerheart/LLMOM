@@ -1,5 +1,16 @@
 [
 {
+"name": "Qwen3.5 4B DeepThought STEM (MTP)",
+"models": [
+{
+"url": "https://huggingface.co/hUh63/Qwen3.5-4B-DeepThought-STEM-MTP-Q4_K_M-GGUF/resolve/main/Qwen3.5-4B-DeepThought-STEM-MTP-Q4_K_M.gguf?download=true",
+"file_name": "Qwen3.5-4B-DeepThought-STEM-MTP-Q4_K_M.gguf",
+"size": "2.74",
+"Q": "Q4_K_M"
+}
+]
+},
+{
 "name": "Qwen3 0.6B (unsloth)",
 "models": [
 {
