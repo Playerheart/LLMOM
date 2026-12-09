@@ -604,6 +604,11 @@ struct InferenceDiagnosticRecord: Identifiable, Codable {
     let loopDetected: Bool
     let firstTokensPreview: String
     let lastTokensPreview: String
+
+    // Псевдонимы для совместимости с UI диагностики в `AdditionalSettingsView`
+    var totalTokens: Int { generatedTokensCount }
+    var tokensPerSec: Double { tokensPerSecond }
+    var stopReason: String { terminationReason }
 }
 
 final class InferenceDiagnosticsManager: ObservableObject {
