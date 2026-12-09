@@ -602,6 +602,7 @@ struct InferenceDiagnosticRecord: Identifiable, Codable {
     let durationSeconds: Double
     let terminationReason: String
     let loopDetected: Bool
+    let loopPattern: String
     let firstTokensPreview: String
     let lastTokensPreview: String
 
@@ -639,6 +640,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
     private var generatedChunks: [String] = []
     private var recentNGrams: [String: Int] = [:]
     private var loopTriggered: Bool = false
+    private var detectedLoopPattern: String = ""
 
     private init() {}
 
@@ -668,6 +670,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
         generatedChunks.removeAll(keepingCapacity: true)
         recentNGrams.removeAll(keepingCapacity: true)
         loopTriggered = false
+        detectedLoopPattern = ""
     }
 
     func recordToken(_ token: String) -> Bool {
@@ -682,6 +685,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
                 recentNGrams[tailWindow] = count
                 if count >= 4 {
                     loopTriggered = true
+                    detectedLoopPattern = tailWindow.trimmingCharacters(in: .whitespacesAndNewlines)
                     return autoStopOnLoop
                 }
             }
@@ -724,6 +728,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
             durationSeconds: safeDuration,
             terminationReason: finalReason,
             loopDetected: loopTriggered,
+            loopPattern: detectedLoopPattern,
             firstTokensPreview: firstPreview,
             lastTokensPreview: lastPreview
         )
@@ -744,6 +749,11 @@ final class InferenceDiagnosticsManager: ObservableObject {
         DispatchQueue.main.async {
             self.records.removeAll()
         }
+    }
+
+    /// Псевдоним для совместимости с `AdditionalSettingsView`.
+    func clearLogs() {
+        clear()
     }
 
     func exportJSONString() -> String {
