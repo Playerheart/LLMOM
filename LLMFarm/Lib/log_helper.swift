@@ -34,3 +34,10 @@ final class OutputListener {
         dup2(outPipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
     }
 }
+
+extension InferenceDiagnosticsManager {
+    func startSession(modelName: String, promptChars: Int) {
+        // Совместимый входной метод для старта сессии инференса
+        _ = (modelName, promptChars)
+    }
+}
