@@ -61,6 +61,7 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chat.status.ragSearch": "Поиск по документам…",
         "chat.status.webSearch": "Поиск в интернете…",
         "chat.status.thinking": "Анализ запроса…",
+        "chat.status.generating": "Генерация…",
         "chat.clear.title": "Очистить историю?",
         "chat.clear.button.cancel": "Отмена",
         "chat.clear.button.clear": "Очистить",
@@ -72,7 +73,22 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "rag.banner.indexing": "Индексация файла…",
         "rag.banner.noFiles": "Нет прикреплённых файлов для RAG",
         "rag.banner.filesCount": "Файлов (%d): %@",
+        "rag.banner.activeFilesCount": "Активно (%d/%d): %@",
+        "rag.banner.limitStatus": "Загружено %d из %d файлов",
         "rag.banner.addFile": "Добавить файл",
+        "rag.banner.maxFilesReached": "Макс. 2 файла",
+        "rag.banner.deleteFile": "Удалить",
+        "rag.banner.confirmYes": "Да",
+        "rag.banner.confirmNo": "Нет",
+        "rag.banner.collapse": "Свернуть",
+        "rag.banner.secondSlotHint": "Слот 2: можно добавить второй файл для сравнения",
+        "rag.info.title": "Возможности анализа документов (RAG)",
+        "rag.info.description": "В чат можно добавить до 2 файлов. Если выбран 1 файл — выполняется глубокий анализ его разделов и таблиц. Если выбраны 2 файла — автоматически включается пословное сравнение редакций (до и после).",
+        "rag.info.currentDocs": "Загружено документов:",
+        "rag.info.availableRam": "Свободная ОЗУ устройства:",
+        "rag.info.ramOptimal": "Оперативной памяти достаточно для точного анализа и сравнения договоров объёмом до 30–50 страниц.",
+        "rag.info.ramLow": "Мало свободной ОЗУ: рекомендуется работать с 1 документом до 10–15 страниц и контекстом 4096 токенов.",
+        "rag.info.docsLarge": "Большой объём текста: для максимальной точности используйте поиск по конкретным пунктам и цифрам.",
         "voice.error.permissionDenied": "Нет разрешения на распознавание речи. Включите его в Настройках iOS.",
         "voice.error.micDenied": "Нет доступа к микрофону. Разрешите доступ в Настройках iOS.",
         "voice.error.unavailable": "Распознавание речи временно недоступно на этом устройстве.",
@@ -316,6 +332,7 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chat.status.ragSearch": "Searching documents…",
         "chat.status.webSearch": "Searching the web…",
         "chat.status.thinking": "Thinking…",
+        "chat.status.generating": "Generating…",
         "chat.clear.title": "Clear history?",
         "chat.clear.button.cancel": "Cancel",
         "chat.clear.button.clear": "Clear",
@@ -327,7 +344,22 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "rag.banner.indexing": "Indexing document…",
         "rag.banner.noFiles": "No documents attached for RAG",
         "rag.banner.filesCount": "Files (%d): %@",
+        "rag.banner.activeFilesCount": "Active (%d/%d): %@",
+        "rag.banner.limitStatus": "%d of %d files attached",
         "rag.banner.addFile": "Add file",
+        "rag.banner.maxFilesReached": "Max 2 files",
+        "rag.banner.deleteFile": "Delete",
+        "rag.banner.confirmYes": "Yes",
+        "rag.banner.confirmNo": "No",
+        "rag.banner.collapse": "Collapse",
+        "rag.banner.secondSlotHint": "Slot 2: add a second file to compare revisions",
+        "rag.info.title": "Document Analysis Capabilities (RAG)",
+        "rag.info.description": "Up to 2 files can be attached per chat. With 1 file selected, deep clause and table analysis is used. With 2 files selected, word-level revision comparison (before/after) is enabled automatically.",
+        "rag.info.currentDocs": "Attached documents:",
+        "rag.info.availableRam": "Available device RAM:",
+        "rag.info.ramOptimal": "Available RAM is optimal for accurate analysis and comparison of contracts up to 30–50 pages.",
+        "rag.info.ramLow": "Low free RAM: working with 1 document up to 10–15 pages and 4096 context length is recommended.",
+        "rag.info.docsLarge": "Large document size: ask specific questions mentioning clause numbers or figures for highest accuracy.",
         "voice.error.permissionDenied": "Speech recognition permission denied. Enable it in iOS Settings.",
         "voice.error.micDenied": "Microphone access denied. Enable it in iOS Settings.",
         "voice.error.unavailable": "Speech recognition is currently unavailable on this device.",
@@ -461,7 +493,7 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "sampling.topK": "Top-K:",
         "sampling.topK.desc": "Keeps only the top K most likely tokens. 20–30 filters out low-probability noise.",
         "sampling.topP": "Top-P:",
-        "sampling.topP.desc": "Nucleus sampling threshold. 0.85 selects only the most reliable continuations.",
+        "sampling.topP.desc": "Nucleus sampling threshold. 0.85 selects only the most reliable continuations.";
         "sampling.minP": "Min-P:",
         "sampling.minP.desc": "Discards tokens below a fraction of the top token probability. 0.08 prevents incoherent output.",
         "sampling.mirostatEta": "Mirostat Eta:",
@@ -549,56 +581,57 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
     ]
 }
 
-// MARK: - Inference Diagnostics (embedded in compiled target)
+// MARK: - Inference Diagnostics & Loop Detection Manager
 
-struct InferenceDiagnosticSession: Identifiable, Codable {
+struct InferenceDiagnosticRecord: Identifiable, Codable {
     let id: UUID
     let timestamp: Date
     let chatName: String
     let modelName: String
-    let promptText: String
-    let systemPrompt: String
-    let promptFormat: String
-    let reversePrompts: [String]
-    let skipTokens: [String]
-    let addBosToken: Bool
-    let addEosToken: Bool
-    let parseSpecialTokens: Bool
-    let autoChatTemplate: Bool
     let contextLength: Int32
     let batchSize: Int32
-    let predictLimit: Int32
-    let temp: Float
-    let topK: Int32
-    let topP: Float
+    let kvCacheType: String
+    let temperature: Float
     let minP: Float
+    let topP: Float
+    let topK: Int32
     let repeatPenalty: Float
-    let repeatLastN: Int32
-    let mirostat: Int32
-    let flashAttn: Bool
-    let useMetal: Bool
-
-    var totalTokens: Int = 0
-    var durationSec: Double = 0
-    var tokensPerSec: Double = 0
-    var stopReason: String = "In progress"
-    var loopDetected: Bool = false
-    var loopPattern: String = ""
-    var firstTokensSample: String = ""
-    var lastTokensSample: String = ""
-    var fullRawOutput: String = ""
+    let promptLengthChars: Int
+    let systemPromptPreview: String
+    let userPromptPreview: String
+    let generatedTokensCount: Int
+    let tokensPerSecond: Double
+    let durationSeconds: Double
+    let terminationReason: String
+    let loopDetected: Bool
+    let firstTokensPreview: String
+    let lastTokensPreview: String
 }
 
-@MainActor
 final class InferenceDiagnosticsManager: ObservableObject {
     static let shared = InferenceDiagnosticsManager()
 
-    @Published private(set) var sessions: [InferenceDiagnosticSession] = []
-    @Published var autoStopOnLoop: Bool = false
+    @Published private(set) var records: [InferenceDiagnosticRecord] = []
+    @Published var autoSaveToDocuments: Bool = true
 
-    private var activeSession: InferenceDiagnosticSession?
-    private var recentTokens: [String] = []
-    private let maxStoredSessions = 30
+    private let lock = NSLock()
+    private var activeStartTime: Date?
+    private var activeChatName: String = ""
+    private var activeModelName: String = ""
+    private var activeContextLen: Int32 = 0
+    private var activeBatchSize: Int32 = 0
+    private var activeKvType: String = "Q8_0"
+    private var activeTemp: Float = 0.0
+    private var activeMinP: Float = 0.0
+    private var activeTopP: Float = 0.0
+    private var activeTopK: Int32 = 0
+    private var activeRepeatPenalty: Float = 1.0
+    private var activePromptChars: Int = 0
+    private var activeSystemPreview: String = ""
+    private var activeUserPreview: String = ""
+    private var generatedChunks: [String] = []
+    private var recentNGrams: [String: Int] = [:]
+    private var loopTriggered: Bool = false
 
     private init() {}
 
@@ -607,151 +640,131 @@ final class InferenceDiagnosticsManager: ObservableObject {
         modelName: String,
         promptText: String,
         systemPrompt: String?,
-        contextParams: ModelAndContextParams?,
-        sampleParams: ModelSampleParams?
+        contextParams: ModelAndContextParams,
+        sampleParams: ModelSampleParams
     ) {
-        recentTokens.removeAll(keepingCapacity: true)
+        lock.lock()
+        defer { lock.unlock() }
 
-        let cfg = getChatInfo(chatName) ?? [:]
-        let cfgPromptFormat = (cfg["prompt_format"] as? String) ?? ""
-        let trimmedFmt = cfgPromptFormat.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawAutoChatTemplate = (cfg["auto_chat_template"] as? Bool) ?? true
-        let cfgAutoChatTemplate = (trimmedFmt.isEmpty || trimmedFmt == "{{prompt}}") ? rawAutoChatTemplate : false
-        let cfgBatchSize = (cfg["n_batch"] as? Int32) ?? Int32((cfg["n_batch"] as? Int) ?? 0)
-        let skipTokensList = contextParams?.skip_tokens.map { String($0) } ?? []
-
-        let session = InferenceDiagnosticSession(
-            id: UUID(),
-            timestamp: Date(),
-            chatName: chatName,
-            modelName: modelName,
-            promptText: promptText,
-            systemPrompt: systemPrompt ?? contextParams?.system_prompt ?? "",
-            promptFormat: cfgPromptFormat,
-            reversePrompts: contextParams?.reverse_prompt ?? [],
-            skipTokens: skipTokensList,
-            addBosToken: contextParams?.add_bos_token ?? true,
-            addEosToken: contextParams?.add_eos_token ?? false,
-            parseSpecialTokens: contextParams?.parse_special_tokens ?? true,
-            autoChatTemplate: cfgAutoChatTemplate,
-            contextLength: contextParams?.context ?? 0,
-            batchSize: cfgBatchSize,
-            predictLimit: contextParams?.n_predict ?? 0,
-            temp: sampleParams?.temp ?? 0,
-            topK: sampleParams?.top_k ?? 0,
-            topP: sampleParams?.top_p ?? 0,
-            minP: sampleParams?.min_p ?? 0,
-            repeatPenalty: sampleParams?.repeat_penalty ?? 1.0,
-            repeatLastN: sampleParams?.repeat_last_n ?? 0,
-            mirostat: sampleParams?.mirostat ?? 0,
-            flashAttn: contextParams?.flash_attn ?? false,
-            useMetal: contextParams?.use_metal ?? false
-        )
-        activeSession = session
+        activeStartTime = Date()
+        activeChatName = chatName
+        activeModelName = modelName
+        activeContextLen = contextParams.context
+        activeBatchSize = contextParams.n_batch
+        activeKvType = contextParams.kv_cache_type
+        activeTemp = sampleParams.temp
+        activeMinP = sampleParams.min_p
+        activeTopP = sampleParams.top_p
+        activeTopK = sampleParams.top_k
+        activeRepeatPenalty = sampleParams.repeat_penalty
+        activePromptChars = promptText.count
+        activeSystemPreview = String((systemPrompt ?? "").prefix(300))
+        activeUserPreview = String(promptText.prefix(500))
+        generatedChunks.removeAll(keepingCapacity: true)
+        recentNGrams.removeAll(keepingCapacity: true)
+        loopTriggered = false
     }
 
-    @discardableResult
     func recordToken(_ token: String) -> Bool {
-        guard var session = activeSession else { return false }
-        session.totalTokens += 1
+        lock.lock()
+        defer { lock.unlock() }
 
-        if session.totalTokens <= 40 {
-            session.firstTokensSample += token
-        }
-        session.fullRawOutput += token
-        if session.fullRawOutput.count > 4000 {
-            session.lastTokensSample = String(session.fullRawOutput.suffix(1200))
-        } else {
-            session.lastTokensSample = session.fullRawOutput
-        }
-
-        recentTokens.append(token)
-        if recentTokens.count > 200 {
-            recentTokens.removeFirst(recentTokens.count - 200)
-        }
-
-        if !session.loopDetected && recentTokens.count >= 36 {
-            if let pattern = detectRepetitionLoop(in: recentTokens) {
-                session.loopDetected = true
-                session.loopPattern = pattern
-            }
-        }
-
-        activeSession = session
-        return session.loopDetected && autoStopOnLoop
-    }
-
-    func finishSession(reason: String, durationSec: Double) {
-        guard var session = activeSession else { return }
-        session.durationSec = max(durationSec, 0.001)
-        session.tokensPerSec = Double(session.totalTokens) / session.durationSec
-        if session.loopDetected && !reason.contains("Loop") {
-            session.stopReason = "\(reason) [Loop detected]"
-        } else {
-            session.stopReason = reason
-        }
-
-        sessions.insert(session, at: 0)
-        if sessions.count > maxStoredSessions {
-            sessions.removeLast(sessions.count - maxStoredSessions)
-        }
-        activeSession = nil
-        recentTokens.removeAll()
-    }
-
-    func clearLogs() {
-        sessions.removeAll()
-        activeSession = nil
-        recentTokens.removeAll()
-    }
-
-    private func detectRepetitionLoop(in tokens: [String]) -> String? {
-        for period in 4...64 {
-            if tokens.count >= period * 3 {
-                let tail1 = tokens.suffix(period)
-                let tail2 = tokens.dropLast(period).suffix(period)
-                let tail3 = tokens.dropLast(period * 2).suffix(period)
-                if Array(tail1) == Array(tail2) && Array(tail2) == Array(tail3) {
-                    let phrase = tail1.joined()
-                        .replacingOccurrences(of: "\n", with: "\\n")
-                    if !phrase.trimmingCharacters(in: .whitespaces).isEmpty {
-                        return String(phrase.prefix(140))
-                    }
+        generatedChunks.append(token)
+        if generatedChunks.count >= 24 {
+            let tailWindow = generatedChunks.suffix(12).joined()
+            if tailWindow.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12 {
+                let count = (recentNGrams[tailWindow] ?? 0) + 1
+                recentNGrams[tailWindow] = count
+                if count >= 4 {
+                    loopTriggered = true
+                    return true
                 }
             }
         }
-
-        if tokens.count >= 80 {
-            let window = Array(tokens.suffix(80))
-            let uniqueCount = Set(window).count
-            if uniqueCount <= 14 {
-                let sample = window.suffix(28).joined()
-                    .replacingOccurrences(of: "\n", with: "\\n")
-                return "Low diversity (\(uniqueCount)/80 unique): \(sample.prefix(120))"
-            }
-        }
-
-        return nil
+        return false
     }
 
-    func exportReportFileURL() -> URL? {
+    func finishSession(reason: String, durationSec: Double) {
+        lock.lock()
+        guard let start = activeStartTime else {
+            lock.unlock()
+            return
+        }
+        activeStartTime = nil
+
+        let totalTokens = generatedChunks.count
+        let safeDuration = max(durationSec, 0.001)
+        let tps = Double(totalTokens) / safeDuration
+        let fullOutput = generatedChunks.joined()
+        let firstPreview = String(fullOutput.prefix(160))
+        let lastPreview = String(fullOutput.suffix(160))
+        let finalReason = loopTriggered ? "LoopGuard: \(reason)" : reason
+
+        let record = InferenceDiagnosticRecord(
+            id: UUID(),
+            timestamp: start,
+            chatName: activeChatName,
+            modelName: activeModelName,
+            contextLength: activeContextLen,
+            batchSize: activeBatchSize,
+            kvCacheType: activeKvType,
+            temperature: activeTemp,
+            minP: activeMinP,
+            topP: activeTopP,
+            topK: activeTopK,
+            repeatPenalty: activeRepeatPenalty,
+            promptLengthChars: activePromptChars,
+            systemPromptPreview: activeSystemPreview,
+            userPromptPreview: activeUserPreview,
+            generatedTokensCount: totalTokens,
+            tokensPerSecond: tps,
+            durationSeconds: safeDuration,
+            terminationReason: finalReason,
+            loopDetected: loopTriggered,
+            firstTokensPreview: firstPreview,
+            lastTokensPreview: lastPreview
+        )
+        lock.unlock()
+
+        DispatchQueue.main.async {
+            self.records.insert(record, at: 0)
+            if self.records.count > 100 {
+                self.records.removeLast(self.records.count - 100)
+            }
+            if self.autoSaveToDocuments {
+                self.persistJSONToDocuments()
+            }
+        }
+    }
+
+    func clear() {
+        DispatchQueue.main.async {
+            self.records.removeAll()
+        }
+    }
+
+    func exportJSONString() -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(records),
+              let str = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return str
+    }
 
-        let payload = sessions.isEmpty ? (activeSession.map { [$0] } ?? []) : sessions
-        guard let data = try? encoder.encode(payload) else { return nil }
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let stamp = formatter.string(from: Date())
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("LLMFarm_Diagnostics_\(stamp).json")
-        do {
-            try data.write(to: fileURL, options: .atomic)
-            return fileURL
-        } catch {
+    @discardableResult
+    func persistJSONToDocuments() -> URL? {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return nil
         }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let fileName = "LLMFarm_Diagnostics_\(formatter.string(from: Date())).json"
+        let fileURL = docs.appendingPathComponent(fileName)
+        let json = exportJSONString()
+        try? json.write(to: fileURL, atomically: true, encoding: .utf8)
+        return fileURL
     }
 }
