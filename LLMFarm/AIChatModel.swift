@@ -40,9 +40,9 @@ final class AIChatModel: ObservableObject {
     private var messages_lock = NSLock()
 
     public var ragUrl: URL
-    private var ragTop: Int = 3
-    private var chunkSize: Int = 256
-    private var chunkOverlap: Int = 100
+    private var ragTop: Int = 5
+    private var chunkSize: Int = 850
+    private var chunkOverlap: Int = 160
     private var currentModel: EmbeddingModelType = .minilmMultiQA
     private var comparisonAlgorithm: SimilarityMetricType = .dotproduct
     private var chunkMethod: TextSplitterType = .recursive
@@ -52,7 +52,7 @@ final class AIChatModel: ObservableObject {
     private var thinkBuffer: String = ""
 
     private var lastUIUpdateTime: UInt64 = 0
-    private let uiUpdateIntervalNs: UInt64 = 40_000_000
+    private let uiUpdateIntervalNs: UInt64 = 55_000_000
 
     @Published var predicting = false
     @Published var AI_typing = 0
@@ -64,6 +64,7 @@ final class AIChatModel: ObservableObject {
     @Published var cur_t_name: String = ""
     @Published var cur_eval_token_num: Int = 0
     @Published var query_tokens_count: Int = 0
+    @Published var ragDocuments: [RAGDocumentRecord] = []
 
     private static let defaultAssistantSystemPrompt =
         "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, без лишней воды. Строго опирайся на проверенные факты и справочные материалы, не выдумывая сомнительные биографии или теории."
@@ -79,6 +80,23 @@ final class AIChatModel: ObservableObject {
         ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
     }
 
+    public func refreshRAGDocumentsState() async {
+        ResetRAGUrl()
+        guard !self.chat_name.isEmpty else {
+            self.ragDocuments = []
+            return
+        }
+        let docsRelDir = GetRagDirRelPath(chat_name: self.chat_name) + "/docs"
+        let records = await syncRAGManifestWithDocs(docsRelDir: docsRelDir, ragURL: self.ragUrl)
+        self.ragDocuments = records
+    }
+
+    public func toggleRAGDocumentSelection(fileName: String, isSelected: Bool) {
+        ResetRAGUrl()
+        let updated = setRAGDocumentSelected(fileName: fileName, isSelected: isSelected, ragURL: self.ragUrl)
+        self.ragDocuments = updated
+    }
+
     /// Загружает RAG-индекс из директории чата (используется в том числе из `OneShortQuery`).
     public func LoadRAGIndex(ragURL: URL) async {
         updateIndexComponents(
@@ -87,6 +105,8 @@ final class AIChatModel: ObservableObject {
             chunkMethod: self.chunkMethod
         )
         await loadExistingIndex(url: ragURL, name: "RAG_index")
+        let docsRelDir = GetRagDirRelPath(chat_name: self.chat_name) + "/docs"
+        self.ragDocuments = await syncRAGManifestWithDocs(docsRelDir: docsRelDir, ragURL: ragURL)
         self.ragIndexLoaded = true
     }
 
@@ -186,6 +206,9 @@ final class AIChatModel: ObservableObject {
         ResetRAGUrl()
         self.ragIndexLoaded = false
         self.AI_typing = -Int.random(in: 0..<100000)
+        Task {
+            await self.refreshRAGDocumentsState()
+        }
     }
 
     private func sanitizeChatConfig(_ chat_config: inout Dictionary<String, AnyObject>) {
@@ -264,9 +287,9 @@ final class AIChatModel: ObservableObject {
             model_context_param.grammar_path = get_grammar_path_by_name(grammar)
         }
 
-        self.chunkSize = chat_config["chunk_size"] as? Int ?? self.chunkSize
-        self.chunkOverlap = chat_config["chunk_overlap"] as? Int ?? self.chunkOverlap
-        self.ragTop = chat_config["rag_top"] as? Int ?? self.ragTop
+        self.chunkSize = max(chat_config["chunk_size"] as? Int ?? self.chunkSize, 850)
+        self.chunkOverlap = max(chat_config["chunk_overlap"] as? Int ?? self.chunkOverlap, 160)
+        self.ragTop = max(chat_config["rag_top"] as? Int ?? self.ragTop, 5)
         self.currentModel = getCurrentModelFromStr(chat_config["current_model"] as? String ?? "")
         self.comparisonAlgorithm = getComparisonAlgorithmFromStr(chat_config["comparison_algorithm"] as? String ?? "")
         self.chunkMethod = getChunkMethodFromStr(chat_config["chunk_method"] as? String ?? "")
@@ -526,7 +549,7 @@ final class AIChatModel: ObservableObject {
         appendMessageSafe(assistantMsg)
         self.AI_typing += 1
 
-        let contextBudgetChars = max(1200, Int(chatModel.contextParams.context) * 2)
+        let contextBudgetChars = max(2800, Int(Double(chatModel.contextParams.context) * 2.3))
         let dynamicCtx = await self.prepareDynamicContext(
             query: in_text,
             useRag: useRag,
@@ -537,7 +560,7 @@ final class AIChatModel: ObservableObject {
 
         self.state = .none
 
-        let finalSystemPrompt = self.trimSystemPrompt(system_prompt, maxChars: max(600, contextBudgetChars / 3))
+        let finalSystemPrompt = self.trimSystemPrompt(system_prompt, maxChars: max(700, contextBudgetChars / 3))
         let groundedPrompt = self.buildGroundedPrompt(
             userQuery: in_text,
             supplementalContext: dynamicCtx.supplementalContext
@@ -554,9 +577,13 @@ final class AIChatModel: ObservableObject {
             sourcesFooter = "\n\n*🔎 «\(dynamicCtx.resolvedQuery)» • Источники: \(links.joined(separator: " · "))*"
         }
 
-        InferenceDiagnosticsManager.shared.startSession(
+        InferenceDiagnosticsManager.shared.beginSession(
+            chatName: self.chat_name,
             modelName: self.model_name,
-            promptChars: groundedPrompt.count
+            promptText: groundedPrompt,
+            systemPrompt: finalSystemPrompt,
+            contextParams: chatModel.contextParams,
+            sampleParams: chatModel.sampleParams
         )
 
         let imgPath: String? = (attachment_type == "img") ? attachment : nil
@@ -635,7 +662,7 @@ final class AIChatModel: ObservableObject {
             let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
                 for: self.chat_name,
                 excluding: query,
-                maxChars: min(1400, maxChars / 2)
+                maxChars: min(1200, maxChars / 3)
             )
             if !coldDialogue.isEmpty {
                 supplementalBlocks.append(coldDialogue)
@@ -644,7 +671,8 @@ final class AIChatModel: ObservableObject {
 
         if useRag {
             self.state = .ragSearch
-            let ragContext = await self.retrieveRagSnippets(query: query, maxChars: maxChars / 2)
+            let ragBudget = useWebSearch ? Int(Double(maxChars) * 0.65) : Int(Double(maxChars) * 0.85)
+            let ragContext = await self.retrieveRagSnippets(query: query, maxChars: ragBudget)
             if !ragContext.isEmpty {
                 supplementalBlocks.append(ragContext)
             }
@@ -656,14 +684,15 @@ final class AIChatModel: ObservableObject {
             let searchRes = await WebSearchService.searchSnippets(
                 query: query,
                 topicHint: topicHint,
-                maxResults: 3
+                maxResults: 4
             )
             webSnippets = searchRes.snippets
             resolvedQuery = searchRes.effectiveQuery
+            let webBudget = useRag ? Int(Double(maxChars) * 0.35) : Int(Double(maxChars) * 0.70)
             let webBlock = WebSearchService.buildPromptContext(
                 snippets: webSnippets,
                 resolvedQuery: resolvedQuery,
-                maxChars: maxChars / 2
+                maxChars: webBudget
             )
             if !webBlock.isEmpty {
                 supplementalBlocks.append(webBlock)
@@ -679,24 +708,64 @@ final class AIChatModel: ObservableObject {
     }
 
     private func retrieveRagSnippets(query: String, maxChars: Int) async -> String {
-        guard FileManager.default.fileExists(atPath: self.ragUrl.path) else { return "" }
+        ResetRAGUrl()
+        await self.refreshRAGDocumentsState()
+        guard !self.ragDocuments.isEmpty else { return "" }
+
         if !self.ragIndexLoaded {
             await self.LoadRAGIndex(ragURL: self.ragUrl)
         }
-        guard let results = await searchIndexWithQuery(query: query, top: self.ragTop), !results.isEmpty else {
-            return ""
+
+        let activeDocs = self.ragDocuments.filter { $0.isSelected }
+        guard !activeDocs.isEmpty else { return "" }
+
+        var sections: [String] = []
+        sections.append("""
+        [ИНСТРУКЦИЯ ПО АНАЛИЗУ ДОКУМЕНТОВ]
+        1. Отвечай строго на основе приведённого Паспорта документа и найденных фрагментов.
+        2. Если в документе указан закрытый перечень услуг, условий или показаний, а запрошенного пункта там нет — прямо ответь, что он НЕ предусмотрен документом.
+        3. Обращай особое внимание на модальные глаголы («вправе» / «обязан»), отрицания («не», «за исключением», «кроме») и сроки («рабочие» / «календарные» дни). Всегда указывай номер пункта и страницу.
+        """)
+
+        var usedChars = sections.joined(separator: "\n").count
+
+        // 1. Паспорт каждого активного документа (модель видит структуру всего документа целиком)
+        for doc in activeDocs {
+            if usedChars + doc.passportSummary.count + 20 <= maxChars {
+                sections.append(doc.passportSummary)
+                usedChars += doc.passportSummary.count + 20
+            }
         }
 
-        var ragLines: [String] = ["[DOCUMENT RAG CONTEXT]"]
-        var usedChars = 0
-        for item in results {
-            let clean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else { continue }
-            if usedChars + clean.count > maxChars { break }
-            ragLines.append("- \(clean)")
-            usedChars += clean.count
+        // 2. Если выбраны 2 документа — подключаем пословный Swift Diff (особенно при запросе сравнения или наличии различий)
+        if activeDocs.count == 2 {
+            let diffBudget = isComparisonQuery(query) ? min(2600, maxChars - usedChars) : min(1400, (maxChars - usedChars) / 2)
+            if diffBudget > 350 {
+                let diffReport = buildActiveDocumentsDiffReport(ragURL: self.ragUrl, maxChars: diffBudget)
+                if !diffReport.isEmpty && usedChars + diffReport.count <= maxChars {
+                    sections.append(diffReport)
+                    usedChars += diffReport.count
+                }
+            }
         }
-        return ragLines.count > 1 ? ragLines.joined(separator: "\n") : ""
+
+        // 3. Гибридный поиск (русские леммы NLTagger + точные цифры/коды + векторы) с квотой на каждый активный файл
+        let hits = await hybridSearchDocuments(query: query, ragURL: self.ragUrl, top: max(self.ragTop, 5))
+        if !hits.isEmpty {
+            var hitLines: [String] = ["[НАЙДЕННЫЕ ФРАГМЕНТЫ ДОКУМЕНТОВ]"]
+            for hit in hits {
+                let clean = hit.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                if usedChars + clean.count + 8 > maxChars { break }
+                hitLines.append(clean)
+                usedChars += clean.count + 8
+            }
+            if hitLines.count > 1 {
+                sections.append(hitLines.joined(separator: "\n\n"))
+            }
+        }
+
+        return sections.count > 1 ? sections.joined(separator: "\n\n") : ""
     }
 
     private func buildGroundedPrompt(
