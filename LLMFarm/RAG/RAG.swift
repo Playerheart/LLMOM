@@ -5,14 +5,19 @@
 
 import Foundation
 import SwiftUI
+import PDFKit
+import NaturalLanguage
 import UniformTypeIdentifiers
 import SimilaritySearchKit
 import SimilaritySearchKitDistilbert
 import SimilaritySearchKitMiniLMAll
 import SimilaritySearchKitMiniLMMultiQA
 
-private var chunkSize: Int = 256
-private var chunkOverlap: Int = 100
+/// Максимальное количество RAG-документов в одном чате (1 документ для анализа или 2 для сравнения).
+public let maxRagFilesPerChat: Int = 2
+
+private var defaultSmartChunkSize: Int = 850
+private var defaultSmartChunkOverlap: Int = 160
 private var scannedTargetURL: URL?
 private var folderContents: [DiskItem]?
 private var folderTextIds: [String]?
@@ -22,8 +27,6 @@ private var folderTextMetadata: [[String: String]]?
 var files = Files()
 
 /// Единый список разрешённых UTTypes для выбора документов, логов и исходников в iOS/macOS.
-/// Используем `.item` и `.data` первым элементом, чтобы системный UIDocumentPicker на iOS
-/// всегда открывался без фильтрационной блокировки провайдеров iCloud / «На iPhone».
 public let ragAllowedContentTypes: [UTType] = [
     .item,
     .data,
@@ -33,8 +36,123 @@ public let ragAllowedContentTypes: [UTType] = [
     .text
 ]
 
-/// Безопасно копирует выбранный пользователем файл (включая iCloud Drive и сторонние провайдеры «Файлов»)
-/// через NSFileCoordinator в песочницу чата.
+// MARK: - Структуры Манифеста, Паспорта документа и Swift Diff
+
+public struct RAGClauseEntry: Codable, Hashable {
+    public let clauseId: String
+    public let page: Int
+    public let sectionTitle: String
+    public let text: String
+}
+
+public struct RAGDocumentRecord: Codable, Identifiable, Hashable {
+    public var id: String { fileName }
+    public let fileName: String
+    public let pageCount: Int
+    public let charCount: Int
+    public let fileSizeBytes: Int64
+    public var isSelected: Bool
+    public let passportSummary: String
+    public let clauses: [RAGClauseEntry]
+}
+
+public struct RAGChatManifest: Codable {
+    public var documents: [RAGDocumentRecord]
+}
+
+public struct RAGHybridSearchHit {
+    public let text: String
+    public let source: String
+    public let page: String
+    public let section: String
+    public let score: Float
+}
+
+// MARK: - Управление манифестом и выбором файлов
+
+private func manifestFileURL(in ragURL: URL) -> URL {
+    ragURL.appendingPathComponent("RAG_manifest.json")
+}
+
+public func loadRAGManifest(ragURL: URL) -> RAGChatManifest {
+    let url = manifestFileURL(in: ragURL)
+    guard let data = try? Data(contentsOf: url),
+          let manifest = try? JSONDecoder().decode(RAGChatManifest.self, from: data) else {
+        return RAGChatManifest(documents: [])
+    }
+    return manifest
+}
+
+public func saveRAGManifest(_ manifest: RAGChatManifest, ragURL: URL) {
+    try? FileManager.default.createDirectory(at: ragURL, withIntermediateDirectories: true)
+    let url = manifestFileURL(in: ragURL)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted]
+    if let data = try? encoder.encode(manifest) {
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
+/// Переключает активность (галочку) конкретного файла. Минимум один файл всегда остаётся выбранным.
+public func setRAGDocumentSelected(fileName: String, isSelected: Bool, ragURL: URL) -> [RAGDocumentRecord] {
+    var manifest = loadRAGManifest(ragURL: ragURL)
+    guard let targetIdx = manifest.documents.firstIndex(where: { $0.fileName == fileName }) else {
+        return manifest.documents
+    }
+
+    if !isSelected {
+        let otherSelectedCount = manifest.documents.enumerated().filter { $0.offset != targetIdx && $0.element.isSelected }.count
+        if otherSelectedCount == 0 {
+            // Не позволяем снять последнюю галочку, чтобы поиск не оставался пустым
+            return manifest.documents
+        }
+    }
+
+    manifest.documents[targetIdx].isSelected = isSelected
+    saveRAGManifest(manifest, ragURL: ragURL)
+    return manifest.documents
+}
+
+/// Синхронизирует манифест с реальными файлами в папке `docs` чата (если файлы были добавлены ранее).
+public func syncRAGManifestWithDocs(docsRelDir: String, ragURL: URL) async -> [RAGDocumentRecord] {
+    var manifest = loadRAGManifest(ragURL: ragURL)
+    let targetExts = [".pdf", ".txt", ".md", ".log", ".csv", ".json", ".swift", ".py", ".yml", ".yaml"]
+    let diskList = getFileListByExts(dir: docsRelDir, exts: targetExts) ?? []
+    let diskNames = Set(diskList.compactMap { $0["file_name"] })
+
+    var changed = false
+    let beforeCount = manifest.documents.count
+    manifest.documents.removeAll { !diskNames.contains($0.fileName) }
+    if manifest.documents.count != beforeCount {
+        changed = true
+    }
+
+    if let docsBase = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(docsRelDir) {
+        for item in diskList {
+            guard let fName = item["file_name"] else { continue }
+            if !manifest.documents.contains(where: { $0.fileName == fName }) && manifest.documents.count < maxRagFilesPerChat {
+                let fileURL = docsBase.appendingPathComponent(fName)
+                if let record = buildDocumentRecord(from: fileURL, isSelected: true) {
+                    manifest.documents.append(record)
+                    changed = true
+                }
+            }
+        }
+    }
+
+    if !manifest.documents.isEmpty && !manifest.documents.contains(where: { $0.isSelected }) {
+        manifest.documents[0].isSelected = true
+        changed = true
+    }
+
+    if changed {
+        saveRAGManifest(manifest, ragURL: ragURL)
+    }
+    return manifest.documents
+}
+
+// MARK: - Безопасное копирование файла
+
 public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: String) -> URL? {
     let hasAccess = selectedFile.startAccessingSecurityScopedResource()
     defer {
@@ -50,7 +168,7 @@ public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: Str
     let destinationDir = documentsPath.appendingPathComponent(relDir)
     try? FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
 
-    let nativeReaderExts: Set<String> = ["pdf", "txt", "md", "json", "csv", "swift", "py", "js", "ts", "html", "xml", "yml", "yaml"]
+    let nativeReaderExts: Set<String> = ["pdf", "txt", "md", "json", "csv", "swift", "py", "js", "ts", "html", "xml", "yml", "yaml", "log"]
     var targetName = selectedFile.lastPathComponent
     let ext = selectedFile.pathExtension.lowercased()
     if ext.isEmpty || !nativeReaderExts.contains(ext) {
@@ -78,7 +196,6 @@ public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: Str
         return result
     }
 
-    // Прямой fallback, если NSFileCoordinator не потребовался
     do {
         if FileManager.default.fileExists(atPath: destinationFile.path) {
             try FileManager.default.removeItem(at: destinationFile)
@@ -91,10 +208,286 @@ public func copyDocumentForRAG(from selectedFile: URL, toRelativeDir relDir: Str
     }
 }
 
-private var embeddingModel: any EmbeddingsProtocol = DistilbertEmbeddingsCPUandGPU()
-private var distanceMetric: any DistanceMetricProtocol = CosineSimilarity()
+// MARK: - Постраничный парсинг PDF, склейка таблиц и Паспорт документа
+
+private struct ParsedPageContent {
+    let pageNumber: Int
+    let cleanedText: String
+    let sectionHeading: String
+}
+
+private func extractPagesFromDocument(at fileURL: URL) -> [ParsedPageContent] {
+    let ext = fileURL.pathExtension.lowercased()
+    if ext == "pdf", let pdfDoc = PDFDocument(url: fileURL) {
+        var rawPages: [(Int, String)] = []
+        for idx in 0..<pdfDoc.pageCount {
+            let pageText = pdfDoc.page(at: idx)?.string ?? ""
+            rawPages.append((idx + 1, pageText))
+        }
+        return normalizeAndCleanPages(rawPages)
+    }
+
+    if let rawText = try? String(contentsOf: fileURL, encoding: .utf8), !rawText.isEmpty {
+        let lines = rawText.components(separatedBy: .newlines)
+        let pageLinesCount = 45
+        var pages: [(Int, String)] = []
+        var pageNum = 1
+        var idx = 0
+        while idx < lines.count {
+            let end = min(idx + pageLinesCount, lines.count)
+            let chunk = lines[idx..<end].joined(separator: "\n")
+            pages.append((pageNum, chunk))
+            pageNum += 1
+            idx = end
+        }
+        return normalizeAndCleanPages(pages)
+    }
+
+    return []
+}
+
+private func normalizeAndCleanPages(_ rawPages: [(Int, String)]) -> [ParsedPageContent] {
+    // Находим повторяющиеся строки-шапки/подвалы реквизитов, встречающиеся на 3+ страницах
+    var lineFrequency: [String: Int] = [:]
+    for (_, text) in rawPages {
+        let uniqueLines = Set(
+            text.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.count >= 12 }
+        )
+        for line in uniqueLines {
+            lineFrequency[line, default: 0] += 1
+        }
+    }
+    let repeatedBoilerplate = Set(lineFrequency.filter { $0.value >= 3 }.keys)
+
+    var result: [ParsedPageContent] = []
+    var currentSection = "Общие положения"
+
+    for (pageNum, rawText) in rawPages {
+        let rawLines = rawText.components(separatedBy: .newlines)
+        var cleanedLines: [String] = []
+        var activeTableHeaders: [String] = []
+
+        for rawLine in rawLines {
+            let line = rawLine
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+
+            // Пропускаем повторяющиеся реквизиты после первого вхождения
+            if pageNum > 6 && repeatedBoilerplate.contains(line) {
+                continue
+            }
+
+            if isSectionHeaderLine(line) {
+                currentSection = String(line.prefix(90))
+                activeTableHeaders = []
+            }
+
+            // Обработка табличных строк вида `| кол1 | кол2 |`
+            if line.contains("|") {
+                let cells = line
+                    .split(separator: "|", omittingEmptySubsequences: false)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+
+                if cells.count >= 2 {
+                    let isHeaderRow = cells.contains { cell in
+                        let l = cell.lowercased()
+                        return l.contains("наименование") || l.contains("фамилия") || l.contains("страховая сумма") || l.contains("код услуги") || l.contains("номер телефона")
+                    }
+                    if isHeaderRow {
+                        activeTableHeaders = cells
+                        cleanedLines.append("Таблица [\(cells.joined(separator: " | "))]:")
+                        continue
+                    } else if !activeTableHeaders.isEmpty && activeTableHeaders.count == cells.count {
+                        var paired: [String] = []
+                        for i in 0..<cells.count {
+                            paired.append("\(activeTableHeaders[i]): \(cells[i])")
+                        }
+                        cleanedLines.append("• " + paired.joined(separator: "; "))
+                        continue
+                    }
+                }
+            }
+
+            cleanedLines.append(line)
+        }
+
+        let joined = cleanedLines.joined(separator: "\n")
+        if !joined.isEmpty {
+            result.append(ParsedPageContent(
+                pageNumber: pageNum,
+                cleanedText: joined,
+                sectionHeading: currentSection
+            ))
+        }
+    }
+
+    return result
+}
+
+private func isSectionHeaderLine(_ line: String) -> Bool {
+    let lower = line.lowercased()
+    if lower.hasPrefix("глава ") || lower.hasPrefix("раздел ") || lower.hasPrefix("приложение ") || lower.hasPrefix("статья ") {
+        return true
+    }
+    if line.range(of: "^(Глава|Раздел|Приложение|Статья)\\s+[0-9№]+", options: [.regularExpression, .caseInsensitive]) != nil {
+        return true
+    }
+    return false
+}
+
+private func extractClauses(from pages: [ParsedPageContent]) -> [RAGClauseEntry] {
+    var clauses: [RAGClauseEntry] = []
+    var currentClauseId = "Преамбула"
+    var currentPage = pages.first?.pageNumber ?? 1
+    var currentSection = pages.first?.sectionHeading ?? "Документ"
+    var bufferLines: [String] = []
+
+    let clauseStartRegex = try? NSRegularExpression(
+        pattern: "^(Глава\\s+\\d+|Приложение\\s+[№0-9]+|\\d+\\.\\d+(?:\\.\\d+)?\\.?|\\d+\\))\\s+",
+        options: [.caseInsensitive]
+    )
+
+    func flushClause() {
+        let text = bufferLines.joined(separator: " ")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.count >= 15 {
+            clauses.append(RAGClauseEntry(
+                clauseId: currentClauseId,
+                page: currentPage,
+                sectionTitle: currentSection,
+                text: text
+            ))
+        }
+        bufferLines.removeAll(keepingCapacity: true)
+    }
+
+    for page in pages {
+        let lines = page.cleanedText.components(separatedBy: .newlines)
+        for line in lines {
+            let nsLine = line as NSString
+            let range = NSRange(location: 0, length: nsLine.length)
+            if let match = clauseStartRegex?.firstMatch(in: line, options: [], range: range),
+               match.numberOfRanges >= 2 {
+                flushClause()
+                currentClauseId = nsLine.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                currentPage = page.pageNumber
+                currentSection = page.sectionHeading
+                bufferLines.append(line)
+            } else {
+                if bufferLines.isEmpty {
+                    currentPage = page.pageNumber
+                    currentSection = page.sectionHeading
+                }
+                bufferLines.append(line)
+            }
+        }
+    }
+    flushClause()
+    return clauses
+}
+
+private func buildDocumentRecord(from fileURL: URL, isSelected: Bool) -> RAGDocumentRecord? {
+    let pages = extractPagesFromDocument(at: fileURL)
+    guard !pages.isEmpty else { return nil }
+
+    let fullText = pages.map { $0.cleanedText }.joined(separator: "\n")
+    let clauses = extractClauses(from: pages)
+    let fileSize = Int64(fileSize(fromPath: fileURL.path) ?? 0)
+    let passport = generateDocumentPassport(
+        fileName: fileURL.lastPathComponent,
+        pages: pages,
+        fullText: fullText
+    )
+
+    return RAGDocumentRecord(
+        fileName: fileURL.lastPathComponent,
+        pageCount: pages.count,
+        charCount: fullText.count,
+        fileSizeBytes: fileSize,
+        isSelected: isSelected,
+        passportSummary: passport,
+        clauses: clauses
+    )
+}
+
+/// Строит компактный структурный «Паспорт документа» (~1 100 символов), чтобы модель всегда видела картину всего файла.
+private func generateDocumentPassport(fileName: String, pages: [ParsedPageContent], fullText: String) -> String {
+    var lines: [String] = []
+    lines.append("ПАСПОРТ ДОКУМЕНТА «\(fileName)» (Всего страниц: \(pages.count), объём: \(fullText.count) знаков):")
+
+    // 1. Первые вводные строки документа (шапка, стороны, номер, дата)
+    if let firstPage = pages.first {
+        let headerSnippet = firstPage.cleanedText
+            .components(separatedBy: .newlines)
+            .prefix(6)
+            .joined(separator: " ")
+        lines.append("• Реквизиты/Вводная часть: \(String(headerSnippet.prefix(340)))")
+    }
+
+    // 2. Ключевые суммы, даты, ИИН/БИН и коды
+    let numbersSummary = extractKeyEntitiesSummary(from: fullText)
+    if !numbersSummary.isEmpty {
+        lines.append("• Ключевые суммы, даты и идентификаторы: \(numbersSummary)")
+    }
+
+    // 3. Постраничное оглавление разделов
+    var pageMap: [String] = []
+    for p in pages {
+        let preview = p.cleanedText
+            .components(separatedBy: .newlines)
+            .first(where: { $0.count >= 12 }) ?? p.sectionHeading
+        pageMap.append("Стр.\(p.pageNumber) [\(p.sectionHeading)]: \(String(preview.prefix(65)))")
+    }
+    lines.append("• Оглавление по страницам:\n  " + pageMap.joined(separator: "\n  "))
+
+    let rawPassport = lines.joined(separator: "\n")
+    return String(rawPassport.prefix(1350))
+}
+
+private func extractKeyEntitiesSummary(from text: String) -> String {
+    var found: [String] = []
+
+    let patterns: [(String, String)] = [
+        ("Даты", "\\b\\d{2}\\.\\d{2}\\.\\d{4}\\b"),
+        ("Суммы", "\\b\\d{1,3}(?:[\\s\\u00A0]\\d{3})+(?:[.,]\\d+)?\\s*(?:тенге|₸|руб|₽|USD|\\$|EUR|€)?"),
+        ("ИИН/БИН", "(?:ИИН|БИН)[:\\s№]*\\d{12}")
+    ]
+
+    let nsText = text as NSString
+    let fullRange = NSRange(location: 0, length: nsText.length)
+
+    for (label, pattern) in patterns {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+        let matches = regex.matches(in: text, options: [], range: fullRange)
+        var uniqueVals: [String] = []
+        for m in matches {
+            let val = nsText.substring(with: m.range)
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if val.count >= 4 && !uniqueVals.contains(val) {
+                uniqueVals.append(val)
+            }
+            if uniqueVals.count >= 5 { break }
+        }
+        if !uniqueVals.isEmpty {
+            found.append("\(label): \(uniqueVals.joined(separator: ", "))")
+        }
+    }
+
+    return found.joined(separator: "; ")
+}
+
+// MARK: - Нарезка чанков и векторный индекс
+
+private var embeddingModel: any EmbeddingsProtocol = MultiQAMiniLMEmbeddings()
+private var distanceMetric: any DistanceMetricProtocol = DotProduct()
 private var currentTokenizer: any TokenizerProtocol = BertTokenizer()
-private var currentSplitter: any TextSplitterProtocol = TokenSplitter(withTokenizer: BertTokenizer())
+private var currentSplitter: any TextSplitterProtocol = RecursiveTokenSplitter(withTokenizer: BertTokenizer())
 private var similarityIndex: SimilarityIndex?
 
 public func updateIndexComponents(currentModel: EmbeddingModelType,
@@ -134,86 +527,75 @@ public func updateIndexComponents(currentModel: EmbeddingModelType,
     }
 }
 
-private func fetchFolderContents(url: URL) async {
-    scannedTargetURL = url
-    var folderContentsToShow: [DiskItem] = []
-    if Files.isDirectory(url: url) {
-        if let folder = await files.scanDirectory(url: url) {
-            folderContentsToShow.append(folder)
-        }
-    } else if let childItem = await files.scanFile(url: url) {
-        folderContentsToShow.append(childItem)
-    }
-    folderContents = folderContentsToShow.sorted { $0.diskSize > $1.diskSize }
-}
-
 func getTokenLength(_ text: String) -> Int {
     return BertTokenizer().tokenize(text: text).count
 }
 
-private func collectFallbackTextFiles(at url: URL) -> [Files.FileTextContents] {
-    var collected: [Files.FileTextContents] = []
-    let fm = FileManager.default
-    var fileURLs: [URL] = []
+private func buildSmartChunksForDocument(record: RAGDocumentRecord, chunkSize: Int, chunkOverlap: Int) -> [(id: String, text: String, metadata: [String: String])] {
+    let targetSize = max(chunkSize, defaultSmartChunkSize)
+    let overlap = max(chunkOverlap, defaultSmartChunkOverlap)
 
-    if Files.isDirectory(url: url) {
-        if let items = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            fileURLs = items.filter { !Files.isDirectory(url: $0) }
-        }
-    } else {
-        fileURLs = [url]
+    var chunks: [(id: String, text: String, metadata: [String: String])] = []
+    var currentBuffer = ""
+    var currentPage = record.clauses.first?.page ?? 1
+    var currentSection = record.clauses.first?.sectionTitle ?? "Документ"
+
+    func commitBuffer() {
+        let clean = currentBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let taggedText = "[\(record.fileName) | Стр. \(currentPage) | \(currentSection)]\n\(clean)"
+        chunks.append((
+            id: UUID().uuidString,
+            text: taggedText,
+            metadata: [
+                "source": record.fileName,
+                "page": "\(currentPage)",
+                "section": currentSection
+            ]
+        ))
     }
 
-    for fileURL in fileURLs {
-        if let rawText = try? String(contentsOf: fileURL, encoding: .utf8), !rawText.isEmpty {
-            collected.append(Files.FileTextContents(id: UUID(), text: rawText, fileUrl: fileURL))
-        }
-    }
-    return collected
-}
-
-private func splitTextFromFiles(chunkSize: Int, chunkOverlap: Int) {
-    guard let folderContents = folderContents else { return }
-    var fileInfoArray = Files.extractText(fromDiskItems: folderContents)
-
-    if fileInfoArray.isEmpty, let targetURL = scannedTargetURL {
-        fileInfoArray = collectFallbackTextFiles(at: targetURL)
-    }
-
-    var chunkTextArray: [String] = []
-    var chunkTextIds: [String] = []
-    var chunkTextMetadata: [[String: String]] = []
-
-    for fileInfo in fileInfoArray {
-        let (chunks, _) = currentSplitter.split(text: fileInfo.text, chunkSize: chunkSize, overlapSize: chunkOverlap)
-        for chunk in chunks {
-            chunkTextIds.append(UUID().uuidString)
-            chunkTextArray.append(chunk)
-            chunkTextMetadata.append(["source": fileInfo.fileUrl.lastPathComponent])
+    for clause in record.clauses {
+        if currentBuffer.isEmpty {
+            currentPage = clause.page
+            currentSection = clause.sectionTitle
+            currentBuffer = clause.text
+        } else if currentBuffer.count + clause.text.count + 1 <= targetSize && clause.page == currentPage {
+            currentBuffer += "\n" + clause.text
+        } else {
+            commitBuffer()
+            let tail = currentBuffer.count > overlap ? String(currentBuffer.suffix(overlap)) : ""
+            currentPage = clause.page
+            currentSection = clause.sectionTitle
+            currentBuffer = tail.isEmpty ? clause.text : (tail + "\n" + clause.text)
         }
     }
+    commitBuffer()
 
-    folderTextIds = chunkTextIds
-    folderTextChunks = chunkTextArray
-    folderTextMetadata = chunkTextMetadata
-}
-
-private func generateIndexFromChunks() async {
-    guard let folderTextIds = folderTextIds,
-          let folderTextChunks = folderTextChunks,
-          let folderTextMetadata = folderTextMetadata else { return }
-
-    let index = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
-    await index.addItems(ids: folderTextIds, texts: folderTextChunks, metadata: folderTextMetadata)
-    similarityIndex = index
+    return chunks
 }
 
 public func removeFileFromIndex(fileName: String?, ragURL: URL?, onlyCheck: Bool = false) async -> Bool {
     guard let fName = fileName, let ragURL = ragURL else { return false }
-    await loadExistingIndex(url: ragURL, name: "RAG_index")
 
-    guard let currentIndex = similarityIndex else { return false }
-    var exist = false
+    var manifest = loadRAGManifest(ragURL: ragURL)
+    let existsInManifest = manifest.documents.contains { $0.fileName == fName }
+    if onlyCheck && existsInManifest {
+        return true
+    }
+
+    if !onlyCheck && existsInManifest {
+        manifest.documents.removeAll { $0.fileName == fName }
+        if !manifest.documents.isEmpty && !manifest.documents.contains(where: { $0.isSelected }) {
+            manifest.documents[0].isSelected = true
+        }
+        saveRAGManifest(manifest, ragURL: ragURL)
+    }
+
+    await loadExistingIndex(url: ragURL, name: "RAG_index")
+    guard let currentIndex = similarityIndex else { return existsInManifest }
+
+    var exist = existsInManifest
     for element in currentIndex.indexItems where element.metadata["source"] == fName {
         exist = true
         if onlyCheck {
@@ -221,7 +603,10 @@ public func removeFileFromIndex(fileName: String?, ragURL: URL?, onlyCheck: Bool
         }
         similarityIndex?.removeItem(id: element.id)
     }
-    saveIndex(url: ragURL, name: "RAG_index")
+
+    if !onlyCheck {
+        saveIndex(url: ragURL, name: "RAG_index")
+    }
     return exist
 }
 
@@ -232,41 +617,339 @@ public func addFileToIndex(fileURL: URL?, ragURL: URL?,
                            customChunkSize: Int? = nil,
                            customChunkOverlap: Int? = nil) async {
     guard let fileURL = fileURL, let ragURL = ragURL else { return }
-    let effectiveChunkSize = customChunkSize ?? chunkSize
-    let effectiveChunkOverlap = customChunkOverlap ?? chunkOverlap
 
-    let fileExist = await removeFileFromIndex(fileName: fileURL.lastPathComponent, ragURL: ragURL, onlyCheck: true)
-    if fileExist { return }
+    var manifest = loadRAGManifest(ragURL: ragURL)
+    if manifest.documents.contains(where: { $0.fileName == fileURL.lastPathComponent }) {
+        return
+    }
+    if manifest.documents.count >= maxRagFilesPerChat {
+        return
+    }
 
-    await fetchFolderContents(url: fileURL)
-    splitTextFromFiles(chunkSize: effectiveChunkSize, chunkOverlap: effectiveChunkOverlap)
+    guard let record = buildDocumentRecord(from: fileURL, isSelected: true) else {
+        return
+    }
+
+    manifest.documents.append(record)
+    saveRAGManifest(manifest, ragURL: ragURL)
+
+    let effectiveChunkSize = max(customChunkSize ?? defaultSmartChunkSize, defaultSmartChunkSize)
+    let effectiveChunkOverlap = max(customChunkOverlap ?? defaultSmartChunkOverlap, defaultSmartChunkOverlap)
+
     updateIndexComponents(currentModel: currentModel, comparisonAlgorithm: comparisonAlgorithm, chunkMethod: chunkMethod)
     await loadExistingIndex(url: ragURL, name: "RAG_index")
 
     if similarityIndex == nil {
-        await BuildNewIndex(searchUrl: ragURL.appendingPathComponent("docs"),
-                            chunkSize: effectiveChunkSize,
-                            chunkOverlap: effectiveChunkOverlap)
-        if similarityIndex == nil {
-            similarityIndex = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
-        }
+        similarityIndex = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
     }
 
-    guard let folderTextIds = folderTextIds,
-          let folderTextChunks = folderTextChunks,
-          let folderTextMetadata = folderTextMetadata,
-          let index = similarityIndex else {
-        return
-    }
+    let builtChunks = buildSmartChunksForDocument(
+        record: record,
+        chunkSize: effectiveChunkSize,
+        chunkOverlap: effectiveChunkOverlap
+    )
 
-    await index.addItems(ids: folderTextIds, texts: folderTextChunks, metadata: folderTextMetadata)
+    guard !builtChunks.isEmpty, let index = similarityIndex else { return }
+
+    await index.addItems(
+        ids: builtChunks.map { $0.id },
+        texts: builtChunks.map { $0.text },
+        metadata: builtChunks.map { $0.metadata }
+    )
     similarityIndex = index
     saveIndex(url: ragURL, name: "RAG_index")
 }
 
+// MARK: - Гибридный поиск (Русские леммы NLTagger + Точные слова/цифры + Векторы + Квота по файлам)
+
 public func searchIndexWithQuery(query: String, top: Int) async -> [SimilarityIndex.SearchResult]? {
     return await similarityIndex?.search(query, top: top, metric: distanceMetric)
 }
+
+public func hybridSearchDocuments(
+    query: String,
+    ragURL: URL,
+    top: Int = 5
+) async -> [RAGHybridSearchHit] {
+    let manifest = loadRAGManifest(ragURL: ragURL)
+    let activeDocs = manifest.documents.filter { $0.isSelected }
+    let activeFileNames = Set(activeDocs.map { $0.fileName })
+    guard !activeFileNames.isEmpty else { return [] }
+
+    if similarityIndex == nil {
+        await loadExistingIndex(url: ragURL, name: "RAG_index")
+    }
+    guard let index = similarityIndex else { return [] }
+
+    let candidateItems = index.indexItems.filter { item in
+        if let src = item.metadata["source"] {
+            return activeFileNames.contains(src)
+        }
+        return false
+    }
+    guard !candidateItems.isEmpty else { return [] }
+
+    // 1. Векторные оценки (если индекс вернул результаты)
+    let rawVectorResults = await index.search(query, top: max(top * 4, 16), metric: distanceMetric)
+    var vectorScoresById: [String: Float] = [:]
+    for res in rawVectorResults {
+        vectorScoresById[res.id] = max(0, res.score)
+    }
+
+    // 2. Лексические оценки по русским леммам и точным цифрам/кодам
+    let queryLemmas = extractRussianLemmas(from: query)
+    let queryNumbers = extractExactNumbers(from: query)
+
+    var scoredHits: [RAGHybridSearchHit] = []
+    for item in candidateItems {
+        let docLemmas = extractRussianLemmas(from: item.text)
+        let docNumbers = extractExactNumbers(from: item.text)
+
+        var lemmaScore: Float = 0
+        if !queryLemmas.isEmpty {
+            let matches = queryLemmas.intersection(docLemmas).count
+            lemmaScore = Float(matches) / Float(queryLemmas.count)
+        }
+
+        var exactNumberBonus: Float = 0
+        if !queryNumbers.isEmpty {
+            let numMatches = queryNumbers.intersection(docNumbers).count
+            exactNumberBonus = Float(numMatches) / Float(queryNumbers.count) * 0.35
+        }
+
+        let vecScore = vectorScoresById[item.id] ?? 0
+        let totalScore = (lemmaScore * 0.55) + (vecScore * 0.30) + exactNumberBonus
+
+        scoredHits.append(RAGHybridSearchHit(
+            text: item.text,
+            source: item.metadata["source"] ?? "Документ",
+            page: item.metadata["page"] ?? "?",
+            section: item.metadata["section"] ?? "",
+            score: totalScore
+        ))
+    }
+
+    let sorted = scoredHits.sorted { $0.score > $1.score }
+
+    // 3. Multi-Doc Quota: если выбраны 2 файла, гарантируем минимум 2 лучших фрагмента из каждого файла
+    if activeFileNames.count >= 2 {
+        var balanced: [RAGHybridSearchHit] = []
+        let perDocQuota = max(2, top / activeFileNames.count)
+        for fileName in activeFileNames.sorted() {
+            let docHits = sorted.filter { $0.source == fileName }.prefix(perDocQuota)
+            balanced.append(contentsOf: docHits)
+        }
+        let usedTexts = Set(balanced.map { $0.text })
+        for hit in sorted where balanced.count < max(top, 6) {
+            if !usedTexts.contains(hit.text) {
+                balanced.append(hit)
+            }
+        }
+        return balanced
+    }
+
+    return Array(sorted.prefix(max(top, 5)))
+}
+
+private func extractRussianLemmas(from text: String) -> Set<String> {
+    var result = Set<String>()
+    let lower = text.lowercased()
+    let tagger = NLTagger(tagSchemes: [.lemma])
+    tagger.string = lower
+    tagger.enumerateTags(
+        in: lower.startIndex..<lower.endIndex,
+        unit: .word,
+        scheme: .lemma,
+        options: [.omitPunctuation, .omitWhitespace]
+    ) { tag, range in
+        let raw = String(lower[range])
+        let lemma = (tag?.rawValue ?? raw).lowercased()
+        if lemma.count >= 2 {
+            result.insert(lemma)
+        }
+        return true
+    }
+    return result
+}
+
+private func extractExactNumbers(from text: String) -> Set<String> {
+    var numbers = Set<String>()
+    let pattern = "\\b\\d+(?:[.,]\\d+)?\\b"
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return numbers }
+    let ns = text as NSString
+    let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+    for m in matches {
+        let val = ns.substring(with: m.range)
+        if val.count >= 2 {
+            numbers.insert(val)
+        }
+    }
+    return numbers
+}
+
+// MARK: - Пословный Swift Diff для сравнения двух редакций договора («до» и «после»)
+
+public func isComparisonQuery(_ query: String) -> Bool {
+    let lower = query.lowercased()
+    let triggers = [
+        "сравни", "сравнен", "отлич", "измен", "правк", "редакц", "разниц", "что нового",
+        "поменял", "добавил", "удалил", "исключил", "до и после", "diff", "compare", "difference", "change"
+    ]
+    return triggers.contains { lower.contains($0) }
+}
+
+/// Строит компактный отчёт о различиях с подсветкой «игры слов» (`[-было-] / [+стало+]`) между двумя активными файлами.
+public func buildActiveDocumentsDiffReport(ragURL: URL, maxChars: Int = 2600) -> String {
+    let manifest = loadRAGManifest(ragURL: ragURL)
+    let activeDocs = manifest.documents.filter { $0.isSelected }
+    guard activeDocs.count == 2 else { return "" }
+
+    let docA = activeDocs[0]
+    let docB = activeDocs[1]
+
+    var diffBlocks: [String] = []
+    let maxCount = max(docA.clauses.count, docB.clauses.count)
+
+    // Сопоставляем пункты по clauseId или позиции
+    var matchedBIndices = Set<Int>()
+
+    for clauseA in docA.clauses {
+        if let idxB = docB.clauses.enumerated().first(where: { idx, cB in
+            !matchedBIndices.contains(idx) && cB.clauseId == clauseA.clauseId && clauseA.clauseId != "Преамбула"
+        })?.offset {
+            matchedBIndices.insert(idxB)
+            let clauseB = docB.clauses[idxB]
+            if normalizeForDiff(clauseA.text) != normalizeForDiff(clauseB.text) {
+                let wordDiff = highlightWordLevelDiff(oldText: clauseA.text, newText: clauseB.text)
+                diffBlocks.append("• [Пункт \(clauseA.clauseId) | Стр. \(clauseA.page) -> Стр. \(clauseB.page) — ИЗМЕНЁН]:\n  \(wordDiff)")
+            }
+        } else {
+            // Ищем наиболее похожий пункт в docB
+            if let bestMatch = findBestMatchingClause(for: clauseA, in: docB.clauses, excluding: matchedBIndices) {
+                matchedBIndices.insert(bestMatch.index)
+                let clauseB = docB.clauses[bestMatch.index]
+                if normalizeForDiff(clauseA.text) != normalizeForDiff(clauseB.text) {
+                    let wordDiff = highlightWordLevelDiff(oldText: clauseA.text, newText: clauseB.text)
+                    diffBlocks.append("• [Пункт \(clauseA.clauseId) / \(clauseB.clauseId) — ИЗМЕНЁН]:\n  \(wordDiff)")
+                }
+            } else {
+                diffBlocks.append("• [Пункт \(clauseA.clauseId) | Стр. \(clauseA.page) — УДАЛЁН из «\(docB.fileName)»]:\n  [- \(String(clauseA.text.prefix(260))) -]")
+            }
+        }
+    }
+
+    for (idxB, clauseB) in docB.clauses.enumerated() where !matchedBIndices.contains(idxB) {
+        diffBlocks.append("• [Пункт \(clauseB.clauseId) | Стр. \(clauseB.page) — ДОБАВЛЕН в «\(docB.fileName)»]:\n  [+ \(String(clauseB.text.prefix(260))) +]")
+    }
+
+    _ = maxCount
+    if diffBlocks.isEmpty {
+        return "[СРАВНЕНИЕ ДОКУМЕНТОВ: «\(docA.fileName)» и «\(docB.fileName)»]\nТексты обоих документов полностью идентичны, различий не обнаружено."
+    }
+
+    var header = "[СРАВНЕНИЕ РЕДАКЦИЙ: «\(docA.fileName)» (БЫЛО) vs «\(docB.fileName)» (СТАЛО)]\nНайдено отличий: \(diffBlocks.count). Внимание на выделенные слова [-было-] и [+стало+]:"
+    var used = header.count
+    for block in diffBlocks {
+        if used + block.count + 2 > maxChars {
+            header += "\n... (показаны основные отличия в пределах лимита контекста)"
+            break
+        }
+        header += "\n\n" + block
+        used += block.count + 2
+    }
+
+    return header
+}
+
+private func normalizeForDiff(_ text: String) -> String {
+    return text
+        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func findBestMatchingClause(
+    for target: RAGClauseEntry,
+    in candidates: [RAGClauseEntry],
+    excluding used: Set<Int>
+) -> (index: Int, score: Float)? {
+    let targetLemmas = extractRussianLemmas(from: target.text)
+    guard !targetLemmas.isEmpty else { return nil }
+
+    var bestIdx: Int?
+    var bestScore: Float = 0
+
+    for (idx, cand) in candidates.enumerated() where !used.contains(idx) {
+        let candLemmas = extractRussianLemmas(from: cand.text)
+        let inter = targetLemmas.intersection(candLemmas).count
+        let union = targetLemmas.union(candLemmas).count
+        let jaccard = union > 0 ? Float(inter) / Float(union) : 0
+        if jaccard > bestScore {
+            bestScore = jaccard
+            bestIdx = idx
+        }
+    }
+
+    if let idx = bestIdx, bestScore >= 0.45 {
+        return (idx, bestScore)
+    }
+    return nil
+}
+
+/// Подсвечивает отличия на уровне слов с помощью стандартного Swift `CollectionDifference`.
+private func highlightWordLevelDiff(oldText: String, newText: String) -> String {
+    let oldTokens = oldText.split(separator: " ").map(String.init)
+    let newTokens = newText.split(separator: " ").map(String.init)
+
+    let diff = newTokens.difference(from: oldTokens)
+    if diff.isEmpty {
+        return String(newText.prefix(320))
+    }
+
+    var removedIndices = Set<Int>()
+    var insertedMap: [Int: [String]] = [:]
+
+    for change in diff {
+        switch change {
+        case .remove(let offset, _, _):
+            removedIndices.insert(offset)
+        case .insert(let offset, let element, _):
+            insertedMap[offset, default: []].append(element)
+        }
+    }
+
+    var resultTokens: [String] = []
+    var oldIdx = 0
+    var newIdx = 0
+
+    while oldIdx < oldTokens.count || newIdx < newTokens.count {
+        if let inserted = insertedMap[newIdx], !inserted.isEmpty {
+            resultTokens.append("[+\(inserted.joined(separator: " "))+]")
+            newIdx += inserted.count
+            continue
+        }
+        if oldIdx < oldTokens.count && removedIndices.contains(oldIdx) {
+            resultTokens.append("[-\(oldTokens[oldIdx])-]")
+            oldIdx += 1
+            continue
+        }
+        if oldIdx < oldTokens.count && newIdx < newTokens.count {
+            resultTokens.append(newTokens[newIdx])
+            oldIdx += 1
+            newIdx += 1
+        } else if newIdx < newTokens.count {
+            resultTokens.append("[+\(newTokens[newIdx])+]")
+            newIdx += 1
+        } else {
+            resultTokens.append("[-\(oldTokens[oldIdx])-]")
+            oldIdx += 1
+        }
+    }
+
+    let joined = resultTokens.joined(separator: " ")
+    return String(joined.prefix(460))
+}
+
+// MARK: - Сохранение / загрузка индекса
 
 func saveIndex(url: URL, name: String) {
     guard let index = similarityIndex else { return }
@@ -275,9 +958,27 @@ func saveIndex(url: URL, name: String) {
 
 func BuildNewIndex(searchUrl: URL?, chunkSize: Int, chunkOverlap: Int) async {
     guard let searchUrl = searchUrl else { return }
-    await fetchFolderContents(url: searchUrl)
-    splitTextFromFiles(chunkSize: chunkSize, chunkOverlap: chunkOverlap)
-    await generateIndexFromChunks()
+    let ragURL = searchUrl.deletingLastPathComponent()
+    let docsRelDir = GetRagDirRelPath(chat_name: ragURL.lastPathComponent) + "/docs"
+    let records = await syncRAGManifestWithDocs(docsRelDir: docsRelDir, ragURL: ragURL)
+
+    let index = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
+    for record in records {
+        let builtChunks = buildSmartChunksForDocument(
+            record: record,
+            chunkSize: max(chunkSize, defaultSmartChunkSize),
+            chunkOverlap: max(chunkOverlap, defaultSmartChunkOverlap)
+        )
+        if !builtChunks.isEmpty {
+            await index.addItems(
+                ids: builtChunks.map { $0.id },
+                texts: builtChunks.map { $0.text },
+                metadata: builtChunks.map { $0.metadata }
+            )
+        }
+    }
+    similarityIndex = index
+    saveIndex(url: ragURL, name: "RAG_index")
 }
 
 func loadExistingIndex(url: URL, name: String) async {
