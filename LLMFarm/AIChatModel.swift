@@ -38,6 +38,7 @@ final class AIChatModel: ObservableObject {
     private var state_dump_path: String = ""
     private var title_backup = ""
     private var messages_lock = NSLock()
+    private var activeGenerationID: UUID? = nil
 
     public var ragUrl: URL
     private var ragTop: Int = 5
@@ -97,7 +98,7 @@ final class AIChatModel: ObservableObject {
         self.ragDocuments = updated
     }
 
-    /// Загружает RAG-индекс из директории чата (используется в том числе из `OneShortQuery`).
+    /// Загружает RAG-индекс из директории чата и при необходимости доиндексирует документы из манифеста.
     public func LoadRAGIndex(ragURL: URL) async {
         updateIndexComponents(
             currentModel: self.currentModel,
@@ -107,6 +108,7 @@ final class AIChatModel: ObservableObject {
         await loadExistingIndex(url: ragURL, name: "RAG_index")
         let docsRelDir = GetRagDirRelPath(chat_name: self.chat_name) + "/docs"
         self.ragDocuments = await syncRAGManifestWithDocs(docsRelDir: docsRelDir, ragURL: ragURL)
+        await ensureDocumentsIndexed(ragURL: ragURL, chunkSize: self.chunkSize, chunkOverlap: self.chunkOverlap)
         self.ragIndexLoaded = true
     }
 
@@ -362,23 +364,40 @@ final class AIChatModel: ObservableObject {
         self.thinkBuffer = ""
     }
 
-    public func stop_predict(is_error: Bool = false) {
-        self.chat?.flagExit = true
+    /// Единая точка завершения генерации (вызывается как из `completion` C++, так и при принудительной остановке `stop_predict`).
+    private func finalizeGeneration(
+        generationID: UUID,
+        completionText: String = "",
+        sourcesFooter: String = "",
+        reason: String = "Completed",
+        isError: Bool = false
+    ) {
+        guard self.activeGenerationID == generationID else { return }
+        self.activeGenerationID = nil
+
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
         self.total_sec = max(elapsed, 0.001)
+        let generatedCount = self.numberOfTokens
+        let speed = Double(generatedCount) / self.total_sec
 
         var finalizedMessage: Message?
         messages_lock.lock()
         if !messages.isEmpty {
             let idx = messages.endIndex - 1
-            let cleanedText = self.sanitizeAssistantResponse(messages[idx].text)
-            messages[idx].text = cleanedText
-            if messages[idx].state == .predicting || messages[idx].state == .none {
-                messages[idx].state = .predicted(totalSecond: self.total_sec)
-                messages[idx].tok_sec = Double(self.numberOfTokens) / self.total_sec
+            let rawBase = messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? completionText
+                : messages[idx].text
+            var cleanedText = self.sanitizeAssistantResponse(rawBase)
+            if !cleanedText.isEmpty && !sourcesFooter.isEmpty {
+                cleanedText += sourcesFooter
             }
-            if is_error {
+            messages[idx].text = cleanedText
+            messages[idx].tokens_count = generatedCount
+            messages[idx].tok_sec = speed
+            if isError {
                 messages[idx].state = .error
+            } else {
+                messages[idx].state = .predicted(totalSecond: self.total_sec)
             }
             finalizedMessage = messages[idx]
         }
@@ -392,16 +411,40 @@ final class AIChatModel: ObservableObject {
         }
 
         self.predicting = false
-        self.tok_sec = Double(self.numberOfTokens) / self.total_sec
+        self.tok_sec = speed
+        self.numberOfTokens = 0
+        self.action_button_icon = "paperplane"
+        self.AI_typing += 1
+        self.resetThinkingState()
+        self.state = isError ? .none : .completed
+
+        InferenceDiagnosticsManager.shared.finishSession(
+            reason: reason,
+            durationSec: self.total_sec
+        )
+        self.save_chat_history_and_state()
+
+        if isError {
+            self.chat = nil
+        }
+    }
+
+    public func stop_predict(is_error: Bool = false) {
+        self.chat?.flagExit = true
+        if let genID = self.activeGenerationID {
+            self.finalizeGeneration(
+                generationID: genID,
+                reason: is_error ? "Error / Aborted" : "Stopped (stop_word or user)",
+                isError: is_error
+            )
+            return
+        }
+
+        self.predicting = false
         self.numberOfTokens = 0
         self.action_button_icon = "paperplane"
         self.AI_typing = 0
         self.resetThinkingState()
-        InferenceDiagnosticsManager.shared.finishSession(
-            reason: is_error ? "Error / Aborted" : "Stopped (stop_word or user)",
-            durationSec: self.total_sec
-        )
-        self.save_chat_history_and_state()
         if is_error {
             self.chat = nil
         }
@@ -419,7 +462,11 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
-    public func process_predicted_str(_ str: String, _ time: Double, _ message: inout Message) -> Bool {
+    public func process_predicted_str(_ str: String, _ time: Double, _ message: inout Message, generationID: UUID) -> Bool {
+        guard self.activeGenerationID == generationID else {
+            return false
+        }
+
         let check = check_stop_words(str, &message.text)
         if !check {
             update_last_message(&message, force: true)
@@ -431,11 +478,6 @@ final class AIChatModel: ObservableObject {
         }
 
         self.numberOfTokens += 1
-        let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
-        if shouldBreakLoop {
-            self.stop_predict()
-            return false
-        }
 
         if self.answerStarted {
             message.state = .predicting
@@ -538,6 +580,8 @@ final class AIChatModel: ObservableObject {
             return
         }
 
+        let generationID = UUID()
+        self.activeGenerationID = generationID
         chatObj.flagExit = false
         self.predicting = true
         self.numberOfTokens = 0
@@ -545,7 +589,7 @@ final class AIChatModel: ObservableObject {
         self.resetThinkingState()
         self.start_predicting_time = DispatchTime.now()
 
-        var assistantMsg = Message(sender: .system, state: .none, text: "", tok_sec: 0)
+        let assistantMsg = Message(sender: .system, state: .none, text: "", tok_sec: 0)
         appendMessageSafe(assistantMsg)
         self.AI_typing += 1
 
@@ -587,55 +631,68 @@ final class AIChatModel: ObservableObject {
         )
 
         let imgPath: String? = (attachment_type == "img") ? attachment : nil
-        var completionResult = ""
+        let capturedSourcesFooter = sourcesFooter
+
+        // Потокобезопасный буфер для синхронного приёма токенов из C++ до переключения на MainActor
+        let streamLock = NSLock()
+        var bufferedRawText = ""
+        var completionArrived = false
+        var completionFinalString = ""
 
         chatObj.conversation(
             groundedPrompt,
             { str, time in
-                _ = self.process_predicted_str(str, time, &assistantMsg)
+                // Синхронно фиксируем каждый токен в диагностике до любых async-очередей
+                let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
+                streamLock.lock()
+                bufferedRawText += str
+                streamLock.unlock()
+
+                if shouldBreakLoop {
+                    chatObj.flagExit = true
+                }
+
+                DispatchQueue.main.async {
+                    if shouldBreakLoop {
+                        self.stop_predict()
+                        return
+                    }
+                    var msgCopy = assistantMsg
+                    self.messages_lock.lock()
+                    if let last = self.messages.last, last.id == assistantMsg.id {
+                        msgCopy = last
+                    }
+                    self.messages_lock.unlock()
+
+                    _ = self.process_predicted_str(str, time, &msgCopy, generationID: generationID)
+                }
             },
             nil,
             { finalStr in
-                completionResult = finalStr
+                streamLock.lock()
+                completionArrived = true
+                completionFinalString = finalStr
+                let fallbackAccumulated = bufferedRawText
+                streamLock.unlock()
+
+                _ = completionArrived
+                let resolvedText = completionFinalString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? fallbackAccumulated
+                    : completionFinalString
+
+                DispatchQueue.main.async {
+                    self.finalizeGeneration(
+                        generationID: generationID,
+                        completionText: resolvedText,
+                        sourcesFooter: capturedSourcesFooter,
+                        reason: "Completed",
+                        isError: false
+                    )
+                }
             },
             system_prompt: finalSystemPrompt,
             img_path: imgPath
         )
-
-        if !chatObj.flagExit && self.predicting {
-            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
-            self.total_sec = max(elapsed, 0.001)
-            let baseText = assistantMsg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? completionResult
-                : assistantMsg.text
-            var finalAnswer = self.sanitizeAssistantResponse(baseText)
-            if !finalAnswer.isEmpty && !sourcesFooter.isEmpty {
-                finalAnswer += sourcesFooter
-            }
-
-            assistantMsg.text = finalAnswer
-            assistantMsg.state = .predicted(totalSecond: self.total_sec)
-            assistantMsg.tok_sec = Double(self.numberOfTokens) / self.total_sec
-            self.update_last_message(&assistantMsg, force: true)
-
-            if !finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: finalAnswer)
-            }
-            VoiceAssistantManager.shared.appendStreamingText(finalAnswer, messageID: assistantMsg.id, isFinal: true)
-
-            self.predicting = false
-            self.tok_sec = assistantMsg.tok_sec
-            self.numberOfTokens = 0
-            self.action_button_icon = "paperplane"
-            self.AI_typing = 0
-            self.resetThinkingState()
-            self.state = .completed
-            InferenceDiagnosticsManager.shared.finishSession(
-                reason: "Completed",
-                durationSec: self.total_sec
-            )
-            self.save_chat_history_and_state()
-        }
     }
 
     private func prepareDynamicContext(
@@ -705,6 +762,8 @@ final class AIChatModel: ObservableObject {
 
         if !self.ragIndexLoaded {
             await self.LoadRAGIndex(ragURL: self.ragUrl)
+        } else {
+            await ensureDocumentsIndexed(ragURL: self.ragUrl, chunkSize: self.chunkSize, chunkOverlap: self.chunkOverlap)
         }
 
         let activeDocs = self.ragDocuments.filter { $0.isSelected }
@@ -720,7 +779,6 @@ final class AIChatModel: ObservableObject {
 
         var usedChars = sections.joined(separator: "\n").count
 
-        // 1. Паспорт каждого активного документа (модель видит структуру всего документа целиком)
         for doc in activeDocs {
             if usedChars + doc.passportSummary.count + 20 <= maxChars {
                 sections.append(doc.passportSummary)
@@ -728,7 +786,6 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        // 2. Если выбраны 2 документа — подключаем пословный Swift Diff (особенно при запросе сравнения или наличии различий)
         if activeDocs.count == 2 {
             let diffBudget = isComparisonQuery(query) ? min(2600, maxChars - usedChars) : min(1400, (maxChars - usedChars) / 2)
             if diffBudget > 350 {
@@ -740,10 +797,9 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        // 3. Гибридный поиск (русские леммы NLTagger + точные цифры/коды + векторы) с квотой на каждый активный файл
-        let hits = await hybridSearchDocuments(query: query, ragURL: self.ragUrl, top: max(self.ragTop, 5))
+        let hits = await hybridSearchDocuments(query: query, ragURL: self.ragUrl, top: max(self.ragTop, 6))
         if !hits.isEmpty {
-            var hitLines: [String] = ["[НАЙДЕННЫЕ ФРАГМЕНТЫ ДОКУМЕНТОВ]"]
+            var hitLines: [String] = ["[НАЙДЕННЫЕ ФРАГМЕНТЫ ДОКУМЕНТОВ (\(hits.count))]"]
             for hit in hits {
                 let clean = hit.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { continue }
