@@ -45,23 +45,6 @@ struct MessageView: View {
         var sender: Message.Sender
         @State var showRag = false
 
-        /// Подготавливает потоковый текст для живого рендеринга Markdown:
-        /// корректно закрывает незавершённый блок кода ``` без лишних пустых строк и мерцания.
-        private func streamingMarkdownReadyText(_ raw: String) -> String {
-            var normalized = raw
-            if normalized.hasSuffix("``") && !normalized.hasSuffix("```") {
-                normalized.removeLast(2)
-            } else if normalized.hasSuffix("`") && !normalized.hasSuffix("``") {
-                normalized.removeLast(1)
-            }
-
-            let fenceCount = normalized.components(separatedBy: "```").count - 1
-            if fenceCount % 2 != 0 {
-                return normalized.hasSuffix("\n") ? normalized + "```" : normalized + "\n```"
-            }
-            return normalized
-        }
-
         @ViewBuilder
         private func styledMarkdownView(_ text: String) -> some View {
             switch chatStyle {
@@ -79,18 +62,26 @@ struct MessageView: View {
         var body: some View {
             switch message.state {
             case .none:
-                VStack(alignment: .leading) {
+                HStack(spacing: 8) {
                     ProgressView()
-                    if let statusText = status {
+                        .scaleEffect(0.78)
+                    if let statusText = status, !statusText.isEmpty {
                         Text(statusText)
                             .font(.footnote)
+                            .foregroundColor(.secondary)
                     }
                 }
 
             case .error:
-                Text(verbatim: message.text)
-                    .foregroundColor(Color.red)
-                    .textSelection(.enabled)
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundColor(.red)
+                        .padding(.top, 2)
+                    Text(verbatim: message.text)
+                        .foregroundColor(Color.red)
+                        .textSelection(.enabled)
+                }
 
             case .typed:
                 VStack(alignment: .leading) {
@@ -125,34 +116,50 @@ struct MessageView: View {
             case .predicting:
                 VStack(alignment: .leading, spacing: 6) {
                     if !message.text.isEmpty {
-                        styledMarkdownView(streamingMarkdownReadyText(message.text))
+                        // Во время стриминга используем стабильный нативный Text без пересборки MarkdownUI-дерева,
+                        // чтобы исключить дрожание строк от незакрытых тегов (** или списков).
+                        Text(verbatim: message.text)
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
                     }
-                    ProgressView()
-                        .scaleEffect(0.75)
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .scaleEffect(0.72)
+                            .frame(width: 14, height: 14)
+                        Text("chat.status.generating")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
 
             case .predicted(totalSecond: let totalSecond):
                 VStack(alignment: .leading, spacing: 6) {
                     styledMarkdownView(message.text)
-                    if message.tokens_count == 0 {
-                        Text(String(
-                            format: NSLocalizedString("message.stats.timeAndSpeed", comment: ""),
-                            totalSecond,
-                            message.tok_sec
-                        ))
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .monospacedDigit()
-                    } else {
-                        Text(String(
-                            format: NSLocalizedString("message.stats.tokensTimeSpeed", comment: ""),
-                            message.tokens_count,
-                            totalSecond,
-                            message.tok_sec
-                        ))
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .monospacedDigit()
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundColor(.green)
+                        if message.tokens_count == 0 {
+                            Text(String(
+                                format: NSLocalizedString("message.stats.timeAndSpeed", comment: ""),
+                                totalSecond,
+                                message.tok_sec
+                            ))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                        } else {
+                            Text(String(
+                                format: NSLocalizedString("message.stats.tokensTimeSpeed", comment: ""),
+                                message.tokens_count,
+                                totalSecond,
+                                message.tok_sec
+                            ))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                        }
                     }
                 }
             }
