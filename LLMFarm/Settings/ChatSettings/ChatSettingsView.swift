@@ -146,6 +146,9 @@ struct ChatSettingsView: View {
         if let title = chat_config["title"] as? String { self._chat_title = State(initialValue: title) }
         if let model = chat_config["model"] as? String {
             self._model_file_path = State(initialValue: model)
+            if let existingModelPath = get_path_by_short_name(model, dest: "models") {
+                self._model_file_url = State(initialValue: URL(fileURLWithPath: existingModelPath))
+            }
             let savedThinking = chat_config["enable_thinking"] as? Bool
             let detected = ModelPresetDetector.detect(from: model, enableThinking: savedThinking)
             self._enable_thinking = State(initialValue: savedThinking ?? detected.defaultThinkingEnabled)
@@ -162,16 +165,18 @@ struct ChatSettingsView: View {
         }
         if let clip = chat_config["clip_model"] as? String {
             self._clip_model_file_path = State(initialValue: clip)
-            if get_path_by_short_name(clip) != nil {
+            if let existingClipPath = get_path_by_short_name(clip) {
                 self._has_clip = State(initialValue: true)
+                self._clip_model_file_url = State(initialValue: URL(fileURLWithPath: existingClipPath))
             }
         }
         if let adapters = chat_config["lora_adapters"] as? [Dictionary<String, Any>], let first = adapters.first,
            let adapterName = first["adapter"] as? String {
             self._lora_file_path = State(initialValue: adapterName)
             self._lora_file_scale = State(initialValue: (first["scale"] as? Float) ?? 1.0)
-            if get_path_by_short_name(adapterName, dest: "lora_adapters") != nil {
+            if let existingLoraPath = get_path_by_short_name(adapterName, dest: "lora_adapters") {
                 self._has_lora = State(initialValue: true)
+                self._lora_file_url = State(initialValue: URL(fileURLWithPath: existingLoraPath))
             }
         }
         if let icon = chat_config["icon"] as? String { self._chat_icon = State(initialValue: icon) }
@@ -331,11 +336,12 @@ struct ChatSettingsView: View {
     func get_chat_options_dict(is_template: Bool = false) -> Dictionary<String, Any> {
         let trimmedFmt = prompt_format.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedAutoTemplate = (trimmedFmt.isEmpty || trimmedFmt == "{{prompt}}") ? auto_chat_template : false
+        let normalizedModelName = URL(fileURLWithPath: model_file_path).lastPathComponent
         var options: Dictionary<String, Any> = [
-            "model": model_file_path,
+            "model": normalizedModelName,
             "model_settings_template": chat_settings_template.template_name,
             "enable_thinking": enable_thinking,
-            "clip_model": has_clip ? clip_model_file_path : "Select Clip model",
+            "clip_model": has_clip ? URL(fileURLWithPath: clip_model_file_path).lastPathComponent : "Select Clip model",
             "lora_adapters": lora_adapters,
             "title": chat_title,
             "icon": chat_icon,
@@ -391,23 +397,38 @@ struct ChatSettingsView: View {
             model_not_selected_alert = true
             return
         }
-        if model_file_url.path != "/", let sandbox_path = CopyFileToSandbox(url: model_file_url, dest: "models") {
+        if model_file_url.path != "/",
+           get_path_by_short_name(model_file_path, dest: "models") == nil,
+           let sandbox_path = CopyFileToSandbox(url: model_file_url, dest: "models") {
             model_file_path = sandbox_path
+        } else {
+            model_file_path = URL(fileURLWithPath: model_file_path).lastPathComponent
         }
-        if lora_file_url.path != "/", let sandbox_path = CopyFileToSandbox(url: lora_file_url, dest: "lora_adapters") {
+        if lora_file_url.path != "/",
+           get_path_by_short_name(lora_file_path, dest: "lora_adapters") == nil,
+           let sandbox_path = CopyFileToSandbox(url: lora_file_url, dest: "lora_adapters") {
             lora_file_path = sandbox_path
         }
-        if clip_model_file_url.path != "/", let sandbox_path = CopyFileToSandbox(url: clip_model_file_url, dest: "models") {
+        if clip_model_file_url.path != "/",
+           get_path_by_short_name(clip_model_file_path, dest: "models") == nil,
+           let sandbox_path = CopyFileToSandbox(url: clip_model_file_url, dest: "models") {
             clip_model_file_path = sandbox_path
         }
 
         lora_adapters.removeAll()
         if has_lora && !lora_file_path.isEmpty && lora_file_path != "Add LoRA adapter" {
-            lora_adapters.append(["adapter": lora_file_path, "scale": lora_file_scale])
+            lora_adapters.append(["adapter": URL(fileURLWithPath: lora_file_path).lastPathComponent, "scale": lora_file_scale])
         }
 
         let options = get_chat_options_dict()
         _ = CreateChat(options, edit_chat_dialog: self.edit_chat_dialog, chat_name: self.chat_name)
+        if self.edit_chat_dialog {
+            let cleanEditedChat = self.chat_name.replacingOccurrences(of: ".json", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if aiChatModel.chat_name == cleanEditedChat {
+                aiChatModel.model_name = model_file_path
+                aiChatModel.hard_reload_chat()
+            }
+        }
         add_chat_dialog = false
         edit_chat_dialog = false
         after_chat_edit()
