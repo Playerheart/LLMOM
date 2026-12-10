@@ -1302,7 +1302,7 @@ final class AIChatModel: ObservableObject {
 
         if let regex = Self.searchTagCleanupRegex {
             let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
-            cleaned = regex.stringByReplacingMatches(cleaned, options: [], range: range, withTemplate: "")
+            cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "")
         }
 
         let turnLeakMarkers = ["\nUser:", "\nAssistant:", "\nПользователь:", "\nАссистент:", "<|im_end|>", "</s>"]
