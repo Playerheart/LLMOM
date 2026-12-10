@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Автоматический патч для LLMFarm (llmfarm_core):
-1. Исправляет несовместимость llama_context_params.flash_attn -> flash_attn_type в новых версиях llama.cpp.
-2. Защищает вызов llama_model_get_vocab при nil-модели и выбрасывает NSError с native-логом вместо silent false.
+1. Определяет актуальное имя поля flash attention в struct llama_context_params (flash_attn_type / flash_attn).
+2. Заменяет обращения к устаревшему flash_attn в Swift-файлах llmfarm_core.
+3. Удаляет ссылки на несуществующий LLamaMTPHelper и безопасно выносит throw за пределы catchException.
 """
 
 from pathlib import Path
@@ -11,7 +12,8 @@ import sys
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-LLAMA_SWIFT = REPO_ROOT / "llmfarm_core.swift/Sources/llmfarm_core/LLaMa.swift"
+CORE_SWIFT_DIR = REPO_ROOT / "llmfarm_core.swift/Sources/llmfarm_core"
+LLAMA_SWIFT = CORE_SWIFT_DIR / "LLaMa.swift"
 LLAMA_HEADER = REPO_ROOT / "llmfarm_core.swift/llama.cpp/include/llama.h"
 
 
@@ -35,63 +37,143 @@ def detect_flash_attn_field(header_path: Path) -> str:
     return "flash_attn_type"
 
 
+def patch_flash_attn_in_core(core_dir: Path, flash_field: str) -> int:
+    """Заменяет .flash_attn на актуальное поле во всех .swift файлах llmfarm_core."""
+    if not core_dir.exists():
+        return 0
+
+    updated_files = 0
+    for swift_file in core_dir.rglob("*.swift"):
+        original = swift_file.read_text(encoding="utf-8", errors="ignore")
+        updated = re.sub(
+            r"(\b(?:context_?[Pp]arams|ctx_?params|cparams)\s*\.\s*)flash_attn\b",
+            rf"\g<1>{flash_field}",
+            original,
+        )
+        if updated != original:
+            swift_file.write_text(updated, encoding="utf-8")
+            print(f"[OK] flash_attn -> {flash_field} в {swift_file.relative_to(REPO_ROOT)}")
+            updated_files += 1
+
+    return updated_files
+
+
+def fix_catch_exception_throws(text: str) -> str:
+    """
+    Если внутри ExceptionCather.catchException { ... } есть `throw ...`,
+    сохраняет ошибку в локальную переменную и пробрасывает её после закрывающей `}`.
+    """
+    pattern = re.compile(
+        r"(try\s+)?ExceptionCather\.catchException\s*\{",
+        flags=re.MULTILINE,
+    )
+
+    result = []
+    idx = 0
+    while True:
+        match = pattern.search(text, idx)
+        if not match:
+            result.append(text[idx:])
+            break
+
+        has_try = bool(match.group(1))
+        brace_open = match.end() - 1
+
+        # Находим парную закрывающую фигурную скобку
+        depth = 0
+        pos = brace_open
+        brace_close = -1
+        while pos < len(text):
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    brace_close = pos
+                    break
+            pos += 1
+
+        if brace_close == -1:
+            result.append(text[idx:])
+            break
+
+        body = text[brace_open + 1 : brace_close]
+        if re.search(r"\bthrow\b", body):
+            # Определяем отступ строки начала блока
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            indent_match = re.match(r"[ \t]*", text[line_start : match.start()])
+            indent = indent_match.group(0) if indent_match else ""
+
+            err_var = f"_mtpCaughtError_{len(result)}"
+            rebuilt_body = re.sub(
+                r"^([ \t]*)throw\s+(.+)$",
+                rf"\1{err_var} = \2",
+                body,
+                flags=re.MULTILINE,
+            )
+
+            prefix_block = (
+                f"{indent}var {err_var}: Error? = nil\n"
+                f"{indent}ExceptionCather.catchException {{{rebuilt_body}}}"
+            )
+            after_close = (
+                f"\n{indent}if let _err = {err_var} {{\n"
+                f"{indent}    throw _err\n"
+                f"{indent}}}"
+            )
+
+            result.append(text[idx:line_start])
+            result.append(prefix_block)
+            result.append(after_close)
+            idx = brace_close + 1
+            print(f"[OK] Вынесен throw из ExceptionCather.catchException ({err_var})")
+        else:
+            # Убираем лишний `try` перед non-throwing catchException, если внутри нет throw
+            if has_try:
+                result.append(text[idx : match.start()])
+                result.append(text[match.start() + len("try ") : brace_close + 1])
+            else:
+                result.append(text[idx : brace_close + 1])
+            idx = brace_close + 1
+
+    return "".join(result)
+
+
+def clean_llama_mtp_code(text: str) -> str:
+    """Удаляет несуществующие вызовы LLamaMTPHelper и лишние throw внутри closures."""
+    text = re.sub(r"^.*LLamaMTPHelper[^\n]*\n?", "", text, flags=re.MULTILINE)
+    text = fix_catch_exception_throws(text)
+    return text
+
+
 def patch_llama_swift(swift_path: Path, flash_field: str) -> bool:
     if not swift_path.exists():
         print(f"[WARN] Файл не найден: {swift_path}")
         return False
 
     original = swift_path.read_text(encoding="utf-8", errors="ignore")
-    text = original
+    text = clean_llama_mtp_code(original)
 
-    # 1. Заменяем устаревшее обращение .flash_attn на актуальное поле из llama.h
     text = re.sub(
-        r"\b(context_[Pp]arams)\.flash_attn\b",
-        rf"\1.{flash_field}",
-        text,
-    )
-
-    # 2. Исправляем блок загрузки модели и получения vocab, чтобы при nil выбрасывалась ошибка с native-логом
-    load_block_pattern = re.compile(
-        r"self\.model\s*=\s*llama_model_load_from_file\s*\(\s*path\s*,\s*model_params\s*\)\s*;?\s*"
-        r"(?:if\s+self\.model\s*==\s*nil\s*\{.*?\}\s*;?\s*)?"
-        r"(?:self\.vocab\s*=\s*llama_model_get_vocab\s*\(\s*model\s*\)\s*;?)?",
-        flags=re.DOTALL,
-    )
-
-    replacement_load_block = (
-        "self.model = llama_model_load_from_file(path, model_params)\n"
-        "            guard let loadedModel = self.model else {\n"
-        '                let msg = "Stage failed: llama_model_load_from_file returned nil (use_mmap=\\(model_params.use_mmap), n_gpu_layers=\\(model_params.n_gpu_layers))"\n'
-        "                LLamaMTPHelper.appendNativeLog(msg)\n"
-        '                throw NSError(domain: "LLMFarm.LLaMa", code: 1001, userInfo: [NSLocalizedDescriptionKey: msg])\n'
-        "            }\n"
-        "            self.vocab = llama_model_get_vocab(loadedModel)"
-    )
-
-    if load_block_pattern.search(text):
-        text = load_block_pattern.sub(replacement_load_block, text, count=1)
-
-    # 3. Заменяем оставшиеся `if self.model == nil { return false }` внутри load_model на выбрасывание NSError
-    text = re.sub(
-        r"if\s+self\.model\s*==\s*nil\s*\{\s*return\s+false\s*\}",
-        'let msg = "Stage failed: self.model is nil"\n'
-        "        LLamaMTPHelper.appendNativeLog(msg)\n"
-        '        throw NSError(domain: "LLMFarm.LLaMa", code: 1002, userInfo: [NSLocalizedDescriptionKey: msg])',
+        r"(\b(?:context_?[Pp]arams|ctx_?params|cparams)\s*\.\s*)flash_attn\b",
+        rf"\g<1>{flash_field}",
         text,
     )
 
     if text != original:
         swift_path.write_text(text, encoding="utf-8")
-        print(f"[OK] Обновлён {swift_path} (поле flash attention: {flash_field})")
+        print(f"[OK] Обновлён {swift_path.relative_to(REPO_ROOT)}")
         return True
 
-    print(f"[INFO] Изменения для {swift_path} не потребовались")
+    print(f"[INFO] Изменения в {swift_path.relative_to(REPO_ROOT)} не потребовались")
     return False
 
 
 def main() -> int:
     flash_field = detect_flash_attn_field(LLAMA_HEADER)
-    print(f"[INFO] Используется поле flash attention: {flash_field}")
+    print(f"[INFO] Поле flash attention в llama.h: {flash_field}")
+    patch_flash_attn_in_core(CORE_SWIFT_DIR, flash_field)
     patch_llama_swift(LLAMA_SWIFT, flash_field)
     return 0
 
