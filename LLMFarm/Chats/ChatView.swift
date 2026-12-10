@@ -85,11 +85,27 @@ struct ChatView: View {
         }
     }
 
-    private func reloadChatStyle() {
-        if let chatName = chat_selection?["chat"],
-           let info = getChatInfo(chatName),
-           let style = info["chat_style"] as? String {
-            chat_style = style
+    private func syncActiveChatSelection() {
+        if let selection = chat_selection,
+           let selectedChatFile = selection["chat"],
+           !selectedChatFile.isEmpty {
+            let cleanName = selectedChatFile.replacingOccurrences(of: ".json", with: "")
+            if aiChatModel.chat_name != cleanName {
+                aiChatModel.reload_chat(selection)
+            }
+            if let info = getChatInfo(cleanName),
+               let style = info["chat_style"] as? String {
+                chat_style = style
+            }
+            return
+        }
+
+        // Если chat_selection ещё nil, но в списке чатов уже есть созданный чат — подхватываем его
+        if aiChatModel.chat_name.isEmpty || aiChatModel.chat_name == "Not selected",
+           let firstChat = get_chats_list()?.first,
+           let firstFile = firstChat["chat"], !firstFile.isEmpty {
+            chat_selection = firstChat
+            aiChatModel.reload_chat(firstChat)
         }
     }
 
@@ -134,10 +150,19 @@ struct ChatView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .onAppear {
                     scrollProxy = proxy
-                    reloadChatStyle()
+                    syncActiveChatSelection()
                     if let lastID = aiChatModel.messages.last?.id {
                         proxy.scrollTo(lastID, anchor: .bottom)
                     }
+                }
+                .onChange(of: chat_selection?["chat"]) { _ in
+                    syncActiveChatSelection()
+                }
+                .onChange(of: title) { _ in
+                    syncActiveChatSelection()
+                }
+                .onChange(of: model_name) { _ in
+                    syncActiveChatSelection()
                 }
                 .onChange(of: aiChatModel.AI_typing) { _ in
                     if autoScroll {
@@ -176,6 +201,7 @@ struct ChatView: View {
                 .disabled(aiChatModel.messages.isEmpty || aiChatModel.predicting)
 
                 Button {
+                    syncActiveChatSelection()
                     edit_chat_dialog = true
                     toggleSettings = true
                 } label: {
@@ -185,6 +211,7 @@ struct ChatView: View {
         }
         .onChange(of: aiChatModel.openDiagnosticsRequested) { requested in
             if requested {
+                syncActiveChatSelection()
                 edit_chat_dialog = true
                 toggleSettings = true
             }
@@ -192,7 +219,7 @@ struct ChatView: View {
         .onChange(of: edit_chat_dialog) { isPresented in
             if !isPresented {
                 aiChatModel.openDiagnosticsRequested = false
-                reloadChatStyle()
+                syncActiveChatSelection()
             }
         }
         .sheet(isPresented: $edit_chat_dialog) {
