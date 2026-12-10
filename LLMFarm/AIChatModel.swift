@@ -174,6 +174,15 @@ final class AIChatModel: ObservableObject {
         messages_lock.unlock()
     }
 
+    private func resetLastAssistantMessageForRetry() {
+        messages_lock.lock()
+        if !self.messages.isEmpty {
+            self.messages[self.messages.endIndex - 1].text = ""
+            self.messages[self.messages.endIndex - 1].state = .none
+        }
+        messages_lock.unlock()
+    }
+
     private func model_load_progress_callback(_ progress: Float) -> Bool {
         DispatchQueue.main.async {
             self.load_progress = progress
@@ -418,8 +427,8 @@ final class AIChatModel: ObservableObject {
 
         var model_sample_param = get_model_sample_param_by_config(chat_config)
         var model_context_param = get_model_context_param_by_config(chat_config)
-        if model_context_param.numberOfThreads <= 0 {
-            model_context_param.numberOfThreads = Self.optimalPerformanceCoreCount()
+        if model_context_param.n_threads <= 0 {
+            model_context_param.n_threads = Self.optimalPerformanceCoreCount()
         }
         applyMinP(chat_config, sampleParams: &model_sample_param)
 
@@ -608,7 +617,7 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
-    private func prepareActiveStopWords(from contextParams: ModelContextParams) {
+    private func prepareActiveStopWords(from contextParams: ModelAndContextParams) {
         self.activeStopWords = contextParams.reverse_prompt
             .filter { !$0.isEmpty }
             .map { (word: $0, length: $0.count) }
@@ -900,10 +909,7 @@ final class AIChatModel: ObservableObject {
         let assistantMsg: Message
         if forcedModelSearchQuery != nil, let existingLast = self.messages.last, existingLast.sender == .system {
             assistantMsg = existingLast
-            messages_lock.lock()
-            self.messages[self.messages.endIndex - 1].text = ""
-            self.messages[self.messages.endIndex - 1].state = .none
-            messages_lock.unlock()
+            resetLastAssistantMessageForRetry()
         } else {
             assistantMsg = Message(sender: .system, state: .none, text: "", tok_sec: 0)
             appendMessageSafe(assistantMsg)
