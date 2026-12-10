@@ -42,7 +42,7 @@ def check_mtp_symbol_availability(headers):
 
 
 def generate_swift_mtp_helper(enable_native_c_speculative: bool) -> str:
-    """Генерирует чистый Swift-хелпер LLamaMTPHelper.swift для пакета llmfarm_core."""
+    """Генерирует чистый Swift-хелпер LLamaMTPHelper.swift с проверкой метаданных GGUF через llama.h."""
     if enable_native_c_speculative:
         return """//
 //  LLamaMTPHelper.swift
@@ -55,11 +55,15 @@ import llama
 public final class LLamaMTPHelper {
     private var specContext: OpaquePointer?
     public private(set) var isActive: Bool = false
+    public private(set) var nextnPredictLayers: Int = 0
 
-    public init(modelPath: String, llamaContext: OpaquePointer?, nDraft: Int32 = 4) {
-        let lowerName = URL(fileURLWithPath: modelPath).lastPathComponent.lowercased()
-        guard lowerName.contains("-mtp") || lowerName.contains("_mtp"),
-              let ctx = llamaContext else {
+    public init(modelPath: String, llamaModel: OpaquePointer?, llamaContext: OpaquePointer?, nDraft: Int32 = 4) {
+        self.nextnPredictLayers = Self.readNextNPredictLayers(from: llamaModel)
+        let fileName = URL(fileURLWithPath: modelPath).lastPathComponent
+        let lowerName = fileName.lowercased()
+        let hasMTPTag = lowerName.contains("-mtp") || lowerName.contains("_mtp") || self.nextnPredictLayers > 0
+
+        guard hasMTPTag, let ctx = llamaContext else {
             return
         }
 
@@ -72,8 +76,26 @@ public final class LLamaMTPHelper {
         if let spec = common_speculative_init(params, ctx) {
             self.specContext = spec
             self.isActive = true
-            print("[LLMFarm MTP] Активирован встроенный draft-mtp для \\(URL(fileURLWithPath: modelPath).lastPathComponent)")
+            print("[LLMFarm MTP] Активирован встроенный draft-mtp (nextn_predict_layers=\\(nextnPredictLayers)) для \\(fileName)")
         }
+    }
+
+    public static func readNextNPredictLayers(from model: OpaquePointer?) -> Int {
+        guard let model = model else { return 0 }
+        let keys = ["qwen35.nextn_predict_layers", "nextn_predict_layers"]
+        var buf = [CChar](repeating: 0, count: 64)
+        for key in keys {
+            let res = key.withCString { cKey in
+                llama_model_meta_val_str(model, cKey, &buf, buf.count)
+            }
+            if res > 0 {
+                let valStr = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let intVal = Int(valStr), intVal > 0 {
+                    return intVal
+                }
+            }
+        }
+        return 0
     }
 
     public func draftTokens(promptTokens: [llama_token], lastToken: llama_token) -> [llama_token] {
@@ -102,25 +124,65 @@ public final class LLamaMTPHelper {
 }
 """
     else:
-        # Безопасный fallback, если common/speculative.h не включён в public headers llama.xcframework
         return """//
 //  LLamaMTPHelper.swift
 //  Автоматически сгенерировано в CI (.github/scripts/patch_mtp_speculative.py)
 //
 
 import Foundation
+import llama
 
 public final class LLamaMTPHelper {
     public private(set) var isActive: Bool = false
+    public private(set) var nextnPredictLayers: Int = 0
 
-    public init(modelPath: String, llamaContext: OpaquePointer?, nDraft: Int32 = 4) {
-        let lowerName = URL(fileURLWithPath: modelPath).lastPathComponent.lowercased()
-        if lowerName.contains("-mtp") || lowerName.contains("_mtp") {
-            print("[LLMFarm MTP] Обнаружена MTP-модель (\\(URL(fileURLWithPath: modelPath).lastPathComponent)); используется стандартный P-core decode.")
+    public init(modelPath: String, llamaModel: OpaquePointer?, llamaContext: OpaquePointer?, nDraft: Int32 = 4) {
+        self.nextnPredictLayers = Self.readNextNPredictLayers(from: llamaModel)
+        let fileName = URL(fileURLWithPath: modelPath).lastPathComponent
+        let lowerName = fileName.lowercased()
+        if lowerName.contains("-mtp") || lowerName.contains("_mtp") || self.nextnPredictLayers > 0 {
+            print("[LLMFarm MTP] Обнаружен MTP-слой в GGUF (nextn_predict_layers=\\(nextnPredictLayers)) для \\(fileName); используется стандартный P-core decode.")
         }
+    }
+
+    public static func readNextNPredictLayers(from model: OpaquePointer?) -> Int {
+        guard let model = model else { return 0 }
+        let keys = ["qwen35.nextn_predict_layers", "nextn_predict_layers"]
+        var buf = [CChar](repeating: 0, count: 64)
+        for key in keys {
+            let res = key.withCString { cKey in
+                llama_model_meta_val_str(model, cKey, &buf, buf.count)
+            }
+            if res > 0 {
+                let valStr = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let intVal = Int(valStr), intVal > 0 {
+                    return intVal
+                }
+            }
+        }
+        return 0
     }
 }
 """
+
+
+def dump_core_diagnostics(core_sources_dir, target_swift):
+    """Выводит в лог GitHub Actions структуру файлов llmfarm_core и сигнатуры в LLaMa.swift."""
+    swift_files = sorted(f for f in os.listdir(core_sources_dir) if f.endswith(".swift"))
+    print(f"[MTP Diag] Файлы в {core_sources_dir}: {swift_files}")
+
+    if not target_swift or not os.path.exists(target_swift):
+        return
+
+    with open(target_swift, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    print(f"[MTP Diag] Анализ {target_swift} (строк: {len(lines)}):")
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if any(k in stripped for k in ("context", "model", "llama_new_context", "llama_init_from_model", "llama_decode", "func predict", "func eval")):
+            if len(stripped) <= 140:
+                print(f"  L{idx}: {stripped}")
 
 
 def inject_mtp_into_llmfarm_core():
@@ -143,7 +205,6 @@ def inject_mtp_into_llmfarm_core():
         f.write(helper_code)
     print(f"[MTP Patch] Создан Swift-хелпер: {helper_path}")
 
-    # Ищем LLaMa.swift (или основной класс модели в llmfarm_core) для подключения LLamaMTPHelper
     llama_swift_candidates = [
         os.path.join(core_sources_dir, "LLaMa.swift"),
         os.path.join(core_sources_dir, "Llama.swift"),
@@ -154,6 +215,8 @@ def inject_mtp_into_llmfarm_core():
             if fname.endswith(".swift") and "llama" in fname.lower() and fname != "LLamaMTPHelper.swift":
                 target_swift = os.path.join(core_sources_dir, fname)
                 break
+
+    dump_core_diagnostics(core_sources_dir, target_swift)
 
     if not target_swift:
         print("[MTP Patch] Файл LLaMa.swift не найден, хелпер добавлен как отдельный модуль.")
@@ -166,19 +229,18 @@ def inject_mtp_into_llmfarm_core():
         print(f"[MTP Patch] {target_swift} уже пропатчен.")
         return
 
-    # Добавляем свойство mtpHelper в класс LLaMa после объявления context
+    # Поддержка различных объявлений context в LLaMa.swift (var context: OpaquePointer? / internal var context / etc.)
     patched_src, count = re.subn(
-        r"(var\s+context\s*:\s*OpaquePointer\?)",
+        r"((?:public\s+|internal\s+|private\s+)?var\s+context\s*:\s*OpaquePointer\??)",
         r"\1\n    public var mtpHelper: LLamaMTPHelper?",
         src,
         count=1,
     )
 
-    # Инициализируем mtpHelper сразу после создания llama_new_context_with_model / llama_init_from_model
     if count > 0:
         patched_src = re.sub(
-            r"(self\.context\s*=\s*llama_(?:new_context_with_model|init_from_model)\([^\n]+\))",
-            r"\1\n        self.mtpHelper = LLamaMTPHelper(modelPath: path, llamaContext: self.context)",
+            r"((?:self\.)?context\s*=\s*llama_(?:new_context_with_model|init_from_model)\([^\n]+\))",
+            r"\1\n        self.mtpHelper = LLamaMTPHelper(modelPath: path, llamaModel: self.model, llamaContext: self.context)",
             patched_src,
             count=1,
         )
@@ -186,7 +248,7 @@ def inject_mtp_into_llmfarm_core():
             f.write(patched_src)
         print(f"[MTP Patch] Успешно интегрирован LLamaMTPHelper в {target_swift}")
     else:
-        print(f"[MTP Patch] Не найдено поле context в {target_swift}, оставлен только LLamaMTPHelper.swift")
+        print(f"[MTP Patch] Не найдено стандартное объявление context в {target_swift}, оставлен LLamaMTPHelper.swift")
 
 
 if __name__ == "__main__":
