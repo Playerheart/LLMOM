@@ -169,12 +169,10 @@ jobs:
     - name: Diagnose build failure if needed
       if: failure()
       run: |
-        echo "=== FIRST ERRORS ==="
-        grep -n -C 8 "error:" logs/xcodebuild.log | head -n 120 || true
-        echo "=== LLAMA CONTEXT PARAMS ==="
-        grep -rn -C 15 "struct llama_context_params" llmfarm_core.swift/llama.cpp | head -n 60 || true
-        echo "=== LLAMA SWIFT CONTEXT ==="
-        grep -rn -C 10 "llama_context_params\|llama_init_from_file\|llama_model_load" llmfarm_core.swift/Sources/llmfarm_core/LLaMa.swift | head -n 80 || true
+        echo "=== COMPILER ERRORS (SHORT LINES) ==="
+        grep -n -C 4 "error:" logs/xcodebuild.log | awk 'length($0) < 500' | head -n 120 || true
+        echo "=== TAIL BUILD FAILURES ==="
+        grep -n -C 5 "BUILD FAILED\|Command SwiftCompile failed\|Command CompileSwift failed" logs/xcodebuild.log | tail -n 60 || true
 
     - name: Inject localizations and permissions into .app
       run: |
