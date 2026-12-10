@@ -2,6 +2,15 @@ name: Build iOS App
 
 on:
   workflow_dispatch:
+    inputs:
+      update_llama:
+        description: 'Обновить llama.cpp до актуального master (сброс кэша xcframework)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
 
 concurrency:
   group: build-ios-${{ github.ref }}
@@ -18,17 +27,21 @@ jobs:
       uses: actions/checkout@v4
       with:
         submodules: 'recursive'
-        fetch-depth: 0
+        fetch-depth: 1
 
     - name: Update llama.cpp submodule to latest master
+      env:
+        UPDATE_LLAMA: ${{ github.event.inputs.update_llama || 'true' }}
       run: |
         cd llmfarm_core.swift/llama.cpp
         echo "=== Origin URL ==="
         git remote -v
-        git fetch --depth=1 origin master
-        git checkout -B master origin/master
-        git submodule update --init --recursive
-        echo "=== llama.cpp обновлён до: $(git rev-parse --short HEAD) ==="
+        if [ "$UPDATE_LLAMA" = "true" ]; then
+          git fetch --depth=1 origin master
+          git checkout -B master origin/master
+          git submodule update --init --recursive --depth=1
+        fi
+        echo "=== llama.cpp версия: $(git rev-parse --short HEAD) ==="
         cd ../..
 
     - name: Get llama.cpp commit hash
@@ -53,36 +66,61 @@ jobs:
         /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
 
+    - name: Cache starter demo model
+      id: cache-demo-model
+      uses: actions/cache@v4
+      with:
+        path: .cache/starter_model
+        key: starter-qwen25-05b-q4km-v1
+
     - name: Prepare demo model and stubs
       run: |
-        echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M под именем Pythia-00001 ==="
-        curl -L --retry 3 --fail -o "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
-        ls -lh "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
+        mkdir -p .cache/starter_model
+        CACHED_MODEL=".cache/starter_model/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+        TARGET_PART1="LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
+
+        if [ ! -f "$CACHED_MODEL" ]; then
+          echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M ==="
+          curl -L --retry 3 --fail -o "$CACHED_MODEL" "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
+        fi
+
+        cp -f "$CACHED_MODEL" "$TARGET_PART1"
+        ls -lh "$TARGET_PART1"
 
         echo "=== Создаём пустые заглушки для частей 2-4 ==="
         touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00002-of-00004.gguf"
         touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00003-of-00004.gguf"
         touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00004-of-00004.gguf"
 
-        SIZE=$(stat -f%z "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" 2>/dev/null || stat -c%s "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf")
+        SIZE=$(stat -f%z "$TARGET_PART1" 2>/dev/null || stat -c%s "$TARGET_PART1")
         if [ "$SIZE" -lt 100000000 ]; then
           echo "ОШИБКА: файл меньше 100 МБ"
           exit 1
         fi
 
-    - name: Cache llama.xcframework
+    - name: Cache llama.xcframework (iOS only)
       id: cache-llama
       uses: actions/cache@v4
       with:
         path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
-        key: llama-xcframework-qwen35-${{ steps.llama_hash.outputs.hash }}
+        key: llama-xcframework-ios-qwen35-${{ steps.llama_hash.outputs.hash }}
 
-    - name: Build llama.xcframework
+    - name: Build llama.xcframework (iOS only)
       if: steps.cache-llama.outputs.cache-hit != 'true'
       run: |
         cd llmfarm_core.swift/llama.cpp
         if [ -f "build-xcframework.sh" ]; then
           chmod +x build-xcframework.sh
+          # Собираем только iOS (ускоряет компиляцию в 2 раза, исключая macOS/visionOS/tvOS)
+          python3 -c '
+          with open("build-xcframework.sh", "r", encoding="utf-8") as f:
+              s = f.read()
+          for target in ["MACOS", "VISIONOS", "TVOS"]:
+              s = s.replace(f"BUILD_{target}=true", f"BUILD_{target}=false")
+              s = s.replace(f"BUILD_{target}=1", f"BUILD_{target}=0")
+          with open("build-xcframework.sh", "w", encoding="utf-8") as f:
+              f.write(s)
+          '
           ./build-xcframework.sh
         else
           echo "Скрипт build-xcframework.sh не найден!"
@@ -106,22 +144,26 @@ jobs:
         path: |
           ~/Library/Caches/org.swift.swiftpm
           ~/Library/org.swift.swiftpm
-          .build
           build/SourcePackages
-        key: spm-v3-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
+        key: spm-v4-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
         restore-keys: |
-          spm-v3-
-
-    - name: Cache Xcode DerivedData
-      uses: actions/cache@v4
-      with:
-        path: build
-        key: derived-v6-${{ hashFiles('LLMFarm/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
-        restore-keys: |
-          derived-v6-
+          spm-v4-
 
     - name: Build the app (Unsigned)
-      run: xcodebuild clean build -project LLMFarm.xcodeproj -scheme LLMFarm_Release -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ./build MARKETING_VERSION=2.39.108 CURRENT_PROJECT_VERSION=2.39.108 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+      run: |
+        xcodebuild clean build \
+          -project LLMFarm.xcodeproj \
+          -scheme LLMFarm_Release \
+          -configuration Release \
+          -sdk iphoneos \
+          -destination 'generic/platform=iOS' \
+          -clonedSourcePackagesDirPath ./build/SourcePackages \
+          -derivedDataPath ./build \
+          MARKETING_VERSION=2.39.108 \
+          CURRENT_PROJECT_VERSION=2.39.108 \
+          CODE_SIGN_IDENTITY="" \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGNING_ALLOWED=NO
 
     - name: Inject localizations and permissions into .app
       run: |
@@ -156,9 +198,11 @@ jobs:
 
     - name: Package into IPA
       run: |
+        rm -rf Payload LLMFarm.ipa
         mkdir -p Payload
         cp -r ./build/Build/Products/Release-iphoneos/*.app Payload/
-        zip -r LLMFarm.ipa Payload
+        zip -1 -r LLMFarm.ipa Payload
+        ls -lh LLMFarm.ipa
 
     - name: Upload IPA (artifact)
       uses: actions/upload-artifact@v4
@@ -179,3 +223,5 @@ jobs:
         files: LLMFarm.ipa
         draft: false
         prerelease: false
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
