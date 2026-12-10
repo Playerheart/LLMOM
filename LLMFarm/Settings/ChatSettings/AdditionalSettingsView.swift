@@ -142,6 +142,21 @@ struct AdditionalSettingsView: View {
                             .foregroundColor(.secondary)
                             .lineLimit(1)
 
+                        HStack(spacing: 5) {
+                            Text("Модуль MTP (draft-mtp):")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Text(last.mtpActive ? "Активен" : "Неактивен")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(last.mtpActive ? .green : .secondary)
+                            if !last.mtpStatus.isEmpty {
+                                Text("(\(last.mtpStatus))")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+
                         Text("Токенов: \(last.totalTokens) • \(String(format: "%.1f", last.tokensPerSec)) ток/с • Стоп: \(last.stopReason)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
