@@ -20,6 +20,12 @@ struct AdditionalSettingsView: View {
     @State private var exportedFileURL: URL? = nil
     @State private var logsClearedToast: Bool = false
 
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+
     private func chatStyleLabelKey(_ style: String) -> LocalizedStringKey {
         switch style {
         case "None":
@@ -97,7 +103,7 @@ struct AdditionalSettingsView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "waveform.path.ecg")
                         .foregroundColor(.accentColor)
-                    Text("Диагностика инференса")
+                    Text("Диагностика инференса и ошибок")
                         .font(.headline)
                     Spacer()
                     Text("\(diagnostics.sessions.count) зап.")
@@ -108,8 +114,9 @@ struct AdditionalSettingsView: View {
                         .background(Color.secondary.opacity(0.14))
                         .clipShape(Capsule())
                 }
+                .id("diagnostics_log_section")
 
-                Text("Записывает точные параметры движка, шаблон промпта, стоп-токены и поток генерации для выявления причин зацикливания.")
+                Text("Записывает ошибки загрузки, сбои движка llama.cpp, параметры генерации, статус MTP и поток токенов для анализа.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -119,58 +126,86 @@ struct AdditionalSettingsView: View {
                         .font(.subheadline)
                 }
 
-                if let last = diagnostics.sessions.first {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Последний запуск:")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            if last.loopDetected {
-                                Label("Обнаружен цикл", systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption.bold())
-                                    .foregroundColor(.orange)
-                            } else {
-                                Label("Норма", systemImage: "checkmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundColor(.green)
-                            }
-                        }
+                if diagnostics.sessions.isEmpty {
+                    Text("Журнал пуст. Все ошибки запуска моделей и детали генерации будут автоматически появляться здесь.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.08))
+                        .cornerRadius(10)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(diagnostics.sessions.prefix(8)) { entry in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(Self.timeFormatter.string(from: entry.timestamp))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    if entry.isError {
+                                        Label("Ошибка", systemImage: "xmark.octagon.fill")
+                                            .font(.caption.bold())
+                                            .foregroundColor(.red)
+                                    } else if entry.loopDetected {
+                                        Label("Обнаружен цикл", systemImage: "exclamationmark.triangle.fill")
+                                            .font(.caption.bold())
+                                            .foregroundColor(.orange)
+                                    } else {
+                                        Label("Норма", systemImage: "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundColor(.green)
+                                    }
+                                }
 
-                        Text("Модель: \(last.modelName)")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-
-                        HStack(spacing: 5) {
-                            Text("Модуль MTP (draft-mtp):")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                            Text(last.mtpActive ? "Активен" : "Неактивен")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundColor(last.mtpActive ? .green : .secondary)
-                            if !last.mtpStatus.isEmpty {
-                                Text("(\(last.mtpStatus))")
+                                Text("Модель: \(entry.modelName)")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
+
+                                if entry.isError {
+                                    Text(entry.errorMessage.isEmpty ? entry.stopReason : entry.errorMessage)
+                                        .font(.caption)
+                                        .foregroundColor(.red)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
+                                } else {
+                                    HStack(spacing: 5) {
+                                        Text("Модуль MTP (draft-mtp):")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                        Text(entry.mtpActive ? "Активен" : "Неактивен")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundColor(entry.mtpActive ? .green : .secondary)
+                                        if !entry.mtpStatus.isEmpty {
+                                            Text("(\(entry.mtpStatus))")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+
+                                    Text("Токенов: \(entry.totalTokens) • \(String(format: "%.1f", entry.tokensPerSec)) ток/с • Стоп: \(entry.stopReason)")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+
+                                    if entry.loopDetected && !entry.loopPattern.isEmpty {
+                                        Text("Паттерн цикла: «\(entry.loopPattern)»")
+                                            .font(.caption2)
+                                            .foregroundColor(.orange)
+                                            .lineLimit(2)
+                                    }
+                                }
                             }
-                        }
-
-                        Text("Токенов: \(last.totalTokens) • \(String(format: "%.1f", last.tokensPerSec)) ток/с • Стоп: \(last.stopReason)")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-
-                        if last.loopDetected && !last.loopPattern.isEmpty {
-                            Text("Паттерн цикла: «\(last.loopPattern)»")
-                                .font(.caption2)
-                                .foregroundColor(.orange)
-                                .lineLimit(2)
+                            .padding(10)
+                            .background(entry.isError ? Color.red.opacity(0.09) : Color.secondary.opacity(0.1))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(entry.isError ? Color.red.opacity(0.35) : Color.clear, lineWidth: 1)
+                            )
+                            .cornerRadius(10)
                         }
                     }
-                    .padding(10)
-                    .background(Color.secondary.opacity(0.1))
-                    .cornerRadius(10)
                 }
 
                 HStack(spacing: 10) {
