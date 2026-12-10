@@ -135,10 +135,79 @@ jobs:
 
       - name: Build unsigned iOS app via xcodebuild
         run: |
+          RESOLVED_SCHEME=$(python3 -c '
+          import json, subprocess
+          out = subprocess.check_output(["xcodebuild", "-project", "LLMFarm.xcodeproj", "-list", "-json"])
+          data = json.loads(out)
+          schemes = data.get("project", {}).get("schemes", [])
+          targets = data.get("project", {}).get("targets", [])
+          print("Available schemes:", schemes, "targets:", targets, file=__import__("sys").stderr)
+          if "LLMFarm" in schemes:
+              print("LLMFarm")
+          elif schemes:
+              ios_schemes = [s for s in schemes if "ios" in s.lower() or "farm" in s.lower()]
+              print(ios_schemes[0] if ios_schemes else schemes[0])
+          elif targets:
+              print(targets[0])
+          else:
+              print("LLMFarm")
+          ')
+          echo "Using Xcode scheme: $RESOLVED_SCHEME"
+
           xcodebuild clean build \
             -project "$PROJECT" \
-            -scheme "$SCHEME" \
+            -scheme "$RESOLVED_SCHEME" \
             -configuration "$CONFIGURATION" \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -clonedSourcePackagesDirPath build/SourcePackages \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Bundle localizations, starter model and package IPA (fast zip -1)
+        run: |
+          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -n 1)
+          echo "Found built .app at: $APP_PATH"
+
+          # Гарантируем наличие UTF-8 файлов локализации внутри бандла
+          for lang in ru en; do
+            if [ -f "LLMFarm/Localization/${lang}.lproj/Localizable.strings" ]; then
+              mkdir -p "${APP_PATH}/${lang}.lproj"
+              cp "LLMFarm/Localization/${lang}.lproj/Localizable.strings" "${APP_PATH}/${lang}.lproj/Localizable.strings"
+            fi
+          done
+
+          # Копируем стартовую модель в ресурсы бандла
+          if [ -f "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
+            cp "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" "${APP_PATH}/"
+          fi
+
+          rm -rf build/Payload build/LLMFarm.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -1 -r LLMFarm.ipa Payload
+          cd ..
+          ls -lh build/LLMFarm.ipa
+
+      - name: Upload LLMFarm.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LLMFarm-iOS-IPA
+          path: build/LLMFarm.ipa
+          retention-days: 14
+
+      - name: Publish GitHub Release on main/master
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: LLMFarm iOS Build #${{ github.run_number }}
+          files: build/LLMFarm.ipa
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
