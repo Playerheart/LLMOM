@@ -157,19 +157,31 @@ func get_model_setting_templates() -> [ChatSettingsTemplate] {
 }
 
 public func getChatInfo(_ chat_fname: String) -> Dictionary<String, AnyObject>? {
-    do {
-        let fileManager = FileManager.default
-        guard let documentsPath = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            return nil
+    let trimmedName = chat_fname.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedName.isEmpty, trimmedName != "Not selected" else {
+        return nil
+    }
+    let fileManager = FileManager.default
+    guard let documentsPath = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
+        return nil
+    }
+    let chatsDir = documentsPath.appendingPathComponent("chats")
+    let candidateNames: [String] = trimmedName.hasSuffix(".json")
+        ? [trimmedName]
+        : [trimmedName + ".json", trimmedName]
+
+    for candidate in candidateNames {
+        let path = chatsDir.appendingPathComponent(candidate).path
+        guard fileManager.fileExists(atPath: path) else { continue }
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+            let jsonResult = try JSONSerialization.jsonObject(with: data, options: .mutableLeaves)
+            if let jsonResult_dict = jsonResult as? Dictionary<String, AnyObject> {
+                return jsonResult_dict
+            }
+        } catch {
+            print("getChatInfo error (\(candidate)): \(error)")
         }
-        let destinationURL = documentsPath.appendingPathComponent("chats")
-        let path = destinationURL.appendingPathComponent(chat_fname).path
-        let data = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
-        let jsonResult = try JSONSerialization.jsonObject(with: data, options: .mutableLeaves)
-        let jsonResult_dict = jsonResult as? Dictionary<String, AnyObject>
-        return jsonResult_dict
-    } catch {
-        print(error)
     }
     return nil
 }
@@ -193,7 +205,8 @@ public func deleteChats(_ chats: [Dictionary<String, String>]) -> Bool {
         
         for chat in chats {
             if let chatFile = chat["chat"] {
-                let path = destinationURL.appendingPathComponent(chatFile)
+                let normalizedFile = chatFile.hasSuffix(".json") ? chatFile : (chatFile + ".json")
+                let path = destinationURL.appendingPathComponent(normalizedFile)
                 try fileManager.removeItem(at: path)
             }
         }
@@ -332,7 +345,8 @@ public func get_chats_list() -> [Dictionary<String, String>]? {
 }
 
 public func get_state_path_by_chat_name(_ chat_name: String) -> String? {
-    guard var state_path = get_path_by_short_name(chat_name, dest: "cache/chat_states", check_exist: false) else {
+    let cleanName = chat_name.replacingOccurrences(of: ".json", with: "")
+    guard var state_path = get_path_by_short_name(cleanName, dest: "cache/chat_states", check_exist: false) else {
         return nil
     }
     state_path += ".bin"
@@ -465,14 +479,17 @@ func CreateChat(_ in_options: Dictionary<String, Any>, edit_chat_dialog: Bool = 
         try fileManager.createDirectory(at: destinationURL, withIntermediateDirectories: true, attributes: nil)
         let salt = "_" + String(Int(Date().timeIntervalSince1970))
         var fname = ""
-        if edit_chat_dialog {
-            fname = chat_name
+        if edit_chat_dialog && !chat_name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = chat_name.trimmingCharacters(in: .whitespacesAndNewlines)
+            fname = trimmed.hasSuffix(".json") ? trimmed : (trimmed + ".json")
         } else {
-            let titleStr = (options["title"] as? String) ?? "Chat"
-            fname = titleStr + salt + ".json"
+            let rawTitle = ((options["title"] as? String) ?? "Chat").trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeTitle = rawTitle.isEmpty ? "Chat" : rawTitle
+            fname = safeTitle + salt + ".json"
         }
         if save_as_template {
-            fname = chat_name
+            let trimmed = chat_name.trimmingCharacters(in: .whitespacesAndNewlines)
+            fname = trimmed.hasSuffix(".json") ? trimmed : (trimmed + ".json")
         }
         let path = destinationURL.appendingPathComponent(fname)
         try jsonData.write(to: path)
@@ -547,18 +564,24 @@ func save_image_from_library_to_cache(_ image: UIImage?) -> String? {
 #endif
 
 func get_path_by_short_name(_ short_name: String, dest: String = "models", check_exist: Bool = true) -> String? {
+    let trimmed = short_name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
     do {
         var path = ""
         let fileManager = FileManager.default
         guard let documentsPath = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return nil
         }
-        if dest == "models" && short_name == "[DEMO].gguf" {
+        if trimmed.hasPrefix("/") && fileManager.fileExists(atPath: trimmed) {
+            return trimmed
+        }
+        if dest == "models" && trimmed == "[DEMO].gguf" {
             path = Bundle.main.resourcePath?.appending("/" + demo_model_name) ?? ""
         } else {
             let destinationURL = documentsPath.appendingPathComponent(dest)
             try fileManager.createDirectory(at: destinationURL, withIntermediateDirectories: true, attributes: nil)
-            path = destinationURL.appendingPathComponent(short_name).path
+            let fileNameOnly = URL(fileURLWithPath: trimmed).lastPathComponent
+            path = destinationURL.appendingPathComponent(fileNameOnly).path
         }
         if !check_exist || fileManager.fileExists(atPath: path) {
             return path
@@ -673,7 +696,7 @@ func CopyFileToSandbox(url: URL, dest: String = "models") -> String? {
         let destinationURL = documentsPath.appendingPathComponent(dest)
         try fileManager.createDirectory(at: destinationURL, withIntermediateDirectories: true, attributes: nil)
         let actualPath = destinationURL.appendingPathComponent(fileName)
-        if fileManager.fileExists(atPath: actualPath.path) {
+        if actualPath.standardizedFileURL == url.standardizedFileURL || fileManager.fileExists(atPath: actualPath.path) {
             return actualPath.lastPathComponent
         }
         try fileManager.copyItem(at: url, to: actualPath)
