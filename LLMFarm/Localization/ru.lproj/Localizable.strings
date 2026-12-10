@@ -78,12 +78,15 @@
 "chatSettings.autoSummary.title" = "Автоматическая конфигурация";
 "chatSettings.autoSummary.preset" = "Профиль модели:";
 "chatSettings.autoSummary.precision" = "Точность ответа:";
+"chatSettings.autoSummary.mtp" = "Ускорение MTP (draft-mtp):";
+"chatSettings.autoSummary.mtpActive" = "Активен";
+"chatSettings.autoSummary.mtpInactive" = "Неактивен";
 "chatSettings.advanced.open" = "Продвинутые настройки";
 "chatSettings.advanced.back" = "Назад к основным";
 "chatSettings.advanced.backShort" = "Назад";
 "chatSettings.thinking.section" = "Режим рассуждений";
 "chatSettings.thinking.toggle" = "Глубокое мышление (<think>)";
-"chatSettings.thinking.desc" = "Включает внутренний пошаговый анализ перед ответом у моделей Qwen3 и DeepSeek R1. Для быстрых ответов держите выключенным.";
+"chatSettings.thinking.desc" = "Включает внутренний пошаговый анализ перед ответом у моделей Qwen 3, Qwen 3.5 DeepThought и DeepSeek R1. Для быстрых ответов держите выключенным.";
 "chatSettings.thinking.slowWarning" = "Внимание: генерация ответа станет значительно медленнее, так как модель сначала прописывает цепочку рассуждений.";
 "icon.name.chat" = "Диалог";
 "icon.name.processor" = "Процессор";
