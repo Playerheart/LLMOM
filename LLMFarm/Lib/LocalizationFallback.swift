@@ -216,7 +216,7 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "sampling.mode.mirostat_v2": "Mirostat v2",
         "sampling.mode": "Метод сэмплирования:",
         "sampling.mode.desc": "Алгоритм выбора следующего слова. «Температура» с низким значением (0.45) и Min-P даёт наиболее точные ответы без выдумывания.",
-        "sampling.repeatLastN": "Окно повторов:",
+        "sampling.repeatLastN" : "Окно повторов:",
         "sampling.repeatLastN.desc": "Количество последних токенов, проверяемых на повторение слов. По умолчанию 64.",
         "sampling.repeatPenalty": "Штраф за повторы:",
         "sampling.repeatPenalty.desc": "Подавляет зацикливание фраз. Оптимально 1.05–1.10.",
@@ -332,7 +332,7 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chat.input.defaultPlaceholder": "Message",
         "chat.status.loadingModel": "Loading model into memory…",
         "chat.status.ragIndexLoading": "Loading RAG index…",
-        "chat.status.ragSearch": "Searching documents…",
+        "chat.status.ragSearch" : "Searching documents…",
         "chat.status.webSearch": "Searching the web…",
         "chat.status.thinking": "Thinking…",
         "chat.status.generating": "Generating…",
@@ -609,6 +609,8 @@ struct InferenceDiagnosticRecord: Identifiable, Codable {
     let tokensPerSecond: Double
     let durationSeconds: Double
     let terminationReason: String
+    let isError: Bool
+    let errorMessage: String
     let loopDetected: Bool
     let loopPattern: String
     let firstTokensPreview: String
@@ -707,7 +709,59 @@ final class InferenceDiagnosticsManager: ObservableObject {
         return false
     }
 
-    func finishSession(reason: String, durationSec: Double) {
+    /// Немедленно записывает ошибку (ошибка загрузки модели, нехватка ОЗУ, сбой llama.cpp и т.д.) в основной лог.
+    func recordErrorEvent(
+        chatName: String,
+        modelName: String,
+        promptText: String,
+        errorDetail: String,
+        contextParams: ModelAndContextParams = .default,
+        sampleParams: ModelSampleParams = .default
+    ) {
+        lock.lock()
+        activeStartTime = nil
+        let mtpDetected = ModelPresetDetector.hasMTPSupport(fileName: modelName)
+        let record = InferenceDiagnosticRecord(
+            id: UUID(),
+            timestamp: Date(),
+            chatName: chatName,
+            modelName: modelName.isEmpty ? "Не выбрана" : modelName,
+            mtpActive: mtpDetected,
+            mtpStatus: mtpDetected ? "nextn_predict_layers verified" : "Standard decode",
+            contextLength: contextParams.context,
+            temperature: sampleParams.temp,
+            minP: sampleParams.min_p,
+            topP: sampleParams.top_p,
+            topK: sampleParams.top_k,
+            repeatPenalty: sampleParams.repeat_penalty,
+            promptLengthChars: promptText.count,
+            systemPromptPreview: String(contextParams.system_prompt.prefix(300)),
+            userPromptPreview: String(promptText.prefix(500)),
+            generatedTokensCount: 0,
+            tokensPerSecond: 0.0,
+            durationSeconds: 0.0,
+            terminationReason: errorDetail,
+            isError: true,
+            errorMessage: errorDetail,
+            loopDetected: false,
+            loopPattern: "",
+            firstTokensPreview: "",
+            lastTokensPreview: ""
+        )
+        lock.unlock()
+
+        DispatchQueue.main.async {
+            self.records.insert(record, at: 0)
+            if self.records.count > 100 {
+                self.records.removeLast(self.records.count - 100)
+            }
+            if self.autoSaveToDocuments {
+                self.persistJSONToDocuments()
+            }
+        }
+    }
+
+    func finishSession(reason: String, durationSec: Double, isError: Bool = false) {
         lock.lock()
         guard let start = activeStartTime else {
             lock.unlock()
@@ -722,6 +776,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
         let firstPreview = String(fullOutput.prefix(160))
         let lastPreview = String(fullOutput.suffix(160))
         let finalReason = loopTriggered ? "LoopGuard: \(reason)" : reason
+        let resolvedError = isError || reason.lowercased().contains("error")
 
         let record = InferenceDiagnosticRecord(
             id: UUID(),
@@ -743,6 +798,8 @@ final class InferenceDiagnosticsManager: ObservableObject {
             tokensPerSecond: tps,
             durationSeconds: safeDuration,
             terminationReason: finalReason,
+            isError: resolvedError,
+            errorMessage: resolvedError ? finalReason : "",
             loopDetected: loopTriggered,
             loopPattern: detectedLoopPattern,
             firstTokensPreview: firstPreview,
