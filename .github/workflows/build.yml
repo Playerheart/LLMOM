@@ -42,8 +42,8 @@ jobs:
         PLIST="LLMFarm/Info.plist"
         /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string LLMFarm playerheart" "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :CFBundleName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleName string LLMFarm playerheart" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.39.106" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.39.106" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 2.39.106" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 2.39.106" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.39.107" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.39.107" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 2.39.107" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 2.39.107" "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
 
@@ -69,9 +69,9 @@ jobs:
       uses: actions/cache@v4
       with:
         path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
-        key: llama-xcframework-${{ hashFiles('llmfarm_core.swift/llama.cpp/CMakeLists.txt', 'llmfarm_core.swift/llama.cpp/ggml/**', 'llmfarm_core.swift/llama.cpp/src/**') }}
+        key: llama-xcframework-qwen35-v2-${{ hashFiles('llmfarm_core.swift/llama.cpp/CMakeLists.txt', 'llmfarm_core.swift/llama.cpp/ggml/**', 'llmfarm_core.swift/llama.cpp/src/**') }}
         restore-keys: |
-          llama-xcframework-
+          llama-xcframework-qwen35-v2-
 
     - name: Build llama.xcframework
       if: steps.cache-llama.outputs.cache-hit != 'true'
@@ -104,20 +104,20 @@ jobs:
           ~/Library/org.swift.swiftpm
           .build
           build/SourcePackages
-        key: spm-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
+        key: spm-v2-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
         restore-keys: |
-          spm-
+          spm-v2-
 
     - name: Cache Xcode DerivedData
       uses: actions/cache@v4
       with:
         path: build
-        key: derived-v4-${{ hashFiles('LLMFarm/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
+        key: derived-v5-${{ hashFiles('LLMFarm/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
         restore-keys: |
-          derived-v4-
+          derived-v5-
 
     - name: Build the app (Unsigned)
-      run: xcodebuild clean build -project LLMFarm.xcodeproj -scheme LLMFarm_Release -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ./build MARKETING_VERSION=2.39.106 CURRENT_PROJECT_VERSION=2.39.106 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+      run: xcodebuild clean build -project LLMFarm.xcodeproj -scheme LLMFarm_Release -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ./build MARKETING_VERSION=2.39.107 CURRENT_PROJECT_VERSION=2.39.107 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
 
     - name: Inject localizations and permissions into .app
       run: |
@@ -170,8 +170,8 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: build-${{ steps.date.outputs.date }}
-        name: 'LLMFarm playerheart 2.39.106 build ${{ steps.date.outputs.date }}'
-        body: 'LLMFarm playerheart 2.39.106 build ${{ steps.date.outputs.date }}'
+        name: 'LLMFarm playerheart 2.39.107 build ${{ steps.date.outputs.date }}'
+        body: 'LLMFarm playerheart 2.39.107 build ${{ steps.date.outputs.date }}'
         files: LLMFarm.ipa
         draft: false
         prerelease: false
