@@ -88,7 +88,6 @@ jobs:
           cd llmfarm_core.swift/llama.cpp
           chmod +x ./build-xcframework.sh
 
-          # Отключаем сборку под macOS, visionOS и tvOS в build-xcframework.sh
           python3 -c '
           with open("build-xcframework.sh", "r", encoding="utf-8") as f:
               s = f.read()
@@ -114,7 +113,7 @@ jobs:
             python3 .github/scripts/sync_pbxproj.py
           fi
 
-          # Удаляем из project.pbxproj мёртвые ссылки на отсутствующие .gguf файлы (например Pythia410m split)
+          # Надёжная очистка project.pbxproj от любых отсутствующих .gguf файлов (включая многострочные блоки)
           python3 -c '
           import os, re
 
@@ -122,12 +121,20 @@ jobs:
           with open(pbx_path, "r", encoding="utf-8") as f:
               content = f.read()
 
-          file_ref_pattern = re.compile(r"^\s*([0-9A-F]{24})\s*/\*\s*([^\*]+\.gguf)\s*\*/\s*=\s*\{isa = PBXFileReference;[^}]*path = ([^;]+);[^}]*\};\s*$", re.MULTILINE)
+          # Находим все PBXFileReference для .gguf (и однострочные, и многострочные)
+          block_pattern = re.compile(r"([0-9A-F]{24})\s*/\*[^*]*\.gguf[^*]*\*/\s*=\s*\{(.*?)\};", re.DOTALL)
           dead_ids = set()
-          for match in file_ref_pattern.finditer(content):
-              ref_id = match.group(1)
-              fname = match.group(2).strip()
-              raw_path = match.group(3).strip().strip("\"")
+
+          for match in block_pattern.finditer(content):
+              obj_id = match.group(1)
+              body = match.group(2)
+              if "isa = PBXFileReference" not in body:
+                  continue
+              path_match = re.search(r"path\s*=\s*\"?([^\";\n]+)\"?\s*;", body)
+              if not path_match:
+                  continue
+              raw_path = path_match.group(1).strip()
+              fname = os.path.basename(raw_path)
               candidates = [
                   raw_path,
                   os.path.join("LLMFarm", raw_path),
@@ -135,17 +142,29 @@ jobs:
                   os.path.join("LLMFarm/Settings", fname),
               ]
               if not any(os.path.exists(p) for p in candidates):
-                  print(f"Removing missing GGUF reference from project.pbxproj: {fname} ({ref_id})")
-                  dead_ids.add(ref_id)
+                  print(f"Removing missing GGUF file ref: {raw_path} ({obj_id})")
+                  dead_ids.add(obj_id)
 
+          # Также находим все PBXBuildFile, ссылающиеся на эти fileRef
           if dead_ids:
-              new_lines = []
-              for line in content.splitlines(keepends=True):
-                  if any(did in line for did in dead_ids) or "Pythia410m-V0-Instruct" in line:
-                      continue
-                  new_lines.append(line)
-              with open(pbx_path, "w", encoding="utf-8") as f:
-                  f.writelines(new_lines)
+              build_file_pattern = re.compile(r"([0-9A-F]{24})\s*/\*[^*]*\*/\s*=\s*\{isa = PBXBuildFile;\s*fileRef = ([0-9A-F]{24})[^}]*\};")
+              for m in build_file_pattern.finditer(content):
+                  if m.group(2) in dead_ids:
+                      dead_ids.add(m.group(1))
+
+          # Удаляем многострочные блоки dead_ids и любые строки, содержащие dead_ids или Pythia410m
+          for did in list(dead_ids):
+              content = re.sub(rf"\s*{did}\s*/\*.*?\*/\s*=\s*\{{.*?\}};\n?", "\n", content, flags=re.DOTALL)
+
+          cleaned_lines = []
+          for line in content.splitlines(keepends=True):
+              if any(did in line for did in dead_ids) or "Pythia410m" in line:
+                  continue
+              cleaned_lines.append(line)
+
+          with open(pbx_path, "w", encoding="utf-8") as f:
+              f.writelines(cleaned_lines)
+          print(f"Cleaned {len(dead_ids)} dead GGUF object IDs from project.pbxproj")
           '
 
       - name: Update Info.plist permissions and build version
@@ -221,7 +240,6 @@ jobs:
           APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -n 1)
           echo "Found built .app at: $APP_PATH"
 
-          # Гарантируем наличие UTF-8 файлов локализации внутри бандла
           for lang in ru en; do
             if [ -f "LLMFarm/Localization/${lang}.lproj/Localizable.strings" ]; then
               mkdir -p "${APP_PATH}/${lang}.lproj"
@@ -229,7 +247,6 @@ jobs:
             fi
           done
 
-          # Копируем стартовую модель в ресурсы бандла
           if [ -f "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
             cp "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" "${APP_PATH}/"
           fi
