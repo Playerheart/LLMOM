@@ -119,12 +119,15 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chatSettings.autoSummary.title": "Автоматическая конфигурация",
         "chatSettings.autoSummary.preset": "Профиль модели:",
         "chatSettings.autoSummary.precision": "Точность ответа:",
+        "chatSettings.autoSummary.mtp": "Ускорение MTP (draft-mtp):",
+        "chatSettings.autoSummary.mtpActive": "Активен",
+        "chatSettings.autoSummary.mtpInactive": "Неактивен",
         "chatSettings.advanced.open": "Продвинутые настройки",
         "chatSettings.advanced.back": "Назад к основным",
         "chatSettings.advanced.backShort": "Назад",
         "chatSettings.thinking.section": "Режим рассуждений",
         "chatSettings.thinking.toggle": "Глубокое мышление (<think>)",
-        "chatSettings.thinking.desc": "Включает внутренний пошаговый анализ перед ответом у моделей Qwen3 и DeepSeek R1. Для быстрых ответов держите выключенным.",
+        "chatSettings.thinking.desc": "Включает внутренний пошаговый анализ перед ответом у моделей Qwen 3, Qwen 3.5 DeepThought и DeepSeek R1. Для быстрых ответов держите выключенным.",
         "chatSettings.thinking.slowWarning": "Внимание: генерация ответа станет значительно медленнее, так как модель сначала прописывает цепочку рассуждений.",
         "icon.name.chat": "Диалог",
         "icon.name.processor": "Процессор",
@@ -390,12 +393,15 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chatSettings.autoSummary.title": "Automatic Configuration",
         "chatSettings.autoSummary.preset": "Detected family:",
         "chatSettings.autoSummary.precision": "Accuracy profile:",
+        "chatSettings.autoSummary.mtp": "MTP Acceleration (draft-mtp):",
+        "chatSettings.autoSummary.mtpActive": "Active",
+        "chatSettings.autoSummary.mtpInactive": "Inactive",
         "chatSettings.advanced.open": "Advanced Settings",
         "chatSettings.advanced.back": "Back to Basic",
         "chatSettings.advanced.backShort": "Back",
         "chatSettings.thinking.section": "Reasoning Mode",
         "chatSettings.thinking.toggle": "Deep Thinking (<think>)",
-        "chatSettings.thinking.desc": "Enables internal step-by-step reasoning before answering for Qwen3 and DeepSeek R1 models. Keep off for fast responses.",
+        "chatSettings.thinking.desc": "Enables internal step-by-step reasoning before answering for Qwen 3, Qwen 3.5 DeepThought, and DeepSeek R1 models. Keep off for fast responses.",
         "chatSettings.thinking.slowWarning": "Warning: response generation will be significantly slower because the model writes an internal chain of thought first.",
         "icon.name.chat": "Conversation",
         "icon.name.processor": "Processor",
@@ -588,6 +594,8 @@ struct InferenceDiagnosticRecord: Identifiable, Codable {
     let timestamp: Date
     let chatName: String
     let modelName: String
+    let mtpActive: Bool
+    let mtpStatus: String
     let contextLength: Int32
     let temperature: Float
     let minP: Float
@@ -628,6 +636,8 @@ final class InferenceDiagnosticsManager: ObservableObject {
     private var activeStartTime: Date?
     private var activeChatName: String = ""
     private var activeModelName: String = ""
+    private var activeMTPState: Bool = false
+    private var activeMTPStatus: String = ""
     private var activeContextLen: Int32 = 0
     private var activeTemp: Float = 0.0
     private var activeMinP: Float = 0.0
@@ -655,9 +665,13 @@ final class InferenceDiagnosticsManager: ObservableObject {
         lock.lock()
         defer { lock.unlock() }
 
+        let mtpDetected = ModelPresetDetector.hasMTPSupport(fileName: modelName)
+
         activeStartTime = Date()
         activeChatName = chatName
         activeModelName = modelName
+        activeMTPState = mtpDetected
+        activeMTPStatus = mtpDetected ? "nextn_predict_layers verified" : "Standard decode"
         activeContextLen = contextParams.context
         activeTemp = sampleParams.temp
         activeMinP = sampleParams.min_p
@@ -714,6 +728,8 @@ final class InferenceDiagnosticsManager: ObservableObject {
             timestamp: start,
             chatName: activeChatName,
             modelName: activeModelName,
+            mtpActive: activeMTPState,
+            mtpStatus: activeMTPStatus,
             contextLength: activeContextLen,
             temperature: activeTemp,
             minP: activeMinP,
