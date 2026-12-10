@@ -283,7 +283,7 @@ final class AIChatModel: ObservableObject {
     }
 
     /// Автоматически применяет рекомендуемые параметры сэмплирования, контекста и ChatML-шаблона
-    /// для семейства Qwen3.5 / DeepThought-STEM (thinking mode: temp 0.65, top_p 0.95, top_k 20, min_p 0.0, ctx >= 8192).
+    /// для семейства Qwen3.5 / DeepThought-STEM (thinking mode: temp 0.6, top_p 0.95, top_k 20, min_p 0.0, ctx >= 8192).
     private func applyRecommendedModelPresetsIfNeeded(
         _ chat_config: inout Dictionary<String, AnyObject>,
         modelFileName: String
@@ -295,7 +295,7 @@ final class AIChatModel: ObservableObject {
         guard isDeepThought || isQwen35 else { return }
 
         // Оптимальные параметры сэмплирования по спецификации Qwen3.5 + DeepThought-STEM (thinking/reasoning)
-        chat_config["temp"] = 0.65 as AnyObject
+        chat_config["temp"] = 0.6 as AnyObject
         chat_config["top_p"] = 0.95 as AnyObject
         chat_config["top_k"] = 20 as AnyObject
         chat_config["min_p"] = 0.0 as AnyObject
