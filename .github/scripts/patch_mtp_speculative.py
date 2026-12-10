@@ -58,103 +58,106 @@ def patch_flash_attn_in_core(core_dir: Path, flash_field: str) -> int:
     return updated_files
 
 
-def fix_catch_exception_throws(text: str) -> str:
-    """
-    Если внутри ExceptionCather.catchException { ... } есть `throw ...`,
-    сохраняет ошибку в локальную переменную и пробрасывает её после закрывающей `}`.
-    """
-    pattern = re.compile(
-        r"(try\s+)?ExceptionCather\.catchException\s*\{",
-        flags=re.MULTILINE,
-    )
+def _find_matching_brace(text: str, open_brace_idx: int) -> int:
+    """Возвращает индекс закрывающей '}' для открывающей '{' по индексу open_brace_idx."""
+    depth = 0
+    in_string = False
+    escape = False
+    pos = open_brace_idx
 
-    result = []
-    idx = 0
-    while True:
-        match = pattern.search(text, idx)
-        if not match:
-            result.append(text[idx:])
-            break
-
-        has_try = bool(match.group(1))
-        brace_open = match.end() - 1
-
-        # Находим парную закрывающую фигурную скобку
-        depth = 0
-        pos = brace_open
-        brace_close = -1
-        while pos < len(text):
-            ch = text[pos]
-            if ch == "{":
+    while pos < len(text):
+        ch = text[pos]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
                 depth += 1
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    brace_close = pos
-                    break
-            pos += 1
+                    return pos
+        pos += 1
 
+    return -1
+
+
+def fix_catch_exception_blocks(text: str) -> str:
+    """
+    Приводит вызовы ExceptionCather.catchException к корректному состоянию:
+    - если внутри блока есть `throw`, сохраняет ошибку в локальную переменную и выбрасывает её
+      после закрывающей `}`, чтобы замыкание оставалось небросающим;
+    - если замыкание внутри не выбрасывает ошибок (и сам catchException не помечен throws),
+      убирает лишний `try` перед `ExceptionCather.catchException`.
+    """
+    call_pattern = re.compile(r"(?:try\s+)?ExceptionCather\.catchException\s*\{")
+    result: list[str] = []
+    idx = 0
+    err_counter = 0
+
+    while True:
+        match = call_pattern.search(text, idx)
+        if not match:
+            result.append(text[idx:])
+            break
+
+        brace_open = text.find("{", match.start())
+        brace_close = _find_matching_brace(text, brace_open)
         if brace_close == -1:
             result.append(text[idx:])
             break
 
-        body = text[brace_open + 1 : brace_close]
-        if re.search(r"\bthrow\b", body):
-            # Определяем отступ строки начала блока
-            line_start = text.rfind("\n", 0, match.start()) + 1
-            indent_match = re.match(r"[ \t]*", text[line_start : match.start()])
-            indent = indent_match.group(0) if indent_match else ""
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        indent_match = re.match(r"[ \t]*", text[line_start : match.start()])
+        indent = indent_match.group(0) if indent_match else ""
 
-            err_var = f"_mtpCaughtError_{len(result)}"
-            rebuilt_body = re.sub(
+        body = text[brace_open + 1 : brace_close]
+        has_throw = re.search(r"\bthrow\b", body) is not None
+
+        if has_throw:
+            err_var = f"_mtpCaughtError_{err_counter}"
+            err_counter += 1
+            sanitized_body = re.sub(
                 r"^([ \t]*)throw\s+(.+)$",
                 rf"\1{err_var} = \2",
                 body,
                 flags=re.MULTILINE,
             )
-
-            prefix_block = (
+            replacement = (
                 f"{indent}var {err_var}: Error? = nil\n"
-                f"{indent}ExceptionCather.catchException {{{rebuilt_body}}}"
-            )
-            after_close = (
-                f"\n{indent}if let _err = {err_var} {{\n"
+                f"{indent}ExceptionCather.catchException {{{sanitized_body}}}\n"
+                f"{indent}if let _err = {err_var} {{\n"
                 f"{indent}    throw _err\n"
                 f"{indent}}}"
             )
-
             result.append(text[idx:line_start])
-            result.append(prefix_block)
-            result.append(after_close)
+            result.append(replacement)
             idx = brace_close + 1
             print(f"[OK] Вынесен throw из ExceptionCather.catchException ({err_var})")
         else:
-            # Убираем лишний `try` перед non-throwing catchException, если внутри нет throw
-            if has_try:
-                result.append(text[idx : match.start()])
-                result.append(text[match.start() + len("try ") : brace_close + 1])
-            else:
-                result.append(text[idx : brace_close + 1])
+            clean_call = f"{indent}ExceptionCather.catchException {{{body}}}"
+            result.append(text[idx:line_start])
+            result.append(clean_call)
             idx = brace_close + 1
 
     return "".join(result)
 
 
-def clean_llama_mtp_code(text: str) -> str:
-    """Удаляет несуществующие вызовы LLamaMTPHelper и лишние throw внутри closures."""
-    text = re.sub(r"^.*LLamaMTPHelper[^\n]*\n?", "", text, flags=re.MULTILINE)
-    text = fix_catch_exception_throws(text)
-    return text
-
-
 def patch_llama_swift(swift_path: Path, flash_field: str) -> bool:
+    """Обновляет LLaMa.swift: убирает ссылки на LLamaMTPHelper, чинит catchException и flash_attn."""
     if not swift_path.exists():
         print(f"[WARN] Файл не найден: {swift_path}")
         return False
 
     original = swift_path.read_text(encoding="utf-8", errors="ignore")
-    text = clean_llama_mtp_code(original)
-
+    text = re.sub(r"^.*LLamaMTPHelper[^\n]*\n?", "", original, flags=re.MULTILINE)
+    text = fix_catch_exception_blocks(text)
     text = re.sub(
         r"(\b(?:context_?[Pp]arams|ctx_?params|cparams)\s*\.\s*)flash_attn\b",
         rf"\g<1>{flash_field}",
