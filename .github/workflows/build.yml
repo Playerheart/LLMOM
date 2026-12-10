@@ -25,7 +25,6 @@ jobs:
     runs-on: macos-15
 
     env:
-      SCHEME: LLMFarm
       PROJECT: LLMFarm.xcodeproj
       CONFIGURATION: Release
 
@@ -123,25 +122,59 @@ jobs:
 
       - name: Build unsigned iOS app via xcodebuild
         run: |
-          xcodebuild clean build \
-            -project "$PROJECT" \
-            -scheme "$SCHEME" \
-            -configuration "$CONFIGURATION" \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -clonedSourcePackagesDirPath build/SourcePackages \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
+          xcodebuild -list -project "$PROJECT"
+
+          DETECTED_SCHEME=$(xcodebuild -list -project "$PROJECT" 2>/dev/null | awk '
+            /Schemes:/ { in_schemes=1; next }
+            in_schemes && NF {
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+              if ($0 !~ /macOS|Mac|Tests/) { print $0; exit }
+            }
+          ')
+
+          if [ -n "$DETECTED_SCHEME" ]; then
+            echo "Building using detected scheme: $DETECTED_SCHEME"
+            xcodebuild build \
+              -project "$PROJECT" \
+              -scheme "$DETECTED_SCHEME" \
+              -configuration "$CONFIGURATION" \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -clonedSourcePackagesDirPath build/SourcePackages \
+              -derivedDataPath build/DerivedData \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              AD_HOC_CODE_SIGNING_ALLOWED=YES
+          else
+            DETECTED_TARGET=$(xcodebuild -list -project "$PROJECT" 2>/dev/null | awk '
+              /Targets:/ { in_targets=1; next }
+              /Build Configurations:|Schemes:/ { in_targets=0 }
+              in_targets && NF {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+                if ($0 !~ /macOS|Mac|Tests/) { print $0; exit }
+              }
+            ')
+            echo "No shared scheme found; building target: ${DETECTED_TARGET:-LLMFarm}"
+            xcodebuild build \
+              -project "$PROJECT" \
+              -target "${DETECTED_TARGET:-LLMFarm}" \
+              -configuration "$CONFIGURATION" \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -clonedSourcePackagesDirPath build/SourcePackages \
+              -derivedDataPath build/DerivedData \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              AD_HOC_CODE_SIGNING_ALLOWED=YES
+          fi
 
       - name: Bundle localizations, starter model and package IPA (fast zip -1)
         run: |
           APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -n 1)
           echo "Found built .app at: $APP_PATH"
 
-          # Гарантируем наличие UTF-8 файлов локализации внутри бандла
           for lang in ru en; do
             if [ -f "LLMFarm/Localization/${lang}.lproj/Localizable.strings" ]; then
               mkdir -p "${APP_PATH}/${lang}.lproj"
@@ -149,7 +182,6 @@ jobs:
             fi
           done
 
-          # Копируем стартовую модель в ресурсы бандла
           if [ -f "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
             cp "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" "${APP_PATH}/"
           fi
