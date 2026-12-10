@@ -3,7 +3,8 @@
 Автоматический патч для LLMFarm (llmfarm_core):
 1. Определяет актуальное имя поля flash attention в struct llama_context_params (flash_attn_type / flash_attn).
 2. Заменяет обращения к устаревшему flash_attn в Swift-файлах llmfarm_core.
-3. Удаляет ссылки на несуществующий LLamaMTPHelper и безопасно выносит throw за пределы catchException.
+3. Удаляет ссылки на несуществующий LLamaMTPHelper и безопасно выносит throw за пределы catchException
+   без нарушения баланса фигурных скобок.
 """
 
 from pathlib import Path
@@ -59,14 +60,33 @@ def patch_flash_attn_in_core(core_dir: Path, flash_field: str) -> int:
 
 
 def _find_matching_brace(text: str, open_brace_idx: int) -> int:
-    """Возвращает индекс закрывающей '}' для открывающей '{' по индексу open_brace_idx."""
+    """Возвращает индекс закрывающей '}' для открывающей '{' с учётом строк и комментариев."""
     depth = 0
     in_string = False
     escape = False
+    in_line_comment = False
+    in_block_comment = False
     pos = open_brace_idx
+    n = len(text)
 
-    while pos < len(text):
+    while pos < n:
         ch = text[pos]
+        nxt = text[pos + 1] if pos + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            pos += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                pos += 2
+                continue
+            pos += 1
+            continue
+
         if in_string:
             if escape:
                 escape = False
@@ -74,15 +94,29 @@ def _find_matching_brace(text: str, open_brace_idx: int) -> int:
                 escape = True
             elif ch == '"':
                 in_string = False
-        else:
-            if ch == '"':
-                in_string = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return pos
+            pos += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            pos += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            pos += 2
+            continue
+        if ch == '"':
+            in_string = True
+            pos += 1
+            continue
+
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return pos
+
         pos += 1
 
     return -1
@@ -90,13 +124,12 @@ def _find_matching_brace(text: str, open_brace_idx: int) -> int:
 
 def fix_catch_exception_blocks(text: str) -> str:
     """
-    Приводит вызовы ExceptionCather.catchException к корректному состоянию:
-    - если внутри блока есть `throw`, сохраняет ошибку в локальную переменную и выбрасывает её
-      после закрывающей `}`, чтобы замыкание оставалось небросающим;
-    - если замыкание внутри не выбрасывает ошибок (и сам catchException не помечен throws),
-      убирает лишний `try` перед `ExceptionCather.catchException`.
+    Исправляет вызовы ExceptionCather.catchException:
+    - если внутри блока есть `throw`, сохраняет ошибку в локальную переменную перед вызовом
+      и пробрасывает её после закрывающей `}` этого же блока;
+    - если `throw` внутри блока нет, убирает лишний `try` перед `ExceptionCather.catchException`.
     """
-    call_pattern = re.compile(r"(?:try\s+)?ExceptionCather\.catchException\s*\{")
+    call_pattern = re.compile(r"(try\s+)?(ExceptionCather\.catchException\s*\{)")
     result: list[str] = []
     idx = 0
     err_counter = 0
@@ -107,14 +140,15 @@ def fix_catch_exception_blocks(text: str) -> str:
             result.append(text[idx:])
             break
 
-        brace_open = text.find("{", match.start())
+        has_try = match.group(1) is not None
+        brace_open = text.find("{", match.start(2))
         brace_close = _find_matching_brace(text, brace_open)
         if brace_close == -1:
             result.append(text[idx:])
             break
 
         line_start = text.rfind("\n", 0, match.start()) + 1
-        indent_match = re.match(r"[ \t]*", text[line_start : match.start()])
+        indent_match = re.match(r"[ \t]*", text[line_start : match.start(2)])
         indent = indent_match.group(0) if indent_match else ""
 
         body = text[brace_open + 1 : brace_close]
@@ -129,28 +163,96 @@ def fix_catch_exception_blocks(text: str) -> str:
                 body,
                 flags=re.MULTILINE,
             )
-            replacement = (
-                f"{indent}var {err_var}: Error? = nil\n"
-                f"{indent}ExceptionCather.catchException {{{sanitized_body}}}\n"
-                f"{indent}if let _err = {err_var} {{\n"
+            call_expr = f"{indent}{match.group(2)}{sanitized_body}}}"
+            rethrow_tail = (
+                f"\n{indent}if let _err = {err_var} {{\n"
                 f"{indent}    throw _err\n"
                 f"{indent}}}"
             )
             result.append(text[idx:line_start])
-            result.append(replacement)
+            result.append(f"{indent}var {err_var}: Error? = nil\n")
+            result.append(call_expr)
+            result.append(rethrow_tail)
             idx = brace_close + 1
             print(f"[OK] Вынесен throw из ExceptionCather.catchException ({err_var})")
         else:
-            clean_call = f"{indent}ExceptionCather.catchException {{{body}}}"
-            result.append(text[idx:line_start])
-            result.append(clean_call)
+            # Убираем только ключевое слово `try`, сохраняя остальной код и скобки нетронутыми
+            if has_try:
+                result.append(text[idx : match.start(1)])
+                result.append(text[match.start(2) : brace_close + 1])
+            else:
+                result.append(text[idx : brace_close + 1])
             idx = brace_close + 1
 
     return "".join(result)
 
 
+def balance_braces_if_needed(text: str) -> str:
+    """Страховка баланса '{' и '}' в файле, если не хватает закрывающих скобок."""
+    open_count = 0
+    close_count = 0
+    in_string = False
+    escape = False
+    in_line_comment = False
+    in_block_comment = False
+    i = 0
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+
+        if ch == "{":
+            open_count += 1
+        elif ch == "}":
+            close_count += 1
+        i += 1
+
+    missing = open_count - close_count
+    if missing > 0:
+        suffix = ("\n" + "}\n" * missing).rstrip() + "\n"
+        print(f"[WARN] Добавлено недостающих закрывающих скобок '}}': {missing}")
+        return text.rstrip() + suffix
+    return text
+
+
 def patch_llama_swift(swift_path: Path, flash_field: str) -> bool:
-    """Обновляет LLaMa.swift: убирает ссылки на LLamaMTPHelper, чинит catchException и flash_attn."""
+    """Обновляет LLaMa.swift: убирает LLamaMTPHelper, чинит catchException и flash_attn."""
     if not swift_path.exists():
         print(f"[WARN] Файл не найден: {swift_path}")
         return False
@@ -163,6 +265,7 @@ def patch_llama_swift(swift_path: Path, flash_field: str) -> bool:
         rf"\g<1>{flash_field}",
         text,
     )
+    text = balance_braces_if_needed(text)
 
     if text != original:
         swift_path.write_text(text, encoding="utf-8")
