@@ -108,11 +108,45 @@ jobs:
             python3 .github/scripts/patch_mtp_speculative.py
           fi
 
-      - name: Sync Xcode project files & validate localizations
+      - name: Sync Xcode project files, clean missing GGUF refs & validate localizations
         run: |
           if [ -f ".github/scripts/sync_pbxproj.py" ]; then
             python3 .github/scripts/sync_pbxproj.py
           fi
+
+          # Удаляем из project.pbxproj мёртвые ссылки на отсутствующие .gguf файлы (например Pythia410m split)
+          python3 -c '
+          import os, re
+
+          pbx_path = "LLMFarm.xcodeproj/project.pbxproj"
+          with open(pbx_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          file_ref_pattern = re.compile(r"^\s*([0-9A-F]{24})\s*/\*\s*([^\*]+\.gguf)\s*\*/\s*=\s*\{isa = PBXFileReference;[^}]*path = ([^;]+);[^}]*\};\s*$", re.MULTILINE)
+          dead_ids = set()
+          for match in file_ref_pattern.finditer(content):
+              ref_id = match.group(1)
+              fname = match.group(2).strip()
+              raw_path = match.group(3).strip().strip("\"")
+              candidates = [
+                  raw_path,
+                  os.path.join("LLMFarm", raw_path),
+                  os.path.join("LLMFarm/Settings", raw_path),
+                  os.path.join("LLMFarm/Settings", fname),
+              ]
+              if not any(os.path.exists(p) for p in candidates):
+                  print(f"Removing missing GGUF reference from project.pbxproj: {fname} ({ref_id})")
+                  dead_ids.add(ref_id)
+
+          if dead_ids:
+              new_lines = []
+              for line in content.splitlines(keepends=True):
+                  if any(did in line for did in dead_ids) or "Pythia410m-V0-Instruct" in line:
+                      continue
+                  new_lines.append(line)
+              with open(pbx_path, "w", encoding="utf-8") as f:
+                  f.writelines(new_lines)
+          '
 
       - name: Update Info.plist permissions and build version
         run: |
