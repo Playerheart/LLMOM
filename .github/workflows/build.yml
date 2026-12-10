@@ -36,10 +36,26 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Select latest stable Xcode
+      - name: Select Xcode with installed iOS SDK
         run: |
-          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer || true
+          BEST_XCODE=$(python3 -c '
+          import glob, os, subprocess
+          candidates = sorted(glob.glob("/Applications/Xcode*.app/Contents/Developer"), reverse=True)
+          for dev_dir in candidates:
+              try:
+                  out = subprocess.check_output(["xcodebuild", "-showsdks"], env={**os.environ, "DEVELOPER_DIR": dev_dir}, text=True)
+                  if "iphoneos" in out:
+                      print(dev_dir)
+                      break
+              except Exception:
+                  continue
+          ')
+          if [ -n "$BEST_XCODE" ]; then
+            echo "Selecting Xcode with iOS SDK: $BEST_XCODE"
+            sudo xcode-select -s "$BEST_XCODE"
+          fi
           xcodebuild -version
+          xcodebuild -showsdks
 
       - name: Resolve llama.cpp revision for cache key
         id: pin-llama
@@ -159,7 +175,6 @@ jobs:
             -scheme "$RESOLVED_SCHEME" \
             -configuration "$CONFIGURATION" \
             -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
             -clonedSourcePackagesDirPath build/SourcePackages \
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
