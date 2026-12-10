@@ -25,7 +25,7 @@ jobs:
     runs-on: macos-15
 
     env:
-      TARGET: LLMFarm
+      SCHEME: LLMFarm
       PROJECT: LLMFarm.xcodeproj
       CONFIGURATION: Release
 
@@ -59,18 +59,30 @@ jobs:
           echo "llama_sha=$LLAMA_SHA" >> "$GITHUB_OUTPUT"
           cd ../..
 
-      - name: Cache llama.xcframework
+      - name: Cache llama.xcframework (iOS only)
         id: cache-llama
         uses: actions/cache@v4
         with:
           path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
-          key: llama-xcframework-${{ runner.os }}-${{ steps.pin-llama.outputs.llama_sha }}
+          key: llama-xcframework-ios-only-${{ runner.os }}-${{ steps.pin-llama.outputs.llama_sha }}
 
-      - name: Build llama.xcframework (only on cache miss)
+      - name: Build llama.xcframework (iOS only)
         if: steps.cache-llama.outputs.cache-hit != 'true'
         run: |
           cd llmfarm_core.swift/llama.cpp
           chmod +x ./build-xcframework.sh
+
+          # Отключаем сборку под macOS, visionOS и tvOS в build-xcframework.sh
+          python3 -c '
+          with open("build-xcframework.sh", "r", encoding="utf-8") as f:
+              s = f.read()
+          for target in ["MACOS", "VISIONOS", "TVOS"]:
+              s = s.replace(f"BUILD_{target}=true", f"BUILD_{target}=false")
+              s = s.replace(f"BUILD_{target}=1", f"BUILD_{target}=0")
+          with open("build-xcframework.sh", "w", encoding="utf-8") as f:
+              f.write(s)
+          '
+
           ./build-xcframework.sh
           cd ../..
 
@@ -117,66 +129,16 @@ jobs:
             ~/Library/Caches/org.swift.swiftpm
             build/SourcePackages
             build/DerivedData
-          key: xcode-spm-${{ runner.os }}-${{ hashFiles('LLMFarm.xcodeproj/project.pbxproj', 'llmfarm_core.swift/Package.swift') }}
+          key: xcode-spm-ios-${{ runner.os }}-${{ hashFiles('LLMFarm.xcodeproj/project.pbxproj', 'llmfarm_core.swift/Package.swift') }}
           restore-keys: |
-            xcode-spm-${{ runner.os }}-
+            xcode-spm-ios-${{ runner.os }}-
 
       - name: Build unsigned iOS app via xcodebuild
         run: |
-          xcodebuild build \
+          xcodebuild clean build \
             -project "$PROJECT" \
-            -target "$TARGET" \
+            -scheme "$SCHEME" \
             -configuration "$CONFIGURATION" \
             -sdk iphoneos \
-            -arch arm64 \
+            -destination 'generic/platform=iOS' \
             -clonedSourcePackagesDirPath build/SourcePackages \
-            -derivedDataPath build/DerivedData \
-            SUPPORTED_PLATFORMS="iphoneos" \
-            ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
-
-      - name: Bundle localizations, starter model and package IPA (fast zip -1)
-        run: |
-          APP_PATH=$(find build/DerivedData/Build/Products -name "*.app" -maxdepth 2 | head -n 1)
-          echo "Found built .app at: $APP_PATH"
-
-          for lang in ru en; do
-            if [ -f "LLMFarm/Localization/${lang}.lproj/Localizable.strings" ]; then
-              mkdir -p "${APP_PATH}/${lang}.lproj"
-              cp "LLMFarm/Localization/${lang}.lproj/Localizable.strings" "${APP_PATH}/${lang}.lproj/Localizable.strings"
-            fi
-          done
-
-          if [ -f "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
-            cp "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" "${APP_PATH}/"
-          fi
-
-          rm -rf build/Payload build/LLMFarm.ipa
-          mkdir -p build/Payload
-          cp -R "$APP_PATH" build/Payload/
-          cd build
-          zip -1 -r LLMFarm.ipa Payload
-          cd ..
-          ls -lh build/LLMFarm.ipa
-
-      - name: Upload LLMFarm.ipa artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: LLMFarm-iOS-IPA
-          path: build/LLMFarm.ipa
-          retention-days: 14
-
-      - name: Publish GitHub Release on main/master
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: LLMFarm iOS Build #${{ github.run_number }}
-          files: build/LLMFarm.ipa
-          draft: false
-          prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
