@@ -17,12 +17,15 @@ struct ChatView: View {
     @Binding var add_chat_dialog: Bool
     @Binding var edit_chat_dialog: Bool
     @Binding var toggleSettings: Bool
-    @Binding var after_chat_edit: () -> Void
+    @Binding var AfterChatEdit: () -> Void
 
     @State private var clearChatAlert = false
     @State private var autoScroll = true
     @State private var scrollProxy: ScrollViewProxy? = nil
     @State private var chat_style: String = "DocC"
+    @State private var enableRAG: Bool = false
+    @State private var enableWebSearch: Bool = false
+    @FocusState private var focusedField: Field?
 
     private var statusBadgeText: LocalizedStringKey? {
         if aiChatModel.model_loading {
@@ -53,7 +56,6 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Верхняя панель статуса (если идёт загрузка модели / поиск / генерация)
             if let badge = statusBadgeText {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -73,7 +75,6 @@ struct ChatView: View {
                 .background(Color.secondary.opacity(0.08))
             }
 
-            // Лента сообщений
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 6) {
@@ -113,12 +114,13 @@ struct ChatView: View {
                 }
             }
 
-            // Нижняя панель ввода текста, вложений и инструментов RAG/Web
             LLMTextInput(
                 messagePlaceholder: NSLocalizedString("chat.input.placeholder", comment: ""),
                 show_attachment_btn: aiChatModel.is_mmodal,
-                focusedField: nil,
-                auto_scroll: $autoScroll
+                focusedField: $focusedField,
+                auto_scroll: $autoScroll,
+                enableRAG: $enableRAG,
+                enableWebSearch: $enableWebSearch
             )
         }
         .navigationTitle(title.isEmpty ? NSLocalizedString("chat.defaultTitle", comment: "") : title)
@@ -159,7 +161,7 @@ struct ChatView: View {
                 add_chat_dialog: $add_chat_dialog,
                 edit_chat_dialog: $edit_chat_dialog,
                 chat_name: chat_selection?["chat"] ?? aiChatModel.chat_name,
-                after_chat_edit: $after_chat_edit,
+                after_chat_edit: $AfterChatEdit,
                 toggleSettings: $toggleSettings
             )
             .environmentObject(aiChatModel)
