@@ -4,7 +4,7 @@
 1. Определяет актуальное имя поля flash attention в struct llama_context_params (flash_attn_type / flash_attn).
 2. Заменяет обращения к устаревшему flash_attn в Swift-файлах llmfarm_core.
 3. Удаляет ссылки на несуществующий LLamaMTPHelper и безопасно выносит throw за пределы catchException
-   без нарушения баланса фигурных скобок.
+   без удаления `try` на самом вызове и без нарушения баланса фигурных скобок.
 """
 
 from pathlib import Path
@@ -127,7 +127,7 @@ def fix_catch_exception_blocks(text: str) -> str:
     Исправляет вызовы ExceptionCather.catchException:
     - если внутри блока есть `throw`, сохраняет ошибку в локальную переменную перед вызовом
       и пробрасывает её после закрывающей `}` этого же блока;
-    - если `throw` внутри блока нет, убирает лишний `try` перед `ExceptionCather.catchException`.
+    - сохраняет `try` перед `ExceptionCather.catchException`, если он там был.
     """
     call_pattern = re.compile(r"(try\s+)?(ExceptionCather\.catchException\s*\{)")
     result: list[str] = []
@@ -153,6 +153,7 @@ def fix_catch_exception_blocks(text: str) -> str:
 
         body = text[brace_open + 1 : brace_close]
         has_throw = re.search(r"\bthrow\b", body) is not None
+        try_prefix = "try " if has_try else ""
 
         if has_throw:
             err_var = f"_mtpCaughtError_{err_counter}"
@@ -163,7 +164,7 @@ def fix_catch_exception_blocks(text: str) -> str:
                 body,
                 flags=re.MULTILINE,
             )
-            call_expr = f"{indent}{match.group(2)}{sanitized_body}}}"
+            call_expr = f"{indent}{try_prefix}{match.group(2)}{sanitized_body}}}"
             rethrow_tail = (
                 f"\n{indent}if let _err = {err_var} {{\n"
                 f"{indent}    throw _err\n"
@@ -176,12 +177,10 @@ def fix_catch_exception_blocks(text: str) -> str:
             idx = brace_close + 1
             print(f"[OK] Вынесен throw из ExceptionCather.catchException ({err_var})")
         else:
-            # Убираем только ключевое слово `try`, сохраняя остальной код и скобки нетронутыми
-            if has_try:
-                result.append(text[idx : match.start(1)])
-                result.append(text[match.start(2) : brace_close + 1])
-            else:
-                result.append(text[idx : brace_close + 1])
+            result.append(text[idx : match.start(2)])
+            if has_try and not text[match.start(1) : match.start(2)].endswith("try "):
+                result.append("try ")
+            result.append(text[match.start(2) : brace_close + 1])
             idx = brace_close + 1
 
     return "".join(result)
