@@ -92,6 +92,9 @@ final class AIChatModel: ObservableObject {
     @Published var query_tokens_count: Int = 0
     @Published var ragDocuments: [RAGDocumentRecord] = []
 
+    // Навигация из пузыря ошибки в чате напрямую в «Продвинутые настройки -> Прочее»
+    @Published var openDiagnosticsRequested: Bool = false
+
     private static let defaultAssistantSystemPrompt =
         "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, без лишней воды. Опирайся на проверенные факты и справочные материалы, не выдумывая сомнительные биографии или теории."
 
@@ -110,6 +113,10 @@ final class AIChatModel: ObservableObject {
         LocalizationBundle.activate()
         let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
         ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
+    }
+
+    public func requestOpenDiagnosticsLog() {
+        self.openDiagnosticsRequested = true
     }
 
     public func ResetRAGUrl() {
@@ -183,6 +190,19 @@ final class AIChatModel: ObservableObject {
         messages_lock.unlock()
     }
 
+    private func recordDiagnosticError(_ detail: String, promptText: String = "") {
+        let contextParams = self.chat?.model?.contextParams ?? .default
+        let sampleParams = self.chat?.model?.sampleParams ?? .default
+        InferenceDiagnosticsManager.shared.recordErrorEvent(
+            chatName: self.chat_name,
+            modelName: self.model_name,
+            promptText: promptText,
+            errorDetail: detail,
+            contextParams: contextParams,
+            sampleParams: sampleParams
+        )
+    }
+
     private func model_load_progress_callback(_ progress: Float) -> Bool {
         DispatchQueue.main.async {
             self.load_progress = progress
@@ -214,7 +234,14 @@ final class AIChatModel: ObservableObject {
     ) {
         self.model_loading = false
         guard load_result == "[Done]", let chatModel = self.chat?.model, chatModel.context != nil else {
-            self.finish_load(append_err_msg: true, msg_text: "Load Model Error: \(load_result)")
+            let availMB = MemoryMonitor.availableMemoryMB()
+            let fileBytes = fileSize(fromPath: self.modelURL) ?? 0
+            let fileMB = Int(fileBytes / (1024 * 1024))
+            let ctxVal = self.chat?.model?.contextParams.context ?? 0
+            let diagDetail = "Load Model Error: \(load_result) (RAM free: \(availMB) MB, file: \(fileMB) MB, ctx: \(ctxVal))"
+
+            self.recordDiagnosticError(diagDetail, promptText: in_text)
+            self.finish_load(append_err_msg: true, msg_text: diagDetail)
             return
         }
 
@@ -282,8 +309,6 @@ final class AIChatModel: ObservableObject {
         }
     }
 
-    /// Автоматически применяет рекомендуемые параметры сэмплирования, контекста и ChatML-шаблона
-    /// для семейства Qwen3.5 / DeepThought-STEM (thinking mode: temp 0.6, top_p 0.95, top_k 20, min_p 0.0, ctx >= 8192).
     private func applyRecommendedModelPresetsIfNeeded(
         _ chat_config: inout Dictionary<String, AnyObject>,
         modelFileName: String
@@ -294,7 +319,6 @@ final class AIChatModel: ObservableObject {
 
         guard isDeepThought || isQwen35 else { return }
 
-        // Оптимальные параметры сэмплирования по спецификации Qwen3.5 + DeepThought-STEM (thinking/reasoning)
         chat_config["temp"] = 0.6 as AnyObject
         chat_config["top_p"] = 0.95 as AnyObject
         chat_config["top_k"] = 20 as AnyObject
@@ -302,22 +326,20 @@ final class AIChatModel: ObservableObject {
         chat_config["repeat_penalty"] = 1.05 as AnyObject
         chat_config["repeat_last_n"] = 64 as AnyObject
 
-        // Развёрнутый контекст для цепочек рассуждений <think>...</think> (учитывая доступную ОЗУ устройства)
         let currentCtx = (chat_config["context"] as? NSNumber)?.int32Value ?? 4096
         let availRAM = MemoryMonitor.availableMemoryMB()
-        let recommendedCtx: Int32 = availRAM >= 3200 ? 8192 : 6144
-        if currentCtx < recommendedCtx {
-            chat_config["context"] = NSNumber(value: recommendedCtx)
+        if availRAM < 3600 && currentCtx > 4096 {
+            chat_config["context"] = NSNumber(value: 4096)
+        } else if currentCtx < 4096 {
+            chat_config["context"] = NSNumber(value: 4096)
         }
 
-        // Ускорение KV-кэша и Metal
         chat_config["flash_attn"] = true as AnyObject
         chat_config["use_metal"] = true as AnyObject
         if (chat_config["kv_cache_type"] as? String ?? "").isEmpty {
             chat_config["kv_cache_type"] = "Q8_0" as AnyObject
         }
 
-        // ChatML шаблон Qwen3.5 с поддержкой <think>
         let currentFmt = ((chat_config["prompt_format"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if currentFmt.isEmpty || currentFmt == "{{prompt}}" {
             chat_config["prompt_format"] = "<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n" as AnyObject
@@ -338,8 +360,6 @@ final class AIChatModel: ObservableObject {
             applyRecommendedModelPresetsIfNeeded(&chat_config, modelFileName: modelFile)
         }
 
-        // При авто-выборе потоков (0) назначаем строго количество производительных P-ядер,
-        // чтобы энергоэффективные E-ядра не тормозили барьеры синхронизации ggml на фазе decode.
         let configuredThreads = (chat_config["numberOfThreads"] as? NSNumber)?.int32Value ?? 0
         if configuredThreads <= 0 {
             chat_config["numberOfThreads"] = NSNumber(value: Self.optimalPerformanceCoreCount())
@@ -352,8 +372,6 @@ final class AIChatModel: ObservableObject {
         }
     }
 
-    /// Возвращает количество производительных ядер (P-cores) устройства через sysctl (`hw.perflevel0.physicalcpu`).
-    /// На iPhone это 2 ядра, на iPad/Mac с чипами M-серии — 4 и более производительных ядра.
     private static func optimalPerformanceCoreCount() -> Int32 {
         var perfLevel0Cores: Int32 = 0
         var size = MemoryLayout<Int32>.size
@@ -398,6 +416,8 @@ final class AIChatModel: ObservableObject {
         guard var chat_config = getChatInfo(chat_name),
               chat_config["model_inference"] != nil,
               let model = chat_config["model"] as? String else {
+            let errMsg = "Конфигурация чата или модель не заданы (\(chat_name))."
+            self.recordDiagnosticError(errMsg, promptText: in_text)
             return nil
         }
 
@@ -406,6 +426,8 @@ final class AIChatModel: ObservableObject {
         self.model_name = model
 
         guard let m_url = get_path_by_short_name(self.model_name) else {
+            let errMsg = "Файл модели не найден на диске: \(self.model_name)"
+            self.recordDiagnosticError(errMsg, promptText: in_text)
             return nil
         }
         self.modelURL = m_url
@@ -416,10 +438,9 @@ final class AIChatModel: ObservableObject {
         if modelSizeBytes > 0 && !MemoryMonitor.canSafelyLoadModel(fileSizeBytes: modelSizeBytes, contextOverheadBytes: overheadMB * 1024 * 1024) {
             let availMB = MemoryMonitor.availableMemoryMB()
             let needMB = Int(modelSizeBytes / (1024 * 1024))
-            self.finish_load(
-                append_err_msg: true,
-                msg_text: "Недостаточно оперативной памяти iOS: доступно \(availMB) МБ, модель требует ~\(needMB) МБ."
-            )
+            let errMsg = "Недостаточно оперативной памяти iOS: доступно \(availMB) МБ, модель требует ~\(needMB) МБ."
+            self.recordDiagnosticError(errMsg, promptText: in_text)
+            self.finish_load(append_err_msg: true, msg_text: errMsg)
             return nil
         }
 
@@ -444,9 +465,17 @@ final class AIChatModel: ObservableObject {
         self.chunkMethod = getChunkMethodFromStr(chat_config["chunk_method"] as? String ?? "")
 
         self.chat = AI(_modelPath: modelURL, _chatName: chat_name)
-        guard let chat = self.chat else { return nil }
+        guard let chat = self.chat else {
+            let errMsg = "Не удалось создать экземпляр движка AI для модели \(self.model_name)."
+            self.recordDiagnosticError(errMsg, promptText: in_text)
+            return nil
+        }
         chat.initModel(model_context_param.model_inference, contextParams: model_context_param)
-        guard let chatModel = chat.model else { return nil }
+        guard let chatModel = chat.model else {
+            let errMsg = "Не удалось инициализировать бэкенд инференса (\(model_context_param.model_inference))."
+            self.recordDiagnosticError(errMsg, promptText: in_text)
+            return nil
+        }
         chatModel.sampleParams = model_sample_param
         chatModel.contextParams = model_context_param
 
@@ -568,7 +597,8 @@ final class AIChatModel: ObservableObject {
 
         InferenceDiagnosticsManager.shared.finishSession(
             reason: reason,
-            durationSec: self.total_sec
+            durationSec: self.total_sec,
+            isError: isError
         )
         self.save_chat_history_and_state()
 
@@ -603,7 +633,6 @@ final class AIChatModel: ObservableObject {
     public func check_stop_words(_ token: String, _ message_text: inout String) -> Bool {
         guard !activeStopWords.isEmpty else { return true }
 
-        // Проверяем только хвост буфера (последние 16 символов) вместо сканирования всей строки ответа
         let tailWindow = message_text.suffix(Self.stopWordWindowLength)
 
         for entry in activeStopWords {
@@ -623,8 +652,6 @@ final class AIChatModel: ObservableObject {
             .map { (word: $0, length: $0.count) }
     }
 
-    /// Проверяет, не сгенерировала ли модель команду `[SEARCH: ...]` в начале ответа.
-    /// Возвращает: `.pending` (пока ждём закрывающую `]`), `.triggered(query)` (команда поймана), `.normalText(flushed)` (обычный ответ).
     private enum SearchProbeResult {
         case pending
         case triggered(String)
@@ -643,7 +670,6 @@ final class AIChatModel: ObservableObject {
             return .pending
         }
 
-        // Проверяем, может ли начало буфера быть тегом [SEARCH:
         let targetPrefix = "[SEARCH:"
         let upperTrimmed = trimmed.uppercased()
 
@@ -671,7 +697,6 @@ final class AIChatModel: ObservableObject {
             return .pending
         }
 
-        // Обычный ответ модели — сбрасываем буфер в текст
         self.searchProbeResolved = true
         let flushed = self.searchProbeBuffer
         self.searchProbeBuffer = ""
@@ -779,8 +804,6 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
-    // MARK: - Динамический бюджет контекста (context - nPast)
-
     private func computeRemainingContextBudgetChars(
         contextTotal: Int32,
         nPast: Int32,
@@ -793,8 +816,6 @@ final class AIChatModel: ObservableObject {
         let rawChars = Int(Double(availableTokens) * avgCharsPerToken)
         return min(max(rawChars, 420), max(1200, Int(Double(totalTokens) * avgCharsPerToken)))
     }
-
-    // MARK: - Кэш префикса (системный промпт + паспорт документов)
 
     private func resolveCachedPrefix(
         rawSystemPrompt: String?,
@@ -876,7 +897,9 @@ final class AIChatModel: ObservableObject {
                 attachment: attachment,
                 attachment_type: attachment_type
             ) == true else {
-                self.finish_load(append_err_msg: true, msg_text: "Failed to initialize model.")
+                let errMsg = "Failed to initialize model."
+                self.recordDiagnosticError(errMsg, promptText: in_text)
+                self.finish_load(append_err_msg: true, msg_text: errMsg)
                 return
             }
             _ = self.load_model_by_chat_name(
@@ -891,7 +914,9 @@ final class AIChatModel: ObservableObject {
         }
 
         guard let chatObj = self.chat, let chatModel = chatObj.model else {
-            self.finish_load(append_err_msg: true, msg_text: "Model context is unavailable.")
+            let errMsg = "Model context is unavailable."
+            self.recordDiagnosticError(errMsg, promptText: in_text)
+            self.finish_load(append_err_msg: true, msg_text: errMsg)
             return
         }
 
@@ -916,7 +941,6 @@ final class AIChatModel: ObservableObject {
         }
         self.AI_typing += 1
 
-        // 1. Динамический бюджет по оставшемуся контексту (context - nPast)
         let dynamicBudgetChars = self.computeRemainingContextBudgetChars(
             contextTotal: chatModel.contextParams.context,
             nPast: chatModel.nPast,
@@ -926,11 +950,9 @@ final class AIChatModel: ObservableObject {
         let activeDocs = useRag ? self.ragDocuments.filter { $0.isSelected } : []
         let passportBudget = activeDocs.isEmpty ? 0 : max(460, min(1400, dynamicBudgetChars / 4))
 
-        // Решаем, нужен ли мгновенный поиск (явный запрос про погоду/новости/«найди в интернете» или уже сформулированный моделью запрос)
         let isImmediateWebSearch = useWebSearch && (
             forcedModelSearchQuery != nil || WebSearchService.requiresImmediateSearch(for: in_text)
         )
-        // Если веб-поиск включён, но вопрос из общих знаний — даём модели сначала ответить самой и при необходимости вызвать [SEARCH: ...]
         let allowAgenticSearchProbe = useWebSearch && !isImmediateWebSearch && !useRag
 
         let fallbackSystem = isDeepThoughtQwen35Model(self.model_name)
@@ -1278,10 +1300,9 @@ final class AIChatModel: ObservableObject {
             cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
         }
 
-        // Вырезаем случайные остатки команды [SEARCH: ...] с помощью предкомпилированного regex
         if let regex = Self.searchTagCleanupRegex {
             let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
-            cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "")
+            cleaned = regex.stringByReplacingMatches(cleaned, options: [], range: range, withTemplate: "")
         }
 
         let turnLeakMarkers = ["\nUser:", "\nAssistant:", "\nПользователь:", "\nАссистент:", "<|im_end|>", "</s>"]
