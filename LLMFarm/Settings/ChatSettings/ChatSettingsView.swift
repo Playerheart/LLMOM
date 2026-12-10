@@ -61,6 +61,7 @@ struct ChatSettingsView: View {
 
     @State private var enable_thinking: Bool = false
     @State private var supports_thinking: Bool = false
+    @State private var supports_mtp: Bool = false
 
     @State private var model_context: Int32 = ModelPresetDetector.deviceContextLength()
     @State private var model_n_batch: Int32 = 1024
@@ -145,13 +146,14 @@ struct ChatSettingsView: View {
         if let title = chat_config["title"] as? String { self._chat_title = State(initialValue: title) }
         if let model = chat_config["model"] as? String {
             self._model_file_path = State(initialValue: model)
-            let savedThinking = chat_config["enable_thinking"] as? Bool ?? false
-            self._enable_thinking = State(initialValue: savedThinking)
+            let savedThinking = chat_config["enable_thinking"] as? Bool
             let detected = ModelPresetDetector.detect(from: model, enableThinking: savedThinking)
+            self._enable_thinking = State(initialValue: savedThinking ?? detected.defaultThinkingEnabled)
             self._supports_thinking = State(initialValue: detected.supportsThinking)
+            self._supports_mtp = State(initialValue: detected.supportsMTP)
             let savedTemplate = chat_config["model_settings_template"] as? String ?? ""
             var tmpl = ChatSettingsTemplate()
-            if !savedTemplate.isEmpty && savedTemplate != "Custom" {
+            if !savedTemplate.isEmpty && savedTemplate != "Custom" && savedTemplate != "Qwen 3" {
                 tmpl.template_name = savedTemplate
             } else {
                 tmpl.template_name = detected.familyName
@@ -247,11 +249,19 @@ struct ChatSettingsView: View {
         #endif
     }
 
-    private func applyDetectedPreset(for fileName: String) {
+    private func applyDetectedPreset(for fileName: String, preserveThinkingSelection: Bool = false) {
         guard !fileName.isEmpty, fileName != "Select model" else { return }
-        let preset = ModelPresetDetector.detect(from: fileName, enableThinking: enable_thinking)
+        let thinkingInput: Bool? = preserveThinkingSelection ? enable_thinking : nil
+        let preset = ModelPresetDetector.detect(from: fileName, enableThinking: thinkingInput)
+
         chat_settings_template.template_name = preset.familyName
         supports_thinking = preset.supportsThinking
+        supports_mtp = preset.supportsMTP
+
+        if !preserveThinkingSelection {
+            enable_thinking = preset.defaultThinkingEnabled
+        }
+
         if preset.isVisionModel {
             has_clip = true
         }
@@ -469,7 +479,7 @@ struct ChatSettingsView: View {
                             )
                         }
                         .onChange(of: model_file_path) { newModel in
-                            applyDetectedPreset(for: newModel)
+                            applyDetectedPreset(for: newModel, preserveThinkingSelection: false)
                         }
 
                         if supports_thinking {
@@ -485,7 +495,7 @@ struct ChatSettingsView: View {
                                         }
                                     }
                                     .onChange(of: enable_thinking) { _ in
-                                        applyDetectedPreset(for: model_file_path)
+                                        applyDetectedPreset(for: model_file_path, preserveThinkingSelection: true)
                                     }
 
                                     if enable_thinking {
@@ -528,6 +538,18 @@ struct ChatSettingsView: View {
                                     Text("Temp \(String(format: "%.2f", model_temp)) • Min-P \(String(format: "%.2f", model_min_p))")
                                         .foregroundColor(.secondary)
                                         .monospacedDigit()
+                                }
+                                HStack {
+                                    Text("chatSettings.autoSummary.mtp")
+                                    Spacer()
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(supports_mtp ? Color.green : Color.secondary.opacity(0.5))
+                                            .frame(width: 7, height: 7)
+                                        Text(supports_mtp ? "chatSettings.autoSummary.mtpActive" : "chatSettings.autoSummary.mtpInactive")
+                                            .foregroundColor(supports_mtp ? .green : .secondary)
+                                            .fontWeight(supports_mtp ? .medium : .regular)
+                                    }
                                 }
                             }
                             .font(.footnote)
