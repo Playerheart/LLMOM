@@ -207,7 +207,6 @@ def inject_mtp_into_llmfarm_core():
         print(f"[MTP Patch] {target_swift} уже пропатчен.")
         return
 
-    # В LLaMa.swift поле context унаследовано от LLMBase, а в самом LLaMa.swift есть `public var model: OpaquePointer?`
     patched_src, prop_count = re.subn(
         r"(public\s+var\s+model\s*:\s*OpaquePointer\?)",
         r"\1\n    public var mtpHelper: LLamaMTPHelper?",
@@ -234,10 +233,3 @@ def inject_mtp_into_llmfarm_core():
 
 if __name__ == "__main__":
     inject_mtp_into_llmfarm_core()
-```
-
-### Что теперь произойдёт:
-1. Скрипт точно найдёт `public var model: OpaquePointer?` и строку `self.context = llama_init_from_model(self.model, context_params)` в `LLaMa.swift` и выведет в лог сборки:
-   `[MTP Patch] Успешно интегрирован LLamaMTPHelper в llmfarm_core.swift/Sources/llmfarm_core/LLaMa.swift (prop=1, init=1)`
-2. При загрузке модели `Qwen3.5-4B-DeepThought-STEM-MTP` на iPhone в консоль выведется строка:
-   `[LLMFarm MTP] Обнаружен MTP-слой в GGUF (nextn_predict_layers=1) для Qwen3.5-4B-DeepThought-STEM-MTP-Q4_K_M.gguf; используется оптимизированный P-core decode.` — это подтвердит, что ядро `llama.cpp` прочитало метаданные `qwen35.nextn_predict_layers = 1` из GGUF-файла.
