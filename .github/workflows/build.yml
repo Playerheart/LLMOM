@@ -28,7 +28,6 @@ jobs:
       SCHEME: LLMFarm
       PROJECT: LLMFarm.xcodeproj
       CONFIGURATION: Release
-      LLAMA_REV: b4900
 
     steps:
       - name: Checkout repository with submodules
@@ -42,22 +41,22 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer || true
           xcodebuild -version
 
-      - name: Pin llama.cpp revision for deterministic cache hit
+      - name: Resolve llama.cpp revision for cache key
+        id: pin-llama
         env:
           FORCE_LLAMA_UPDATE: ${{ github.event.inputs.update_llama || 'false' }}
         run: |
           cd llmfarm_core.swift/llama.cpp
           if [ "$FORCE_LLAMA_UPDATE" = "true" ]; then
-            echo "Forcing update of llama.cpp to origin/master..."
+            echo "Updating llama.cpp to latest origin/master..."
             git fetch --depth 1 origin master
             git checkout -B master origin/master
           else
-            if ! git rev-parse --verify "$LLAMA_REV" >/dev/null 2>&1; then
-              git fetch --depth 1 origin tag "$LLAMA_REV" || git fetch --depth 1 origin master
-            fi
-            git checkout "$LLAMA_REV" 2>/dev/null || git checkout -B master origin/master
+            echo "Using submodule pinned llama.cpp revision..."
           fi
-          echo "Resolved llama.cpp HEAD: $(git rev-parse --short HEAD)"
+          LLAMA_SHA=$(git rev-parse HEAD)
+          echo "Resolved llama.cpp HEAD: $LLAMA_SHA"
+          echo "llama_sha=$LLAMA_SHA" >> "$GITHUB_OUTPUT"
           cd ../..
 
       - name: Cache llama.xcframework
@@ -65,7 +64,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
-          key: llama-xcframework-${{ runner.os }}-${{ hashFiles('llmfarm_core.swift/llama.cpp/.git/HEAD') }}
+          key: llama-xcframework-${{ runner.os }}-${{ steps.pin-llama.outputs.llama_sha }}
 
       - name: Build llama.xcframework (only on cache miss)
         if: steps.cache-llama.outputs.cache-hit != 'true'
@@ -142,6 +141,7 @@ jobs:
           APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -n 1)
           echo "Found built .app at: $APP_PATH"
 
+          # Гарантируем наличие UTF-8 файлов локализации внутри бандла
           for lang in ru en; do
             if [ -f "LLMFarm/Localization/${lang}.lproj/Localizable.strings" ]; then
               mkdir -p "${APP_PATH}/${lang}.lproj"
@@ -149,6 +149,7 @@ jobs:
             fi
           done
 
+          # Копируем стартовую модель в ресурсы бандла
           if [ -f "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
             cp "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" "${APP_PATH}/"
           fi
