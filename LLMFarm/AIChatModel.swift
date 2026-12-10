@@ -45,6 +45,7 @@ final class AIChatModel: ObservableObject {
     private var title_backup = ""
     private var messages_lock = NSLock()
     private var activeGenerationID: UUID? = nil
+    private var lastPrepareErrorDetail: String? = nil
 
     // Кэш стабильного префикса (системный промпт + паспорт активных RAG-документов)
     private var cachedPrefix: CachedPrefixPayload? = nil
@@ -138,7 +139,10 @@ final class AIChatModel: ObservableObject {
 
         if !normalizedCurrent.isEmpty && normalizedCurrent != "Not selected" {
             self.chat_name = normalizedCurrent
-            if getChatInfo(normalizedCurrent) != nil {
+            if let cfg = getChatInfo(normalizedCurrent) {
+                if self.model_name.isEmpty, let mdl = cfg["model"] as? String {
+                    self.model_name = mdl
+                }
                 return
             }
         }
@@ -148,10 +152,13 @@ final class AIChatModel: ObservableObject {
             for item in chats {
                 if let chatFile = item["chat"]?.replacingOccurrences(of: ".json", with: "").trimmingCharacters(in: .whitespacesAndNewlines),
                    !chatFile.isEmpty,
-                   getChatInfo(chatFile) != nil {
+                   let cfg = getChatInfo(chatFile) {
                     var normalizedSelection = item
                     normalizedSelection["chat"] = chatFile
                     self.reload_chat(normalizedSelection)
+                    if self.model_name.isEmpty, let mdl = cfg["model"] as? String {
+                        self.model_name = mdl
+                    }
                     return
                 }
             }
@@ -171,8 +178,9 @@ final class AIChatModel: ObservableObject {
 
                 for fileURL in jsonFiles {
                     let baseName = fileURL.deletingPathExtension().lastPathComponent
-                    if let cfg = getChatInfo(baseName), (cfg["model"] as? String) != nil {
+                    if let cfg = getChatInfo(baseName), let mdl = cfg["model"] as? String {
                         self.chat_name = baseName
+                        self.model_name = mdl
                         self.Title = (cfg["title"] as? String) ?? baseName
                         self.state_dump_path = get_state_path_by_chat_name(baseName) ?? ""
                         ResetRAGUrl()
@@ -349,6 +357,11 @@ final class AIChatModel: ObservableObject {
             self.invalidatePrefixCache()
         }
         self.chat_name = nextChatName.isEmpty ? "Not selected" : nextChatName
+        if let selectionModel = chat_selection["model"], !selectionModel.isEmpty {
+            self.model_name = selectionModel
+        } else if let cfg = getChatInfo(self.chat_name), let cfgModel = cfg["model"] as? String {
+            self.model_name = cfgModel
+        }
         self.Title = chat_selection["title"] ?? ""
         self.is_mmodal = chat_selection["mmodal"] == "1"
         if !nextChatName.isEmpty && nextChatName != "Not selected" {
@@ -454,7 +467,11 @@ final class AIChatModel: ObservableObject {
     }
 
     public func update_chat_params() {
-        guard var chat_config = getChatInfo(self.chat?.chatName ?? "") else { return }
+        let targetChatName = self.chat?.chatName ?? self.chat_name
+        guard var chat_config = getChatInfo(targetChatName) else { return }
+        if let cfgModel = chat_config["model"] as? String, !cfgModel.isEmpty {
+            self.model_name = cfgModel
+        }
         sanitizeChatConfig(&chat_config)
         var sampleParams = get_model_sample_param_by_config(chat_config)
         let contextParams = get_model_context_param_by_config(chat_config)
@@ -470,13 +487,30 @@ final class AIChatModel: ObservableObject {
         attachment: String? = nil,
         attachment_type: String? = nil
     ) -> Bool? {
+        self.lastPrepareErrorDetail = nil
         let cleanChatName = chat_name.replacingOccurrences(of: ".json", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanChatName.isEmpty,
-              var chat_config = getChatInfo(cleanChatName),
-              let model = chat_config["model"] as? String,
-              !model.isEmpty,
-              model != "Select model" else {
-            let errMsg = "Конфигурация чата или модель не заданы (\(cleanChatName))."
+        guard !cleanChatName.isEmpty, cleanChatName != "Not selected" else {
+            let errMsg = "Чат не выбран или не задан (chat_name: \(chat_name))."
+            self.lastPrepareErrorDetail = errMsg
+            self.recordDiagnosticError(errMsg, promptText: in_text)
+            return nil
+        }
+
+        guard var chat_config = getChatInfo(cleanChatName) else {
+            let errMsg = "Конфигурация чата не найдена на диске: \(cleanChatName).json"
+            self.lastPrepareErrorDetail = errMsg
+            self.recordDiagnosticError(errMsg, promptText: in_text)
+            return nil
+        }
+
+        let rawModel = (chat_config["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawModel.isEmpty && rawModel != "Select model" {
+            self.model_name = rawModel
+        }
+
+        guard !rawModel.isEmpty, rawModel != "Select model" else {
+            let errMsg = "Модель не выбрана в настройках чата (\(cleanChatName))."
+            self.lastPrepareErrorDetail = errMsg
             self.recordDiagnosticError(errMsg, promptText: in_text)
             return nil
         }
@@ -487,10 +521,11 @@ final class AIChatModel: ObservableObject {
 
         self.chat = nil
         self.invalidatePrefixCache()
-        self.model_name = model
+        self.model_name = rawModel
 
         guard let m_url = get_path_by_short_name(self.model_name) else {
             let errMsg = "Файл модели не найден на диске: \(self.model_name)"
+            self.lastPrepareErrorDetail = errMsg
             self.recordDiagnosticError(errMsg, promptText: in_text)
             return nil
         }
@@ -503,8 +538,8 @@ final class AIChatModel: ObservableObject {
             let availMB = MemoryMonitor.availableMemoryMB()
             let needMB = Int(modelSizeBytes / (1024 * 1024))
             let errMsg = "Недостаточно оперативной памяти iOS: доступно \(availMB) МБ, модель требует ~\(needMB) МБ."
+            self.lastPrepareErrorDetail = errMsg
             self.recordDiagnosticError(errMsg, promptText: in_text)
-            self.finish_load(append_err_msg: true, msg_text: errMsg)
             return nil
         }
 
@@ -531,12 +566,14 @@ final class AIChatModel: ObservableObject {
         self.chat = AI(_modelPath: modelURL, _chatName: cleanChatName)
         guard let chat = self.chat else {
             let errMsg = "Не удалось создать экземпляр движка AI для модели \(self.model_name)."
+            self.lastPrepareErrorDetail = errMsg
             self.recordDiagnosticError(errMsg, promptText: in_text)
             return nil
         }
         chat.initModel(model_context_param.model_inference, contextParams: model_context_param)
         guard let chatModel = chat.model else {
             let errMsg = "Не удалось инициализировать бэкенд инференса (\(model_context_param.model_inference))."
+            self.lastPrepareErrorDetail = errMsg
             self.recordDiagnosticError(errMsg, promptText: in_text)
             return nil
         }
@@ -964,8 +1001,10 @@ final class AIChatModel: ObservableObject {
                 attachment: attachment,
                 attachment_type: attachment_type
             ) == true else {
-                let errMsg = "Failed to initialize model."
-                self.recordDiagnosticError(errMsg, promptText: in_text)
+                let errMsg = self.lastPrepareErrorDetail ?? "Failed to initialize model."
+                if self.lastPrepareErrorDetail == nil {
+                    self.recordDiagnosticError(errMsg, promptText: in_text)
+                }
                 self.finish_load(append_err_msg: true, msg_text: errMsg)
                 return
             }
