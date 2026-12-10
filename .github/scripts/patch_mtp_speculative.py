@@ -202,8 +202,43 @@ public final class LLamaMTPHelper {{
 """
 
 
+def insert_log_capture_in_llama_swift(src: str) -> str:
+    """Находит объявление `func llm_load_model` в LLaMa.swift и безопасно вставляет вызов сразу после `{` тела функции."""
+    if "LLamaMTPHelper.installNativeLogCapture()" in src:
+        return src
+
+    match = re.search(r"\bfunc\s+llm_load_model\s*\(", src)
+    if not match:
+        return src
+
+    # Ищем парную закрывающую скобку `)` списка аргументов
+    idx = match.end() - 1
+    depth = 0
+    n = len(src)
+    while idx < n:
+        ch = src[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        idx += 1
+
+    # Ищем открывающую скобку `{` тела метода после `)`
+    brace_idx = src.find("{", idx)
+    if brace_idx == -1:
+        return src
+
+    return (
+        src[: brace_idx + 1]
+        + "\n        LLamaMTPHelper.installNativeLogCapture()"
+        + src[brace_idx + 1 :]
+    )
+
+
 def patch_all_swift_files(core_sources_dir: str):
-    """Перехватывает логи llama.cpp и заменяет throw ModelError.modelLoadError во всех файлах llmfarm_core."""
+    """Перехватывает логи llama.cpp в LLaMa.swift и заменяет throw ModelError.modelLoadError во всех файлах llmfarm_core."""
     for swift_file in glob.glob(os.path.join(core_sources_dir, "*.swift")):
         fname = os.path.basename(swift_file)
         if fname == "LLamaMTPHelper.swift":
@@ -214,31 +249,26 @@ def patch_all_swift_files(core_sources_dir: str):
 
         original = src
 
-        # 1. Включаем перехват логов llama.cpp в самом начале llm_load_model
-        if "override func llm_load_model" in src and "LLamaMTPHelper.installNativeLogCapture()" not in src:
-            src = re.sub(
-                r"(override\s+func\s+llm_load_model\([^)]*\)[^{]*\{)",
-                r"\1\n        LLamaMTPHelper.installNativeLogCapture()",
-                src,
-                count=1,
-            )
+        # 1. В LLaMa.swift подключаем перехват логов llama_log_set и MTP-помощник
+        if fname == "LLaMa.swift":
+            src = insert_log_capture_in_llama_swift(src)
 
-        # 2. В LLaMa.swift привязываем mtpHelper к полю model и вызову llama_init_from_model
-        if fname == "LLaMa.swift" and "public var mtpHelper:" not in src:
-            src = re.sub(
-                r"(public\s+var\s+model\s*:\s*OpaquePointer\?)",
-                r"\1\n    public var mtpHelper: LLamaMTPHelper?",
-                src,
-                count=1,
-            )
-            src = re.sub(
-                r"(self\.context\s*=\s*llama_init_from_model\([^\n]+\))",
-                r"\1\n        self.mtpHelper = LLamaMTPHelper(modelPath: path, llamaModel: self.model, llamaContext: self.context)",
-                src,
-                count=1,
-            )
+            if "public var mtpHelper:" not in src:
+                src = re.sub(
+                    r"(public\s+var\s+model\s*:\s*OpaquePointer\?)",
+                    r"\1\n    public var mtpHelper: LLamaMTPHelper?",
+                    src,
+                    count=1,
+                )
+            if "self.mtpHelper = LLamaMTPHelper" not in src:
+                src = re.sub(
+                    r"(self\.context\s*=\s*llama_init_from_model\([^\n]+\))",
+                    r"\1\n        self.mtpHelper = LLamaMTPHelper(modelPath: path, llamaModel: self.model, llamaContext: self.context)",
+                    src,
+                    count=1,
+                )
 
-        # 3. Заменяем throw ModelError.modelLoadError на ошибку с текстом из llama_log_set
+        # 2. Заменяем throw ModelError.modelLoadError на ошибку с реальным логом llama.cpp
         src = re.sub(
             r"throw\s+ModelError\.modelLoadError",
             r'throw LLamaMTPHelper.buildLoadError(fallback: "modelLoadError in ' + fname + '")',
