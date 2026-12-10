@@ -25,7 +25,7 @@ jobs:
     runs-on: macos-15
 
     env:
-      SCHEME: LLMFarm
+      TARGET: LLMFarm
       PROJECT: LLMFarm.xcodeproj
       CONFIGURATION: Release
 
@@ -123,14 +123,16 @@ jobs:
 
       - name: Build unsigned iOS app via xcodebuild
         run: |
-          xcodebuild clean build \
+          xcodebuild build \
             -project "$PROJECT" \
-            -scheme "$SCHEME" \
+            -target "$TARGET" \
             -configuration "$CONFIGURATION" \
             -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
+            -arch arm64 \
             -clonedSourcePackagesDirPath build/SourcePackages \
             -derivedDataPath build/DerivedData \
+            SUPPORTED_PLATFORMS="iphoneos" \
+            ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -138,10 +140,9 @@ jobs:
 
       - name: Bundle localizations, starter model and package IPA (fast zip -1)
         run: |
-          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -n 1)
+          APP_PATH=$(find build/DerivedData/Build/Products -name "*.app" -maxdepth 2 | head -n 1)
           echo "Found built .app at: $APP_PATH"
 
-          # Гарантируем наличие UTF-8 файлов локализации внутри бандла
           for lang in ru en; do
             if [ -f "LLMFarm/Localization/${lang}.lproj/Localizable.strings" ]; then
               mkdir -p "${APP_PATH}/${lang}.lproj"
@@ -149,7 +150,6 @@ jobs:
             fi
           done
 
-          # Копируем стартовую модель в ресурсы бандла
           if [ -f "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
             cp "build/starter_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" "${APP_PATH}/"
           fi
