@@ -801,21 +801,33 @@ struct ChatSettingsView: View {
                         .tag(5)
                     }
 
-                    ScrollView {
-                        GroupBox(label: Text("chatSettings.section.other")) {
-                            AdditionalSettingsView(
-                                save_load_state: $save_load_state,
-                                save_as_template_name: $save_as_template_name,
-                                chat_style: $chat_style,
-                                chat_styles: $chat_styles,
-                                get_chat_options_dict: get_chat_options_dict,
-                                refresh_templates: refresh_templates
-                            )
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            GroupBox(label: Text("chatSettings.section.other")) {
+                                AdditionalSettingsView(
+                                    save_load_state: $save_load_state,
+                                    save_as_template_name: $save_as_template_name,
+                                    chat_style: $chat_style,
+                                    chat_styles: $chat_styles,
+                                    get_chat_options_dict: get_chat_options_dict,
+                                    refresh_templates: refresh_templates
+                                )
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 12)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 12)
+                        .scrollDismissesKeyboard(.interactively)
+                        .onAppear {
+                            if aiChatModel.openDiagnosticsRequested {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        proxy.scrollTo("diagnostics_log_section", anchor: .top)
+                                    }
+                                    aiChatModel.openDiagnosticsRequested = false
+                                }
+                            }
+                        }
                     }
-                    .scrollDismissesKeyboard(.interactively)
                     .tag(3)
                 }
                 #if os(iOS)
@@ -830,6 +842,20 @@ struct ChatSettingsView: View {
         .padding(.top, UIApplication.shared.keyWindow?.safeAreaInsets.top)
         .padding(.bottom, UIApplication.shared.keyWindow?.safeAreaInsets.bottom)
         #endif
+        .onAppear {
+            if aiChatModel.openDiagnosticsRequested {
+                showAdvancedSettings = true
+                tabIndex = 3
+            }
+        }
+        .onChange(of: aiChatModel.openDiagnosticsRequested) { requested in
+            if requested {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showAdvancedSettings = true
+                    tabIndex = 3
+                }
+            }
+        }
         .sheet(isPresented: $showAppSettingsSheet, onDismiss: {
             models_previews = getFileListByExts(exts: [".gguf"]) ?? []
         }) {
