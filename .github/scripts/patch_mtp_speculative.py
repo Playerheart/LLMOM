@@ -42,9 +42,56 @@ def check_mtp_symbol_availability(headers):
 
 
 def generate_swift_mtp_helper(enable_native_c_speculative: bool) -> str:
-    """Генерирует чистый Swift-хелпер LLamaMTPHelper.swift с проверкой метаданных GGUF через llama.h."""
+    """Генерирует чистый Swift-хелпер LLamaMTPHelper.swift с проверкой метаданных GGUF и перехватом логов llama.cpp."""
+    log_capture_block = """
+    private static var recentNativeLogs: [String] = []
+    private static let logLock = NSLock()
+
+    public static var lastNativeErrorLog: String {
+        logLock.lock()
+        defer { logLock.unlock() }
+        return recentNativeLogs.suffix(4).joined(separator: " | ")
+    }
+
+    public static func resetNativeLogs() {
+        logLock.lock()
+        recentNativeLogs.removeAll()
+        logLock.unlock()
+    }
+
+    public static func installNativeLogCapture() {
+        resetNativeLogs()
+        llama_log_set({ _, text, _ in
+            guard let text = text else { return }
+            let line = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { return }
+            let lower = line.lowercased()
+            if lower.contains("error") || lower.contains("unknown") || lower.contains("failed") ||
+               lower.contains("arch") || lower.contains("tensor") || lower.contains("metal") ||
+               lower.contains("invalid") || lower.contains("warn") {
+                LLamaMTPHelper.logLock.lock()
+                LLamaMTPHelper.recentNativeLogs.append(line)
+                if LLamaMTPHelper.recentNativeLogs.count > 12 {
+                    LLamaMTPHelper.recentNativeLogs.removeFirst()
+                }
+                LLamaMTPHelper.logLock.unlock()
+            }
+        }, nil)
+    }
+
+    public static func buildLoadError(fallback: String) -> NSError {
+        let nativeDetail = lastNativeErrorLog
+        let message = nativeDetail.isEmpty ? fallback : "\\(fallback): \\(nativeDetail)"
+        return NSError(
+            domain: "LLMFarm.llama",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+    }
+"""
+
     if enable_native_c_speculative:
-        return """//
+        return f"""//
 //  LLamaMTPHelper.swift
 //  Автоматически сгенерировано в CI (.github/scripts/patch_mtp_speculative.py)
 //
@@ -52,22 +99,22 @@ def generate_swift_mtp_helper(enable_native_c_speculative: bool) -> str:
 import Foundation
 import llama
 
-public final class LLamaMTPHelper {
+public final class LLamaMTPHelper {{
     private var specContext: OpaquePointer?
     public private(set) var isActive: Bool = false
     public private(set) var nextnPredictLayers: Int = 0
     public private(set) var statusDescription: String = ""
-
-    public init(modelPath: String, llamaModel: OpaquePointer?, llamaContext: OpaquePointer?, nDraft: Int32 = 4) {
+{log_capture_block}
+    public init(modelPath: String, llamaModel: OpaquePointer?, llamaContext: OpaquePointer?, nDraft: Int32 = 4) {{
         self.nextnPredictLayers = Self.readNextNPredictLayers(from: llamaModel)
         let fileName = URL(fileURLWithPath: modelPath).lastPathComponent
         let lowerName = fileName.lowercased()
         let hasMTPTag = lowerName.contains("-mtp") || lowerName.contains("_mtp") || self.nextnPredictLayers > 0
 
-        guard hasMTPTag, let ctx = llamaContext else {
+        guard hasMTPTag, let ctx = llamaContext else {{
             self.statusDescription = "Standard decode (no MTP layers)"
             return
-        }
+        }}
 
         var params = common_speculative_params()
         params.type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP
@@ -75,61 +122,42 @@ public final class LLamaMTPHelper {
         params.n_min = 1
         params.p_min = 0.55
 
-        if let spec = common_speculative_init(params, ctx) {
+        if let spec = common_speculative_init(params, ctx) {{
             self.specContext = spec
             self.isActive = true
             self.statusDescription = "draft-mtp active (nextn_predict_layers=\\(nextnPredictLayers))"
-            print("[LLMFarm MTP] Активирован встроенный draft-mtp (nextn_predict_layers=\\(nextnPredictLayers)) для \\(fileName)")
-        } else {
+        }} else {{
             self.statusDescription = "MTP detected (nextn_predict_layers=\\(nextnPredictLayers)), fallback to P-core decode"
-        }
-    }
+        }}
+    }}
 
-    public static func readNextNPredictLayers(from model: OpaquePointer?) -> Int {
-        guard let model = model else { return 0 }
+    public static func readNextNPredictLayers(from model: OpaquePointer?) -> Int {{
+        guard let model = model else {{ return 0 }}
         let keys = ["qwen35.nextn_predict_layers", "nextn_predict_layers"]
         var buf = [CChar](repeating: 0, count: 64)
-        for key in keys {
-            let res = key.withCString { cKey in
+        for key in keys {{
+            let res = key.withCString {{ cKey in
                 llama_model_meta_val_str(model, cKey, &buf, buf.count)
-            }
-            if res > 0 {
+            }}
+            if res > 0 {{
                 let valStr = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let intVal = Int(valStr), intVal > 0 {
+                if let intVal = Int(valStr), intVal > 0 {{
                     return intVal
-                }
-            }
-        }
+                }}
+            }}
+        }}
         return 0
-    }
+    }}
 
-    public func draftTokens(promptTokens: [llama_token], lastToken: llama_token) -> [llama_token] {
-        guard isActive, let spec = specContext else { return [] }
-        var draftOut = [llama_token](repeating: 0, count: 8)
-        let count = promptTokens.withUnsafeBufferPointer { buf -> Int32 in
-            guard let base = buf.baseAddress else { return 0 }
-            return common_speculative_draft(spec, base, Int32(buf.count), lastToken, &draftOut, Int32(draftOut.count))
-        }
-        if count > 0 {
-            return Array(draftOut.prefix(Int(count)))
-        }
-        return []
-    }
-
-    public func acceptTokens(nAccepted: Int32) {
-        guard isActive, let spec = specContext else { return }
-        common_speculative_accept(spec, nAccepted)
-    }
-
-    deinit {
-        if let spec = specContext {
+    deinit {{
+        if let spec = specContext {{
             common_speculative_free(spec)
-        }
-    }
-}
+        }}
+    }}
+}}
 """
     else:
-        return """//
+        return f"""//
 //  LLamaMTPHelper.swift
 //  Автоматически сгенерировано в CI (.github/scripts/patch_mtp_speculative.py)
 //
@@ -137,42 +165,90 @@ public final class LLamaMTPHelper {
 import Foundation
 import llama
 
-public final class LLamaMTPHelper {
+public final class LLamaMTPHelper {{
     public private(set) var isActive: Bool = false
     public private(set) var nextnPredictLayers: Int = 0
     public private(set) var statusDescription: String = ""
-
-    public init(modelPath: String, llamaModel: OpaquePointer?, llamaContext: OpaquePointer?, nDraft: Int32 = 4) {
+{log_capture_block}
+    public init(modelPath: String, llamaModel: OpaquePointer?, llamaContext: OpaquePointer?, nDraft: Int32 = 4) {{
         self.nextnPredictLayers = Self.readNextNPredictLayers(from: llamaModel)
         let fileName = URL(fileURLWithPath: modelPath).lastPathComponent
         let lowerName = fileName.lowercased()
-        if lowerName.contains("-mtp") || lowerName.contains("_mtp") || self.nextnPredictLayers > 0 {
+        if lowerName.contains("-mtp") || lowerName.contains("_mtp") || self.nextnPredictLayers > 0 {{
             self.statusDescription = "MTP layer verified in GGUF (nextn_predict_layers=\\(nextnPredictLayers)); P-core decode"
-            print("[LLMFarm MTP] Обнаружен MTP-слой в GGUF (nextn_predict_layers=\\(nextnPredictLayers)) для \\(fileName); используется оптимизированный P-core decode.")
-        } else {
+        }} else {{
             self.statusDescription = "Standard GGUF (no MTP layers)"
-        }
-    }
+        }}
+    }}
 
-    public static func readNextNPredictLayers(from model: OpaquePointer?) -> Int {
-        guard let model = model else { return 0 }
+    public static func readNextNPredictLayers(from model: OpaquePointer?) -> Int {{
+        guard let model = model else {{ return 0 }}
         let keys = ["qwen35.nextn_predict_layers", "nextn_predict_layers"]
         var buf = [CChar](repeating: 0, count: 64)
-        for key in keys {
-            let res = key.withCString { cKey in
+        for key in keys {{
+            let res = key.withCString {{ cKey in
                 llama_model_meta_val_str(model, cKey, &buf, buf.count)
-            }
-            if res > 0 {
+            }}
+            if res > 0 {{
                 let valStr = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let intVal = Int(valStr), intVal > 0 {
+                if let intVal = Int(valStr), intVal > 0 {{
                     return intVal
-                }
-            }
-        }
+                }}
+            }}
+        }}
         return 0
-    }
-}
+    }}
+}}
 """
+
+
+def patch_all_swift_files(core_sources_dir: str):
+    """Перехватывает логи llama.cpp и заменяет throw ModelError.modelLoadError во всех файлах llmfarm_core."""
+    for swift_file in glob.glob(os.path.join(core_sources_dir, "*.swift")):
+        fname = os.path.basename(swift_file)
+        if fname == "LLamaMTPHelper.swift":
+            continue
+
+        with open(swift_file, "r", encoding="utf-8") as f:
+            src = f.read()
+
+        original = src
+
+        # 1. Включаем перехват логов llama.cpp в самом начале llm_load_model
+        if "override func llm_load_model" in src and "LLamaMTPHelper.installNativeLogCapture()" not in src:
+            src = re.sub(
+                r"(override\s+func\s+llm_load_model\([^)]*\)[^{]*\{)",
+                r"\1\n        LLamaMTPHelper.installNativeLogCapture()",
+                src,
+                count=1,
+            )
+
+        # 2. В LLaMa.swift привязываем mtpHelper к полю model и вызову llama_init_from_model
+        if fname == "LLaMa.swift" and "public var mtpHelper:" not in src:
+            src = re.sub(
+                r"(public\s+var\s+model\s*:\s*OpaquePointer\?)",
+                r"\1\n    public var mtpHelper: LLamaMTPHelper?",
+                src,
+                count=1,
+            )
+            src = re.sub(
+                r"(self\.context\s*=\s*llama_init_from_model\([^\n]+\))",
+                r"\1\n        self.mtpHelper = LLamaMTPHelper(modelPath: path, llamaModel: self.model, llamaContext: self.context)",
+                src,
+                count=1,
+            )
+
+        # 3. Заменяем throw ModelError.modelLoadError на ошибку с текстом из llama_log_set
+        src = re.sub(
+            r"throw\s+ModelError\.modelLoadError",
+            r'throw LLamaMTPHelper.buildLoadError(fallback: "modelLoadError in ' + fname + '")',
+            src,
+        )
+
+        if src != original:
+            with open(swift_file, "w", encoding="utf-8") as f:
+                f.write(src)
+            print(f"[MTP Patch] Пропатчен файл: {swift_file}")
 
 
 def inject_mtp_into_llmfarm_core():
@@ -195,40 +271,7 @@ def inject_mtp_into_llmfarm_core():
         f.write(helper_code)
     print(f"[MTP Patch] Создан Swift-хелпер: {helper_path}")
 
-    target_swift = os.path.join(core_sources_dir, "LLaMa.swift")
-    if not os.path.exists(target_swift):
-        print(f"[MTP Patch] Файл {target_swift} не найден, оставлен только LLamaMTPHelper.swift")
-        return
-
-    with open(target_swift, "r", encoding="utf-8") as f:
-        src = f.read()
-
-    if "LLamaMTPHelper" in src:
-        print(f"[MTP Patch] {target_swift} уже пропатчен.")
-        return
-
-    patched_src, prop_count = re.subn(
-        r"(public\s+var\s+model\s*:\s*OpaquePointer\?)",
-        r"\1\n    public var mtpHelper: LLamaMTPHelper?",
-        src,
-        count=1,
-    )
-
-    init_count = 0
-    if prop_count > 0:
-        patched_src, init_count = re.subn(
-            r"(self\.context\s*=\s*llama_init_from_model\([^\n]+\))",
-            r"\1\n        self.mtpHelper = LLamaMTPHelper(modelPath: path, llamaModel: self.model, llamaContext: self.context)",
-            patched_src,
-            count=1,
-        )
-
-    if prop_count > 0 and init_count > 0:
-        with open(target_swift, "w", encoding="utf-8") as f:
-            f.write(patched_src)
-        print(f"[MTP Patch] Успешно интегрирован LLamaMTPHelper в {target_swift} (prop={prop_count}, init={init_count})")
-    else:
-        print(f"[MTP Patch] Не удалось привязать к {target_swift} (prop={prop_count}, init={init_count}), оставлен только LLamaMTPHelper.swift")
+    patch_all_swift_files(core_sources_dir)
 
 
 if __name__ == "__main__":
