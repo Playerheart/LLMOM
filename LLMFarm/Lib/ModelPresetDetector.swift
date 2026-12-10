@@ -26,7 +26,9 @@ struct DetectedModelPreset {
     let recommendedContext: Int32
     let kvCacheType: String
     let supportsThinking: Bool
+    let defaultThinkingEnabled: Bool
     let isVisionModel: Bool
+    let supportsMTP: Bool
 }
 
 enum ModelPresetDetector {
@@ -47,26 +49,88 @@ enum ModelPresetDetector {
         }
     }
 
+    /// Проверяет поддержку MTP (Multi-Token Prediction / draft-mtp) по имени файла
+    /// и по наличию ключа `nextn_predict_layers` в заголовке локального GGUF-файла.
+    static func hasMTPSupport(fileName: String) -> Bool {
+        let lower = fileName.lowercased()
+        if lower.contains("-mtp") || lower.contains("_mtp") || lower.contains(".mtp.") {
+            return true
+        }
+        guard let fullPath = get_path_by_short_name(fileName),
+              let handle = FileHandle(forReadingAtPath: fullPath) else {
+            return false
+        }
+        defer { try? handle.close() }
+        // Читаем первые 64 КБ заголовка GGUF, где хранятся строковые ключи метаданных
+        let headerData = handle.readData(ofLength: 65_536)
+        if let marker = "nextn_predict_layers".data(using: .utf8),
+           headerData.range(of: marker) != nil {
+            return true
+        }
+        return false
+    }
+
     /// Автоматически определяет оптимальные параметры для выбранного файла модели.
     /// ВАЖНО: Если задан явный `promptFormat` с тегами разметки, `autoChatTemplate` ДОЛЖЕН быть `false`,
     /// иначе `llmfarm_core` оборачивает промпт в шаблон из метаданных GGUF повторно.
-    static func detect(from fileName: String, enableThinking: Bool = false) -> DetectedModelPreset {
+    static func detect(from fileName: String, enableThinking: Bool? = nil) -> DetectedModelPreset {
         let lower = fileName.lowercased()
         let deviceCtx = deviceContextLength()
         let isVL = lower.contains("-vl") || lower.contains("_vl") || lower.contains("llava") || lower.contains("minicpm-v")
+        let mtpSupported = hasMTPSupport(fileName: fileName)
 
-        if lower.contains("qwen3") || lower.contains("qwen-3") {
+        let isDeepThought = lower.contains("deepthought")
+        let isQwen35 = lower.contains("qwen3.5") || lower.contains("qwen3_5") || lower.contains("qwen-3.5")
+
+        if isDeepThought || isQwen35 {
+            let defaultThink = isDeepThought ? true : false
+            let resolvedThink = enableThinking ?? defaultThink
+            let family: String
+            if isDeepThought {
+                family = lower.contains("stem") ? "Qwen 3.5 DeepThought STEM" : "Qwen 3.5 DeepThought"
+            } else {
+                family = isVL ? "Qwen 3.5 VL" : "Qwen 3.5"
+            }
+
             return DetectedModelPreset(
-                familyName: isVL ? "Qwen 3 VL" : "Qwen 3",
+                familyName: family,
                 templateName: "ChatML",
-                promptFormat: qwen3PromptFormat(enableThinking: enableThinking),
+                promptFormat: qwen3PromptFormat(enableThinking: resolvedThink),
                 reversePrompt: "<|im_end|>",
                 skipTokens: "<|im_start|>",
                 addBosToken: false,
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: enableThinking ? 0.65 : 0.6,
+                temp: 0.60,
+                topK: 20,
+                topP: 0.95,
+                minP: 0.00,
+                repeatPenalty: 1.05,
+                repeatLastN: 64,
+                mirostat: 0,
+                recommendedContext: deviceCtx,
+                kvCacheType: "Q8_0",
+                supportsThinking: true,
+                defaultThinkingEnabled: defaultThink,
+                isVisionModel: isVL,
+                supportsMTP: mtpSupported
+            )
+        }
+
+        if lower.contains("qwen3") || lower.contains("qwen-3") {
+            let resolvedThink = enableThinking ?? false
+            return DetectedModelPreset(
+                familyName: isVL ? "Qwen 3 VL" : "Qwen 3",
+                templateName: "ChatML",
+                promptFormat: qwen3PromptFormat(enableThinking: resolvedThink),
+                reversePrompt: "<|im_end|>",
+                skipTokens: "<|im_start|>",
+                addBosToken: false,
+                addEosToken: false,
+                parseSpecialTokens: true,
+                autoChatTemplate: false,
+                temp: resolvedThink ? 0.65 : 0.6,
                 topK: 30,
                 topP: 0.9,
                 minP: 0.05,
@@ -76,7 +140,9 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: true,
-                isVisionModel: isVL
+                defaultThinkingEnabled: false,
+                isVisionModel: isVL,
+                supportsMTP: mtpSupported
             )
         }
 
@@ -101,15 +167,18 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: false,
-                isVisionModel: isVL
+                defaultThinkingEnabled: false,
+                isVisionModel: isVL,
+                supportsMTP: mtpSupported
             )
         }
 
         if lower.contains("deepseek") {
+            let resolvedThink = enableThinking ?? false
             return DetectedModelPreset(
                 familyName: "DeepSeek R1",
                 templateName: "ChatML",
-                promptFormat: enableThinking
+                promptFormat: resolvedThink
                     ? "<|User|>{{prompt}}<|Assistant|>"
                     : "<|User|>{{prompt}}<|Assistant|><think>\n</think>\n",
                 reversePrompt: "<|end_of_sentence|>",
@@ -128,7 +197,9 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: true,
-                isVisionModel: false
+                defaultThinkingEnabled: false,
+                isVisionModel: false,
+                supportsMTP: mtpSupported
             )
         }
 
@@ -153,7 +224,9 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: false,
-                isVisionModel: isVL
+                defaultThinkingEnabled: false,
+                isVisionModel: isVL,
+                supportsMTP: mtpSupported
             )
         }
 
@@ -180,7 +253,9 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: false,
-                isVisionModel: isGemma3Vision
+                defaultThinkingEnabled: false,
+                isVisionModel: isGemma3Vision,
+                supportsMTP: mtpSupported
             )
         }
 
@@ -205,7 +280,9 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: false,
-                isVisionModel: isVL
+                defaultThinkingEnabled: false,
+                isVisionModel: isVL,
+                supportsMTP: mtpSupported
             )
         }
 
@@ -230,7 +307,9 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: false,
-                isVisionModel: false
+                defaultThinkingEnabled: false,
+                isVisionModel: false,
+                supportsMTP: mtpSupported
             )
         }
 
@@ -258,7 +337,9 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: false,
-                isVisionModel: false
+                defaultThinkingEnabled: false,
+                isVisionModel: false,
+                supportsMTP: mtpSupported
             )
         }
 
@@ -282,7 +363,9 @@ enum ModelPresetDetector {
             recommendedContext: deviceCtx,
             kvCacheType: "Q8_0",
             supportsThinking: false,
-            isVisionModel: isVL
+            defaultThinkingEnabled: false,
+            isVisionModel: isVL,
+            supportsMTP: mtpSupported
         )
     }
 }
