@@ -1,34 +1,34 @@
-name: Build iOS IPA (Unsigned)
+name: Build iOS App
 
 on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: Build Unsigned IPA for TrollStore / Sideload
-    runs-on: macos-15
+    runs-on: macos-latest
+    permissions:
+      contents: write
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
       with:
-        submodules: recursive
+        submodules: 'recursive'
+        fetch-depth: 0
 
-    - name: Select Xcode
-      run: |
-        sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-        xcodebuild -version
-
-    - name: Update llama.cpp to latest master (Qwen3.5 & MTP support)
+    - name: Update llama.cpp submodule to latest master
       run: |
         cd llmfarm_core.swift/llama.cpp
-        git fetch origin master
+        echo "=== Origin URL ==="
+        git remote -v
+        git fetch --depth=1 origin master
         git checkout -B master origin/master
-        echo "llama.cpp commit: $(git rev-parse --short HEAD)"
+        git submodule update --init --recursive
+        echo "=== llama.cpp обновлён до: $(git rev-parse --short HEAD) ==="
         cd ../..
 
     - name: Get llama.cpp commit hash
@@ -37,19 +37,58 @@ jobs:
         cd llmfarm_core.swift/llama.cpp
         echo "hash=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
 
+    - name: Select Xcode
+      run: sudo xcode-select -switch /Applications/Xcode.app
+
+    - name: Sync missing Swift files and localizations to Xcode project
+      run: python3 .github/scripts/sync_pbxproj.py
+
+    - name: Set app name, version and privacy permissions
+      run: |
+        PLIST="LLMFarm/Info.plist"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string LLMFarm playerheart" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleName string LLMFarm playerheart" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.39.108" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.39.108" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 2.39.108" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 2.39.108" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
+
+    - name: Prepare demo model and stubs
+      run: |
+        echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M под именем Pythia-00001 ==="
+        curl -L --retry 3 --fail -o "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
+        ls -lh "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
+
+        echo "=== Создаём пустые заглушки для частей 2-4 ==="
+        touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00002-of-00004.gguf"
+        touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00003-of-00004.gguf"
+        touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00004-of-00004.gguf"
+
+        SIZE=$(stat -f%z "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" 2>/dev/null || stat -c%s "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf")
+        if [ "$SIZE" -lt 100000000 ]; then
+          echo "ОШИБКА: файл меньше 100 МБ"
+          exit 1
+        fi
+
     - name: Cache llama.xcframework
       id: cache-llama
       uses: actions/cache@v4
       with:
         path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
-        key: llama-xcframework-v2-${{ runner.os }}-${{ steps.llama_hash.outputs.hash }}
+        key: llama-xcframework-qwen35-${{ steps.llama_hash.outputs.hash }}
 
     - name: Build llama.xcframework
       if: steps.cache-llama.outputs.cache-hit != 'true'
       run: |
         cd llmfarm_core.swift/llama.cpp
-        chmod +x build-xcframework.sh
-        ./build-xcframework.sh
+        if [ -f "build-xcframework.sh" ]; then
+          chmod +x build-xcframework.sh
+          ./build-xcframework.sh
+        else
+          echo "Скрипт build-xcframework.sh не найден!"
+          exit 1
+        fi
+        cd ../..
 
     - name: Verify llama.xcframework exists
       run: |
@@ -66,111 +105,77 @@ jobs:
       with:
         path: |
           ~/Library/Caches/org.swift.swiftpm
-          ~/Library/Developer/Xcode/DerivedData
-        key: spm-v2-${{ runner.os }}-${{ hashFiles('**/Package.resolved') }}
+          ~/Library/org.swift.swiftpm
+          .build
+          build/SourcePackages
+        key: spm-v3-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
         restore-keys: |
-          spm-v2-${{ runner.os }}-
+          spm-v3-
 
-    - name: Sync Xcode project files & verify localizations
-      run: python3 .github/scripts/sync_pbxproj.py
+    - name: Cache Xcode DerivedData
+      uses: actions/cache@v4
+      with:
+        path: build
+        key: derived-v6-${{ hashFiles('LLMFarm/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
+        restore-keys: |
+          derived-v6-
 
-    - name: Set App Version & Speech Permissions in Info.plist
+    - name: Build the app (Unsigned)
+      run: xcodebuild clean build -project LLMFarm.xcodeproj -scheme LLMFarm_Release -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ./build MARKETING_VERSION=2.39.108 CURRENT_PROJECT_VERSION=2.39.108 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+
+    - name: Inject localizations and permissions into .app
       run: |
-        SHORT_SHA=$(git rev-parse --short HEAD)
-        BUILD_NUMBER=${{ github.run_number }}
-        APP_VERSION="1.1.${BUILD_NUMBER}"
-        echo "Setting version to ${APP_VERSION} (build ${BUILD_NUMBER}, commit ${SHORT_SHA})"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" LLMFarm/Info.plist || true
-        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" LLMFarm/Info.plist || true
-        /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Для голосового ввода сообщений и общения с ИИ-ассистентом'" LLMFarm/Info.plist || \
-        /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription 'Для голосового ввода сообщений и общения с ИИ-ассистентом'" LLMFarm/Info.plist
-        /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string 'Для распознавания речи на русском и английском языках при голосовом вводе'" LLMFarm/Info.plist || \
-        /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription 'Для распознавания речи на русском и английском языках при голосовом вводе'" LLMFarm/Info.plist
-
-    - name: Download Bundled Starter Model (Qwen2.5-0.5B-Instruct Q4_K_M)
-      run: |
-        mkdir -p LLMFarm/Models
-        MODEL_FILE="LLMFarm/Models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
-        if [ ! -f "$MODEL_FILE" ]; then
-          echo "Downloading Qwen2.5-0.5B-Instruct-Q4_K_M.gguf (~398 MB)..."
-          curl -L --retry 5 --retry-delay 5 \
-            "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true" \
-            -o "$MODEL_FILE"
-        fi
-        ls -lh "$MODEL_FILE"
-
-    - name: Resolve Swift Package Dependencies
-      run: |
-        xcodebuild -resolvePackageDependencies \
-          -project LLMFarm.xcodeproj \
-          -scheme LLMFarm
-
-    - name: Build Unsigned iOS App
-      run: |
-        xcodebuild clean build \
-          -project LLMFarm.xcodeproj \
-          -scheme LLMFarm \
-          -configuration Release \
-          -sdk iphoneos \
-          -destination 'generic/platform=iOS' \
-          CODE_SIGN_IDENTITY="" \
-          CODE_SIGNING_REQUIRED=NO \
-          CODE_SIGNING_ALLOWED=NO \
-          AD_HOC_CODE_SIGNING_ALLOWED=YES \
-          DEVELOPMENT_TEAM="" \
-          PROVISIONING_PROFILE_SPECIFIER="" \
-          CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos"
-
-    - name: Verify Localization Bundles & Create Unsigned IPA
-      run: |
-        mkdir -p build/Payload
-        APP_PATH=$(find build/Release-iphoneos -name "*.app" -maxdepth 1 | head -n 1)
+        APP_PATH=$(find ./build/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -1)
         if [ -z "$APP_PATH" ]; then
-          echo "Ошибка: .app файл не найден!"
+          echo "ОШИБКА: .app не найден"
           exit 1
         fi
-        echo "Найден .app: $APP_PATH"
 
-        # Гарантируем UTF-8 .strings и наличие InfoPlist.strings
-        for lang in ru en; do
-          mkdir -p "$APP_PATH/${lang}.lproj"
-          if [ -f "LLMFarm/Localization/${lang}.lproj/Localizable.strings" ]; then
-            cp -f "LLMFarm/Localization/${lang}.lproj/Localizable.strings" "$APP_PATH/${lang}.lproj/Localizable.strings"
+        rm -f "$APP_PATH/Localizable.loctable"
+        rm -rf "$APP_PATH/Base.lproj"
+
+        SRC="LLMFarm/Localization"
+        for L in en ru; do
+          if [ -d "$SRC/$L.lproj" ]; then
+            rm -rf "$APP_PATH/$L.lproj"
+            mkdir -p "$APP_PATH/$L.lproj"
+            cp -f "$SRC/$L.lproj/Localizable.strings" "$APP_PATH/$L.lproj/Localizable.strings"
+            plutil -lint "$APP_PATH/$L.lproj/Localizable.strings"
+            echo "=== Установлена UTF-8 локализация $L.lproj ==="
           fi
         done
 
-        printf '"CFBundleDisplayName" = "LLMFarm";\n"NSMicrophoneUsageDescription" = "Для голосового ввода сообщений и общения с ИИ-ассистентом";\n"NSSpeechRecognitionUsageDescription" = "Для распознавания речи на русском и английском языках при голосовом вводе";\n' > "$APP_PATH/ru.lproj/InfoPlist.strings"
-        printf '"CFBundleDisplayName" = "LLMFarm";\n"NSMicrophoneUsageDescription" = "Used for voice message dictation and talking with the AI assistant";\n"NSSpeechRecognitionUsageDescription" = "Used for on-device speech-to-text dictation in Russian and English";\n' > "$APP_PATH/en.lproj/InfoPlist.strings"
+        PLIST="$APP_PATH/Info.plist"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleDevelopmentRegion en" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string en" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$PLIST" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:0 string en" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:1 string ru" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
 
-        ls -la "$APP_PATH/ru.lproj/" || true
-        ls -la "$APP_PATH/en.lproj/" || true
+    - name: Package into IPA
+      run: |
+        mkdir -p Payload
+        cp -r ./build/Build/Products/Release-iphoneos/*.app Payload/
+        zip -r LLMFarm.ipa Payload
 
-        cp -r "$APP_PATH" build/Payload/
-        cd build
-        zip -r -y LLMFarm.ipa Payload
-        ls -lh LLMFarm.ipa
-
-    - name: Upload Unsigned IPA Artifact
+    - name: Upload IPA (artifact)
       uses: actions/upload-artifact@v4
       with:
-        name: LLMFarm-iOS-Unsigned-IPA
-        path: build/LLMFarm.ipa
-        retention-days: 30
+        name: LLMFarm-IPA
+        path: LLMFarm.ipa
 
-    - name: Publish GitHub Release with IPA
-      if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    - name: Get current date
+      id: date
+      run: echo "date=$(date +'%Y-%m-%d_%H-%M')" >> $GITHUB_OUTPUT
+
+    - name: Create Release
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: v1.1.${{ github.run_number }}
-        name: LLMFarm v1.1.${{ github.run_number }}
-        body: |
-          Автоматическая сборка неподписанного IPA для iOS (AltStore / SideStore / Sideloadly / TrollStore).
-          - Встроенная модель: Qwen2.5-0.5B-Instruct (Q4_K_M)
-          - Полная русская и английская локализация
-          - Голосовой ввод и озвучивание ответов (TTS)
-          - Актуальное ядро llama.cpp с поддержкой Qwen3.5, MTP и диагностикой нативных ошибок
-        files: build/LLMFarm.ipa
+        tag_name: build-${{ steps.date.outputs.date }}
+        name: 'LLMFarm playerheart 2.39.108 build ${{ steps.date.outputs.date }}'
+        body: 'LLMFarm playerheart 2.39.108 build ${{ steps.date.outputs.date }}'
+        files: LLMFarm.ipa
         draft: false
         prerelease: false
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
