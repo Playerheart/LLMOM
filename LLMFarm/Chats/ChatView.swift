@@ -27,6 +27,45 @@ struct ChatView: View {
     @State private var enableWebSearch: Bool = false
     @FocusState private var focusedField: Field?
 
+    init(
+        model_name: Binding<String>,
+        chat_selection: Binding<Dictionary<String, String>?>,
+        title: Binding<String>,
+        close_chat: @escaping () -> Void,
+        add_chat_dialog: Binding<Bool>,
+        edit_chat_dialog: Binding<Bool>,
+        toggleSettings: Binding<Bool>,
+        AfterChatEdit: Binding<() -> Void>
+    ) {
+        self._model_name = model_name
+        self._chat_selection = chat_selection
+        self._title = title
+        self.close_chat = close_chat
+        self._add_chat_dialog = add_chat_dialog
+        self._edit_chat_dialog = edit_chat_dialog
+        self._toggleSettings = toggleSettings
+        self._AfterChatEdit = AfterChatEdit
+    }
+
+    init(
+        modelName: Binding<String>,
+        chatSelection: Binding<Dictionary<String, String>?>,
+        title: Binding<String>,
+        CloseChat: @escaping () -> Void,
+        AfterChatEdit: Binding<() -> Void>,
+        addChatDialog: Binding<Bool>,
+        editChatDialog: Binding<Bool>
+    ) {
+        self._model_name = modelName
+        self._chat_selection = chatSelection
+        self._title = title
+        self.close_chat = CloseChat
+        self._AfterChatEdit = AfterChatEdit
+        self._add_chat_dialog = addChatDialog
+        self._edit_chat_dialog = editChatDialog
+        self._toggleSettings = .constant(false)
+    }
+
     private var statusBadgeText: LocalizedStringKey? {
         if aiChatModel.model_loading {
             return "chat.status.loadingModel"
