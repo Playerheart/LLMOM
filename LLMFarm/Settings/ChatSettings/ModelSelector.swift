@@ -55,6 +55,11 @@ struct ModelSelector: View {
                             Button(fileName) {
                                 model_file_path = fileName
                                 model_title = GetFileNameWithoutExt(fileName: model_file_path)
+                                if let resolvedPath = get_path_by_short_name(fileName, dest: "models") {
+                                    model_file_url = URL(fileURLWithPath: resolvedPath)
+                                } else {
+                                    model_file_url = URL(filePath: "/")
+                                }
                             }
                         }
                     }
@@ -77,10 +82,14 @@ struct ModelSelector: View {
                     }
                 }
 
-                _ = CopyFileToSandbox(url: selectedFile, dest: "models")
-                model_file_url = selectedFile
-                model_file_path = selectedFile.lastPathComponent
-                model_title = GetFileNameWithoutExt(fileName: selectedFile.lastPathComponent)
+                let copiedName = CopyFileToSandbox(url: selectedFile, dest: "models") ?? selectedFile.lastPathComponent
+                model_file_path = copiedName
+                if let resolvedPath = get_path_by_short_name(copiedName, dest: "models") {
+                    model_file_url = URL(fileURLWithPath: resolvedPath)
+                } else {
+                    model_file_url = selectedFile
+                }
+                model_title = GetFileNameWithoutExt(fileName: copiedName)
                 models_previews = getFileListByExts(dir: "models", exts: [".gguf", ".bin"]) ?? models_previews
             } catch {
                 print("Unable to read file contents: \(error.localizedDescription)")
