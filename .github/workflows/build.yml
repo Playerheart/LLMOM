@@ -25,6 +25,8 @@ jobs:
     runs-on: macos-15
 
     env:
+      SCHEME: LLMFarm_Release
+      TARGET: LLMFarm
       PROJECT: LLMFarm.xcodeproj
       CONFIGURATION: Release
 
@@ -122,21 +124,11 @@ jobs:
 
       - name: Build unsigned iOS app via xcodebuild
         run: |
-          xcodebuild -list -project "$PROJECT"
-
-          DETECTED_SCHEME=$(xcodebuild -list -project "$PROJECT" 2>/dev/null | awk '
-            /Schemes:/ { in_schemes=1; next }
-            in_schemes && NF {
-              gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
-              if ($0 !~ /macOS|Mac|Tests/) { print $0; exit }
-            }
-          ')
-
-          if [ -n "$DETECTED_SCHEME" ]; then
-            echo "Building using detected scheme: $DETECTED_SCHEME"
+          if xcodebuild -list -project "$PROJECT" 2>/dev/null | grep -qx "        $SCHEME"; then
+            echo "Building iOS scheme: $SCHEME"
             xcodebuild build \
               -project "$PROJECT" \
-              -scheme "$DETECTED_SCHEME" \
+              -scheme "$SCHEME" \
               -configuration "$CONFIGURATION" \
               -sdk iphoneos \
               -destination 'generic/platform=iOS' \
@@ -147,18 +139,10 @@ jobs:
               CODE_SIGN_IDENTITY="" \
               AD_HOC_CODE_SIGNING_ALLOWED=YES
           else
-            DETECTED_TARGET=$(xcodebuild -list -project "$PROJECT" 2>/dev/null | awk '
-              /Targets:/ { in_targets=1; next }
-              /Build Configurations:|Schemes:/ { in_targets=0 }
-              in_targets && NF {
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
-                if ($0 !~ /macOS|Mac|Tests/) { print $0; exit }
-              }
-            ')
-            echo "No shared scheme found; building target: ${DETECTED_TARGET:-LLMFarm}"
+            echo "Scheme $SCHEME not found; building iOS target: $TARGET"
             xcodebuild build \
               -project "$PROJECT" \
-              -target "${DETECTED_TARGET:-LLMFarm}" \
+              -target "$TARGET" \
               -configuration "$CONFIGURATION" \
               -sdk iphoneos \
               -destination 'generic/platform=iOS' \
