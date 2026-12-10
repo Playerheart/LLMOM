@@ -42,15 +42,16 @@ def check_mtp_symbol_availability(headers):
 
 
 def generate_swift_mtp_helper(enable_native_c_speculative: bool) -> str:
-    """Генерирует чистый Swift-хелпер LLamaMTPHelper.swift с проверкой метаданных GGUF и перехватом логов llama.cpp."""
+    """Генерирует Swift-хелпер LLamaMTPHelper.swift с проверкой метаданных GGUF и полным перехватом ошибок загрузки."""
     log_capture_block = """
     private static var recentNativeLogs: [String] = []
+    private static var logCaptureInstalled: Bool = false
     private static let logLock = NSLock()
 
     public static var lastNativeErrorLog: String {
         logLock.lock()
         defer { logLock.unlock() }
-        return recentNativeLogs.suffix(4).joined(separator: " | ")
+        return recentNativeLogs.suffix(8).joined(separator: " | ")
     }
 
     public static func resetNativeLogs() {
@@ -59,29 +60,65 @@ def generate_swift_mtp_helper(enable_native_c_speculative: bool) -> str:
         logLock.unlock()
     }
 
-    public static func installNativeLogCapture() {
-        resetNativeLogs()
-        llama_log_set({ _, text, _ in
+    public static func appendNativeLog(_ line: String) {
+        let cleaned = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        logLock.lock()
+        recentNativeLogs.append(cleaned)
+        if recentNativeLogs.count > 30 {
+            recentNativeLogs.removeFirst(recentNativeLogs.count - 30)
+        }
+        logLock.unlock()
+    }
+
+    public static func installNativeLogCapture(resetBuffer: Bool = false) {
+        if resetBuffer {
+            resetNativeLogs()
+        }
+        logLock.lock()
+        let alreadyInstalled = logCaptureInstalled
+        logCaptureInstalled = true
+        logLock.unlock()
+
+        guard !alreadyInstalled else { return }
+
+        llama_log_set({ level, text, _ in
             guard let text = text else { return }
             let line = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { return }
             let lower = line.lowercased()
-            if lower.contains("error") || lower.contains("unknown") || lower.contains("failed") ||
-               lower.contains("arch") || lower.contains("tensor") || lower.contains("metal") ||
-               lower.contains("invalid") || lower.contains("warn") {
-                LLamaMTPHelper.logLock.lock()
-                LLamaMTPHelper.recentNativeLogs.append(line)
-                if LLamaMTPHelper.recentNativeLogs.count > 12 {
-                    LLamaMTPHelper.recentNativeLogs.removeFirst()
-                }
-                LLamaMTPHelper.logLock.unlock()
+            let isInteresting =
+                lower.contains("error") ||
+                lower.contains("err") ||
+                lower.contains("warn") ||
+                lower.contains("fail") ||
+                lower.contains("unknown") ||
+                lower.contains("unsupport") ||
+                lower.contains("invalid") ||
+                lower.contains("arch") ||
+                lower.contains("tensor") ||
+                lower.contains("metal") ||
+                lower.contains("ggml") ||
+                lower.contains("gguf") ||
+                lower.contains("mmap") ||
+                lower.contains("mlock") ||
+                lower.contains("alloc") ||
+                lower.contains("context") ||
+                lower.contains("magic") ||
+                lower.contains("version")
+            if isInteresting || level.rawValue >= 3 {
+                LLamaMTPHelper.appendNativeLog(line)
             }
         }, nil)
     }
 
-    public static func buildLoadError(fallback: String) -> NSError {
+    public static func formatErrorMessage(fallback: String) -> String {
         let nativeDetail = lastNativeErrorLog
-        let message = nativeDetail.isEmpty ? fallback : "\\(fallback): \\(nativeDetail)"
+        return nativeDetail.isEmpty ? fallback : "\\(fallback) -> \\(nativeDetail)"
+    }
+
+    public static func buildLoadError(fallback: String) -> NSError {
+        let message = formatErrorMessage(fallback: fallback)
         return NSError(
             domain: "LLMFarm.llama",
             code: -1,
@@ -203,15 +240,14 @@ public final class LLamaMTPHelper {{
 
 
 def insert_log_capture_in_llama_swift(src: str) -> str:
-    """Находит объявление `func llm_load_model` в LLaMa.swift и безопасно вставляет вызов сразу после `{` тела функции."""
-    if "LLamaMTPHelper.installNativeLogCapture()" in src:
+    """Вставляет установку перехвата логов llama.cpp и проверку пути файла в начало llm_load_model."""
+    if "LLamaMTPHelper.installNativeLogCapture(resetBuffer: true)" in src:
         return src
 
     match = re.search(r"\bfunc\s+llm_load_model\s*\(", src)
     if not match:
         return src
 
-    # Ищем парную закрывающую скобку `)` списка аргументов
     idx = match.end() - 1
     depth = 0
     n = len(src)
@@ -225,21 +261,54 @@ def insert_log_capture_in_llama_swift(src: str) -> str:
                 break
         idx += 1
 
-    # Ищем открывающую скобку `{` тела метода после `)`
     brace_idx = src.find("{", idx)
     if brace_idx == -1:
         return src
 
-    return (
-        src[: brace_idx + 1]
-        + "\n        LLamaMTPHelper.installNativeLogCapture()"
-        + src[brace_idx + 1 :]
+    hook = """
+        LLamaMTPHelper.installNativeLogCapture(resetBuffer: true)
+        if path.isEmpty || !FileManager.default.fileExists(atPath: path) {
+            LLamaMTPHelper.appendNativeLog("Swift check: file missing at path='\\(path)'")
+        } else if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                  let fsize = attrs[.size] as? NSNumber {
+            LLamaMTPHelper.appendNativeLog("Swift check: file exists (\\(fsize.int64Value) bytes)")
+        }"""
+
+    return src[: brace_idx + 1] + hook + src[brace_idx + 1 :]
+
+
+def inject_stage_diagnostics_in_llama_swift(src: str) -> str:
+    """Фиксирует в буфере логов результат вызовов llama_model_load_from_file и llama_init_from_model."""
+    # После llama_model_load_from_file(...) проверяем, не вернулся ли nil
+    src = re.sub(
+        r"(self\.model\s*=\s*llama_model_load_from_file\([^\n]+\))",
+        r"""\1
+        if self.model == nil {
+            LLamaMTPHelper.appendNativeLog("Stage failed: llama_model_load_from_file returned nil (use_mmap=\\(model_params.use_mmap), n_gpu_layers=\\(model_params.n_gpu_layers))")
+        }""",
+        src,
+        count=1,
     )
+
+    # После llama_init_from_model(...) проверяем, не вернулся ли nil, и подключаем mtpHelper
+    if "self.mtpHelper = LLamaMTPHelper" not in src:
+        src = re.sub(
+            r"(self\.context\s*=\s*llama_init_from_model\([^\n]+\))",
+            r"""\1
+        if self.context == nil {
+            LLamaMTPHelper.appendNativeLog("Stage failed: llama_init_from_model returned nil (n_ctx=\\(context_params.n_ctx), flash_attn=\\(context_params.flash_attn))")
+        }
+        self.mtpHelper = LLamaMTPHelper(modelPath: path, llamaModel: self.model, llamaContext: self.context)""",
+            src,
+            count=1,
+        )
+
+    return src
 
 
 def patch_all_swift_files(core_sources_dir: str):
-    """Перехватывает логи llama.cpp в LLaMa.swift и заменяет throw ModelError.modelLoadError во всех файлах llmfarm_core."""
-    for swift_file in glob.glob(os.path.join(core_sources_dir, "*.swift")):
+    """Патчит LLaMa.swift и AI.swift, чтобы любая ошибка загрузки содержала реальный лог llama.cpp."""
+    for swift_file in sorted(glob.glob(os.path.join(core_sources_dir, "*.swift"))):
         fname = os.path.basename(swift_file)
         if fname == "LLamaMTPHelper.swift":
             continue
@@ -249,7 +318,6 @@ def patch_all_swift_files(core_sources_dir: str):
 
         original = src
 
-        # 1. В LLaMa.swift подключаем перехват логов llama_log_set и MTP-помощник
         if fname == "LLaMa.swift":
             src = insert_log_capture_in_llama_swift(src)
 
@@ -260,25 +328,49 @@ def patch_all_swift_files(core_sources_dir: str):
                     src,
                     count=1,
                 )
-            if "self.mtpHelper = LLamaMTPHelper" not in src:
-                src = re.sub(
-                    r"(self\.context\s*=\s*llama_init_from_model\([^\n]+\))",
-                    r"\1\n        self.mtpHelper = LLamaMTPHelper(modelPath: path, llamaModel: self.model, llamaContext: self.context)",
-                    src,
-                    count=1,
-                )
 
-        # 2. Заменяем throw ModelError.modelLoadError на ошибку с реальным логом llama.cpp
+            src = inject_stage_diagnostics_in_llama_swift(src)
+
+        # 1. Заменяем выброс ModelError.modelLoadError на NSError с нативным логом
         src = re.sub(
             r"throw\s+ModelError\.modelLoadError",
             r'throw LLamaMTPHelper.buildLoadError(fallback: "modelLoadError in ' + fname + '")',
             src,
         )
 
+        # 2. Заменяем строковый возврат "[Error] modelLoadError" (например, в AI.swift) на детализированную строку
+        src = re.sub(
+            r'"\[Error\]\s*modelLoadError"',
+            r'LLamaMTPHelper.formatErrorMessage(fallback: "[Error] modelLoadError in ' + fname + '")',
+            src,
+        )
+
+        # 3. Если catch-блок в AI.swift глушит ошибку и возвращает фиксированный "[Error] modelLoadError", подставляем error.localizedDescription
+        if fname == "AI.swift":
+            src = re.sub(
+                r'catch\s*\{(\s*return\s+LLamaMTPHelper\.formatErrorMessage\([^)]+\))',
+                r'catch {\n            LLamaMTPHelper.appendNativeLog("Caught: \\(error.localizedDescription)")\1',
+                src,
+            )
+
         if src != original:
             with open(swift_file, "w", encoding="utf-8") as f:
                 f.write(src)
             print(f"[MTP Patch] Пропатчен файл: {swift_file}")
+
+
+def dump_core_load_snippets(core_sources_dir: str):
+    """Выводит в лог CI фрагменты загрузки модели из LLaMa.swift и AI.swift для быстрой верификации патча."""
+    for target in ("LLaMa.swift", "AI.swift"):
+        fpath = os.path.join(core_sources_dir, target)
+        if not os.path.isfile(fpath):
+            continue
+        print(f"\n========== [MTP Patch Debug Dump: {target} (lines 1-190)] ==========")
+        with open(fpath, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        for idx, line in enumerate(lines[:190], start=1):
+            print(f"{idx:03d}: {line.rstrip()}")
+        print(f"========== [End Dump: {target}] ==========\n")
 
 
 def inject_mtp_into_llmfarm_core():
@@ -302,6 +394,7 @@ def inject_mtp_into_llmfarm_core():
     print(f"[MTP Patch] Создан Swift-хелпер: {helper_path}")
 
     patch_all_swift_files(core_sources_dir)
+    dump_core_load_snippets(core_sources_dir)
 
 
 if __name__ == "__main__":
