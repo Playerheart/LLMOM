@@ -130,6 +130,59 @@ final class AIChatModel: ObservableObject {
         turnsSinceLastHeavyContext = 0
     }
 
+    /// Железобетонное восстановление активного чата, если `self.chat_name` пустой или указывает на несуществующий конфиг.
+    private func resolveActiveChatNameIfEmpty() {
+        let normalizedCurrent = self.chat_name
+            .replacingOccurrences(of: ".json", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !normalizedCurrent.isEmpty && normalizedCurrent != "Not selected" {
+            self.chat_name = normalizedCurrent
+            if getChatInfo(normalizedCurrent) != nil {
+                return
+            }
+        }
+
+        // 1. Пробуем стандартный список чатов
+        if let chats = get_chats_list() {
+            for item in chats {
+                if let chatFile = item["chat"]?.replacingOccurrences(of: ".json", with: "").trimmingCharacters(in: .whitespacesAndNewlines),
+                   !chatFile.isEmpty,
+                   getChatInfo(chatFile) != nil {
+                    var normalizedSelection = item
+                    normalizedSelection["chat"] = chatFile
+                    self.reload_chat(normalizedSelection)
+                    return
+                }
+            }
+        }
+
+        // 2. Прямое сканирование Documents/chats/*.json (на случай если get_chats_list вернул пустоту)
+        if let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let chatsDir = docsDir.appendingPathComponent("chats")
+            if let files = try? FileManager.default.contentsOfDirectory(at: chatsDir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
+                let jsonFiles = files
+                    .filter { $0.pathExtension.lowercased() == "json" }
+                    .sorted {
+                        let d1 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        let d2 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        return d1 > d2
+                    }
+
+                for fileURL in jsonFiles {
+                    let baseName = fileURL.deletingPathExtension().lastPathComponent
+                    if let cfg = getChatInfo(baseName), (cfg["model"] as? String) != nil {
+                        self.chat_name = baseName
+                        self.Title = (cfg["title"] as? String) ?? baseName
+                        self.state_dump_path = get_state_path_by_chat_name(baseName) ?? ""
+                        ResetRAGUrl()
+                        return
+                    }
+                }
+            }
+        }
+    }
+
     public func refreshRAGDocumentsState() async {
         let previousSignature = ragDocuments.map { "\($0.fileName):\($0.isSelected):\($0.charCount)" }.joined(separator: "|")
         ResetRAGUrl()
@@ -286,21 +339,25 @@ final class AIChatModel: ObservableObject {
 
     public func reload_chat(_ chat_selection: Dictionary<String, String>) {
         self.stop_predict()
-        let nextChatName = chat_selection["chat"] ?? "Not selected"
+        let rawChatName = chat_selection["chat"] ?? "Not selected"
+        let nextChatName = rawChatName
+            .replacingOccurrences(of: ".json", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         if self.chat?.chatName != nextChatName {
             self.chat = nil
             self.invalidatePrefixCache()
         }
-        self.chat_name = nextChatName
+        self.chat_name = nextChatName.isEmpty ? "Not selected" : nextChatName
         self.Title = chat_selection["title"] ?? ""
         self.is_mmodal = chat_selection["mmodal"] == "1"
-        if let chatFile = chat_selection["chat"] {
-            replaceMessagesSafe(load_chat_history(chatFile + ".json") ?? [])
+        if !nextChatName.isEmpty && nextChatName != "Not selected" {
+            replaceMessagesSafe(load_chat_history(nextChatName + ".json") ?? [])
         } else {
             replaceMessagesSafe([])
         }
         ChatMemoryManager.shared.syncFromMessagesIfNeeded(chatName: self.chat_name, messages: self.messages)
-        self.state_dump_path = get_state_path_by_chat_name(chat_name) ?? ""
+        self.state_dump_path = get_state_path_by_chat_name(self.chat_name) ?? ""
         ResetRAGUrl()
         self.ragIndexLoaded = false
         self.AI_typing = -Int.random(in: 0..<100000)
@@ -413,12 +470,19 @@ final class AIChatModel: ObservableObject {
         attachment: String? = nil,
         attachment_type: String? = nil
     ) -> Bool? {
-        guard var chat_config = getChatInfo(chat_name),
-              chat_config["model_inference"] != nil,
-              let model = chat_config["model"] as? String else {
-            let errMsg = "Конфигурация чата или модель не заданы (\(chat_name))."
+        let cleanChatName = chat_name.replacingOccurrences(of: ".json", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanChatName.isEmpty,
+              var chat_config = getChatInfo(cleanChatName),
+              let model = chat_config["model"] as? String,
+              !model.isEmpty,
+              model != "Select model" else {
+            let errMsg = "Конфигурация чата или модель не заданы (\(cleanChatName))."
             self.recordDiagnosticError(errMsg, promptText: in_text)
             return nil
+        }
+
+        if chat_config["model_inference"] == nil {
+            chat_config["model_inference"] = "llama" as AnyObject
         }
 
         self.chat = nil
@@ -464,7 +528,7 @@ final class AIChatModel: ObservableObject {
         self.comparisonAlgorithm = getComparisonAlgorithmFromStr(chat_config["comparison_algorithm"] as? String ?? "")
         self.chunkMethod = getChunkMethodFromStr(chat_config["chunk_method"] as? String ?? "")
 
-        self.chat = AI(_modelPath: modelURL, _chatName: chat_name)
+        self.chat = AI(_modelPath: modelURL, _chatName: cleanChatName)
         guard let chat = self.chat else {
             let errMsg = "Не удалось создать экземпляр движка AI для модели \(self.model_name)."
             self.recordDiagnosticError(errMsg, promptText: in_text)
@@ -530,6 +594,7 @@ final class AIChatModel: ObservableObject {
     }
 
     public func save_chat_history_and_state() {
+        guard !self.chat_name.isEmpty, self.chat_name != "Not selected" else { return }
         save_chat_history(self.messages, self.chat_name + ".json")
         self.chat?.model?.save_state()
     }
@@ -871,6 +936,8 @@ final class AIChatModel: ObservableObject {
     ) async {
         let trimmedInput = in_text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty || attachment != nil else { return }
+
+        resolveActiveChatNameIfEmpty()
 
         if forcedModelSearchQuery == nil {
             if append_user_message {
