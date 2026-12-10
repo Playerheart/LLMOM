@@ -2,15 +2,6 @@ name: Build iOS App
 
 on:
   workflow_dispatch:
-    inputs:
-      update_llama:
-        description: 'Обновить llama.cpp до актуального master (сброс кэша xcframework)'
-        required: false
-        default: 'true'
-        type: choice
-        options:
-          - 'true'
-          - 'false'
 
 concurrency:
   group: build-ios-${{ github.ref }}
@@ -29,25 +20,11 @@ jobs:
         submodules: 'recursive'
         fetch-depth: 1
 
-    - name: Update llama.cpp submodule to latest master
-      env:
-        UPDATE_LLAMA: ${{ github.event.inputs.update_llama || 'true' }}
-      run: |
-        cd llmfarm_core.swift/llama.cpp
-        echo "=== Origin URL ==="
-        git remote -v
-        if [ "$UPDATE_LLAMA" = "true" ]; then
-          git fetch --depth=1 origin master
-          git checkout -B master origin/master
-          git submodule update --init --recursive --depth=1
-        fi
-        echo "=== llama.cpp версия: $(git rev-parse --short HEAD) ==="
-        cd ../..
-
     - name: Get llama.cpp commit hash
       id: llama_hash
       run: |
         cd llmfarm_core.swift/llama.cpp
+        echo "=== llama.cpp версия: $(git rev-parse --short HEAD) ==="
         echo "hash=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
 
     - name: Select Xcode
