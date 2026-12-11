@@ -1,7 +1,7 @@
 
 import SwiftUI
 import AppIntents
-import llmfarm_core_cpp
+import llmfarm_core
 
 
 
