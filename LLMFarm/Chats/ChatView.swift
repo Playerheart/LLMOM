@@ -141,6 +141,13 @@ struct ChatView: View {
         didAutoRenameCurrentChat = false
         autoScroll = true
         aiChatModel.reload_chat(selection)
+        await aiChatModel.refreshRAGDocumentsState()
+        let isRagSession = (selection["chat"] ?? "").hasPrefix("rag_")
+            || (selection["title"] ?? "").hasPrefix("RAG •")
+            || !aiChatModel.ragDocuments.isEmpty
+        if enableRAG != isRagSession {
+            enableRAG = isRagSession
+        }
         autoUpdateTitleIfNeeded(from: aiChatModel.messages)
     }
 
@@ -289,7 +296,7 @@ struct ChatView: View {
                             if aiChatModel.predicting || aiChatModel.model_loading {
                                 return
                             }
-                            if aiChatModel.messages.isEmpty && aiChatModel.Title.hasPrefix("RAG •") {
+                            if aiChatModel.messages.isEmpty && (nextChat.hasPrefix("rag_") || aiChatModel.Title.hasPrefix("RAG •")) {
                                 return
                             }
                         }
@@ -360,6 +367,7 @@ struct ChatView: View {
                     if let newModel = newChat["model"], !newModel.isEmpty {
                         modelName = newModel
                     }
+                    AfterChatEdit()
                 }
             )
             .environmentObject(aiChatModel)
