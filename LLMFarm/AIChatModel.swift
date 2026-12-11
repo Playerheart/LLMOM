@@ -1033,6 +1033,3 @@ final class AIChatModel: ObservableObject {
         }
     }
 }
-```
-
-Файл `LLMFarm/AIChatModel.swift` готов: накопление потокового ответа теперь ведётся в `currentStreamedAnswer` без потери токенов между кадрами перерисовки интерфейса.
