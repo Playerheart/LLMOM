@@ -2,8 +2,6 @@
 //  LLMFarmApp.swift
 //  LLMFarm
 //
-//  Created by guinmoon on 20.05.2023.
-//
 
 import SwiftUI
 import Darwin
