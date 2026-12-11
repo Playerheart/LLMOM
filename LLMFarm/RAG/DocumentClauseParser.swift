@@ -12,8 +12,8 @@ import NaturalLanguage
 
 public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
     public let id: UUID
-    public let chapter: String?          // Например: "Глава 4. Страховой случай" или "Приложение 2"
-    public let clauseNumber: String?     // Например: "4.2" или "1.15"
+    public let chapter: String?          // Например: "Глава 2. Предмет Договора" или "Приложение 2"
+    public let clauseNumber: String?     // Например: "2.1" или "4.2"
     public let title: String             // Краткий заголовок / начало пункта
     public let content: String           // Полный текст пункта вместе с подпунктами 1), 2)...
     public let pageNumber: Int
@@ -53,7 +53,7 @@ public enum DocumentClauseParser {
         options: []
     )
 
-    // Настоящие пункты вида "1.1.", "3.2.", "4.2.", "5.1.", "1.15."
+    // Настоящие пункты вида "1.1.", "2.1.", "4.2.", "5.1.", "1.15."
     // Исключает даты (18.09.2026), коды с тремя сегментами (E99.293.012) и десятичные числа
     private static let clauseMarkerRegex = try! NSRegularExpression(
         pattern: #"(?:^|(?<=\s|\n))(\d{1,2}\.\d{1,2})\.(?!\d)(?=\s+[А-ЯЁA-ZӘІҢҒҮҰҚӨҺ«\"\(])"#,
@@ -78,7 +78,6 @@ public enum DocumentClauseParser {
             let nsText = normalizedText as NSString
             let fullRange = NSRange(location: 0, length: nsText.length)
 
-            // Обновляем текущую главу/раздел, если они встречаются на странице
             let headerMatches = structuralHeaderRegex.matches(in: normalizedText, range: fullRange)
             var chapterRanges: [(range: NSRange, title: String)] = []
             for match in headerMatches {
@@ -89,7 +88,6 @@ public enum DocumentClauseParser {
                 }
             }
 
-            // Находим границы всех реальных пунктов X.Y. на странице
             let clauseMatches = clauseMarkerRegex.matches(in: normalizedText, range: fullRange)
 
             if clauseMatches.isEmpty {
@@ -102,7 +100,6 @@ public enum DocumentClauseParser {
                 continue
             }
 
-            // Текст до первого пункта X.Y. на странице (например, преамбула или заголовок главы)
             let firstClauseStart = clauseMatches[0].range.location
             if firstClauseStart > 20 {
                 let introText = nsText.substring(with: NSRange(location: 0, length: firstClauseStart))
@@ -117,7 +114,6 @@ public enum DocumentClauseParser {
                 }
             }
 
-            // Извлекаем каждый пункт X.Y. строго от его номера до начала следующего пункта X.Y.
             for (idx, match) in clauseMatches.enumerated() {
                 let numberRange = match.range(at: 1)
                 let clauseNum = nsText.substring(with: numberRange)
@@ -197,7 +193,6 @@ public enum DocumentClauseParser {
         }
     }
 
-    /// Безопасная разбивка по границам предложений/строк без разрыва слов и чисел
     private static func splitBySentenceBoundaries(
         text: String,
         pageNumber: Int,
@@ -216,7 +211,7 @@ public enum DocumentClauseParser {
         }
 
         if sentences.isEmpty {
-            let safeSnippet = truncateAtWordBoundary(text, maxChars: 650)
+            let safeSnippet = truncateAtWordBoundary(text, maxChars: 750)
             return [ParsedDocumentClause(
                 chapter: chapter,
                 clauseNumber: nil,
@@ -245,7 +240,7 @@ public enum DocumentClauseParser {
         }
 
         for sentence in sentences {
-            if currentLen + sentence.count > 650 && !buffer.isEmpty {
+            if currentLen + sentence.count > 750 && !buffer.isEmpty {
                 flush()
             }
             buffer.append(sentence)
