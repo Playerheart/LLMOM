@@ -601,7 +601,7 @@ final class AIChatModel: ObservableObject {
         self.agenticProbeBuffer = ""
         self.currentStreamedAnswer += flushed
         message.state = .predicting
-        message.text = self.currentStreamedAnswer
+        message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
         update_last_message(&message, force: true)
         VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
         return true
@@ -616,7 +616,7 @@ final class AIChatModel: ObservableObject {
         let check = check_stop_words(str, &candidateText)
         if !check {
             self.currentStreamedAnswer = candidateText
-            message.text = self.currentStreamedAnswer
+            message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
             update_last_message(&message, force: true)
             self.stop_predict()
             return false
@@ -640,14 +640,14 @@ final class AIChatModel: ObservableObject {
                 self.currentStreamedAnswer = afterClose
                 self.isThinking = false
                 message.state = .predicting
-                message.text = self.currentStreamedAnswer
+                message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
                 update_last_message(&message, force: true)
                 VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
                 return true
             }
 
             message.state = .predicting
-            message.text = self.currentStreamedAnswer
+            message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
             update_last_message(&message)
             VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
             return true
@@ -662,7 +662,7 @@ final class AIChatModel: ObservableObject {
             self.thinkBuffer = ""
             self.currentStreamedAnswer = after.trimmingCharacters(in: .whitespacesAndNewlines)
             message.state = .predicting
-            message.text = self.currentStreamedAnswer
+            message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
             update_last_message(&message, force: true)
             VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
             return true
@@ -685,13 +685,55 @@ final class AIChatModel: ObservableObject {
             self.thinkBuffer = ""
             self.currentStreamedAnswer += flushed
             message.state = .predicting
-            message.text = self.currentStreamedAnswer
+            message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
             update_last_message(&message, force: true)
             VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
             return true
         }
 
         return true
+    }
+
+    /// Преобразует незакрытые Markdown-конструкции (**bold**, *italic*, `code`, ```block```) во время потоковой генерации,
+    /// чтобы пользователь видел отформатированный текст «на ходу» без сырых символов `*` и `**`.
+    private func formatStreamingMarkdown(_ raw: String) -> String {
+        var text = raw
+
+        // 1. Незакрытый блок кода ```
+        let fenceCount = text.components(separatedBy: "```").count - 1
+        if fenceCount % 2 != 0 {
+            text += "\n```"
+            return text
+        }
+
+        // 2. Незакрытый инлайн-код `
+        let singleTicks = text.filter { $0 == "`" }.count - (fenceCount * 3)
+        if singleTicks % 2 != 0 {
+            text += "`"
+        }
+
+        // 3. Незакрытый жирный шрифт ** (игнорируем маркеры списков "* " в начале строк)
+        let boldMarkers = text.components(separatedBy: "**").count - 1
+        if boldMarkers % 2 != 0 {
+            if text.hasSuffix("*") && !text.hasSuffix("**") {
+                text += "*"
+            } else {
+                text += "**"
+            }
+        }
+
+        // 4. Незакрытый курсив * внутри последней строки
+        if let lastLine = text.components(separatedBy: "\n").last {
+            let trimmedLine = lastLine.trimmingCharacters(in: .whitespaces)
+            let lineWithoutBullet = trimmedLine.hasPrefix("* ") ? String(trimmedLine.dropFirst(2)) : trimmedLine
+            let withoutBold = lineWithoutBullet.replacingOccurrences(of: "**", with: "")
+            let singleStars = withoutBold.filter { $0 == "*" }.count
+            if singleStars % 2 != 0 {
+                text += "*"
+            }
+        }
+
+        return text
     }
 
     // MARK: - Динамический бюджет контекста (context - nPast)
@@ -819,8 +861,6 @@ final class AIChatModel: ObservableObject {
             self.model_loading = true
             self.AI_typing += 1
 
-            // Даём SwiftUI гарантированно отрисовать кадр с индикатором «Загрузка модели в память…»
-            // до начала инициализации Metal-шейдеров и чтения GGUF с диска.
             await Task.yield()
             try? await Task.sleep(nanoseconds: 35_000_000)
 
@@ -851,8 +891,6 @@ final class AIChatModel: ObservableObject {
 
         let normalizedCurrentQuery = in_text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !normalizedCurrentQuery.isEmpty && normalizedCurrentQuery == self.lastUserQueryNormalized && self.nPastBeforeLastTurn < chatModel.nPast {
-            // Если пользователь повторяет тот же вопрос (например, после включения/выключения Web или RAG),
-            // откатываем прошлый неудачный ход из KV-кэша, чтобы модель не копировала свой старый ответ.
             chatModel.rewindContext(toPos: self.nPastBeforeLastTurn)
         }
         self.lastUserQueryNormalized = normalizedCurrentQuery
@@ -1336,6 +1374,9 @@ final class AIChatModel: ObservableObject {
             [РЕЖИМ ПРОВЕРКИ ЗНАНИЙ И ВЕБ-ПОИСКА]
             Сначала опирайся на свои знания и приведённый контекст. Если для точного ответа тебе не хватает актуальных данных, событий, цен, дат или ты затрудняешься ответить достоверно — не выдумывай, а выведи в самом начале строго одну команду: [SEARCH: точный поисковый запрос]. Если знаний достаточно — отвечай сразу по существу.
             """)
+        }
+        if payloadParts.isEmpty {
+            return userQuery
         }
         payloadParts.append("Вопрос пользователя:\n\(userQuery)")
         return payloadParts.joined(separator: "\n\n")
