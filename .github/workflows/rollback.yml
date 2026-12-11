@@ -1,0 +1,16 @@
+name: Rollback to 708692c1ce212e9e103399322f203e9bbc57b4f8
+on:
+  workflow_dispatch:
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          git reset --hard 708692c1ce212e9e103399322f203e9bbc57b4f8
+          git push --force origin HEAD:${{ github.ref_name }}
