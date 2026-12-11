@@ -158,7 +158,9 @@ struct ChatListView: View {
             let updatedList = get_chats_list() ?? []
             self.chats_previews = updatedList
             if let matched = updatedList.first(where: { $0["chat"] == newChatName }) {
-                self.chat_selection = matched
+                if self.chat_selection?["chat"] != matched["chat"] {
+                    self.chat_selection = matched
+                }
                 if let matchedModel = matched["model"], !matchedModel.isEmpty {
                     self.model_name = matchedModel
                 }
