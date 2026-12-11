@@ -1,6 +1,8 @@
 import Foundation
 import llama
 
+public typealias ModelAndContextParams = ModelContextParams
+
 public struct ModelContextParams {
     public var model_inference: String = "llama"
     public var context: Int32 = 4096
