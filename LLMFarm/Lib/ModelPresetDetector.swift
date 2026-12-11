@@ -62,7 +62,6 @@ enum ModelPresetDetector {
             return false
         }
         defer { try? handle.close() }
-        // Читаем первые 64 КБ заголовка GGUF (метаданные без загрузки весов)
         if let headerData = try? handle.read(upToCount: 65536),
            let ascii = String(data: headerData, encoding: .isoLatin1)?.lowercased() {
             if ascii.contains("nextn_predict_layers") || ascii.contains("qwen3next") || ascii.contains("mtp.") {
@@ -79,7 +78,6 @@ enum ModelPresetDetector {
     }
 
     /// Автоматически определяет оптимальные параметры для выбранного файла модели.
-    /// Все технические параметры вычисляются без ручной настройки пользователя.
     static func detect(
         from fileName: String,
         filePath: String? = nil,
@@ -91,7 +89,6 @@ enum ModelPresetDetector {
         let isMTP = hasMTPSupport(fileName: fileName, filePath: filePath)
         let isSTEM = isSTEMReasoningModel(fileName: fileName)
 
-        // Специализированный профиль STEM / DeepThought (Temp 0.60 • Min-P 0.00 • <think> • draft-mtp)
         if isSTEM {
             let resolvedThinking = enableThinking ?? true
             return DetectedModelPreset(
