@@ -25,11 +25,29 @@ public final class LLaMa {
     public var context: OpaquePointer? = nil
     public var vocab: OpaquePointer? = nil
 
-    // Speculative decoding (Draft model)
+    // Speculative decoding (Draft model / MTP)
     public var draftModel: OpaquePointer? = nil
     public var draftContext: OpaquePointer? = nil
     public var draftVocab: OpaquePointer? = nil
     public var nPastDraft: Int32 = 0
+    public private(set) var hasNativeMTPLayers: Bool = false
+
+    public var isDraftMTPActive: Bool {
+        if draftContext != nil && contextParams.draft_n_max > 0 {
+            return true
+        }
+        return hasNativeMTPLayers && contextParams.use_mtp
+    }
+
+    public var speculativeModeDescription: String {
+        if draftContext != nil && contextParams.draft_n_max > 0 {
+            return "draft-model"
+        }
+        if hasNativeMTPLayers && contextParams.use_mtp {
+            return "native-mtp"
+        }
+        return "off"
+    }
 
     public var modelPath: String
     public var contextParams: ModelContextParams
@@ -85,6 +103,7 @@ public final class LLaMa {
         }
         draftVocab = nil
         nPastDraft = 0
+        hasNativeMTPLayers = false
 
         if let ctx = context {
             llama_free(ctx)
@@ -133,6 +152,31 @@ public final class LLaMa {
             return LLAMA_LOAD_MODE_NONE
         }
         #endif
+    }
+
+    private func detectNativeMTPInLoadedModel(_ mdl: OpaquePointer) -> Bool {
+        let lowerPath = modelPath.lowercased()
+        if lowerPath.contains("-mtp") || lowerPath.contains("_mtp") || lowerPath.contains(".mtp") {
+            return true
+        }
+        let metaCount = llama_model_meta_count(mdl)
+        var keyBuf = [CChar](repeating: 0, count: 256)
+        var valBuf = [CChar](repeating: 0, count: 256)
+        for i in 0..<metaCount {
+            if llama_model_meta_key_by_index(mdl, i, &keyBuf, keyBuf.count) > 0 {
+                let key = String(cString: keyBuf).lowercased()
+                if key.contains("nextn_predict_layers") || key.contains("mtp") {
+                    if llama_model_meta_val_str_by_index(mdl, i, &valBuf, valBuf.count) > 0 {
+                        let val = String(cString: valBuf).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let layers = Int(val), layers > 0 {
+                            return true
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func resolveDraftModelFullPath() -> String? {
@@ -214,6 +258,7 @@ public final class LLaMa {
         }
         self.model = loadedModel
         self.vocab = llama_model_get_vocab(loadedModel)
+        self.hasNativeMTPLayers = detectNativeMTPInLoadedModel(loadedModel)
 
         var cparams = llama_context_default_params()
         let threads = optimalThreadCount()
@@ -420,7 +465,7 @@ public final class LLaMa {
                     return UnsafePointer(dup)
                 }
 
-                if let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
+                if nPast == 0, let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
                     cMessages.append(llama_chat_message(
                         role: makeCString("system"),
                         content: makeCString(sys)
@@ -562,10 +607,11 @@ public final class LLaMa {
     private func shiftContextIfNeeded(incomingTokensCount: Int32) {
         guard let ctx = context else { return }
         let nCtx = Int32(llama_n_ctx(ctx))
-        let safetyMargin: Int32 = 256
+        let safetyMargin: Int32 = 384
 
         if nPast + incomingTokensCount + safetyMargin >= nCtx {
-            let keepPrefix: Int32 = min(128, nPast / 4)
+            // Attention Sink + Sliding Window: сохраняем начальный префикс и свежий хвост диалога
+            let keepPrefix: Int32 = min(256, nPast / 4)
             let discardCount = max(incomingTokensCount + safetyMargin, (nPast - keepPrefix) / 2)
             let mem = llama_get_memory(ctx)
 
@@ -586,6 +632,20 @@ public final class LLaMa {
                 llama_memory_clear(dMem, true)
                 nPastDraft = 0
             }
+        }
+    }
+
+    private func decodeSingleTokenIntoCache(ctx: OpaquePointer, token: llama_token, pos: inout Int32, batch: inout llama_batch) {
+        let nCtx = Int32(llama_n_ctx(ctx))
+        guard pos < nCtx - 2 else { return }
+        batch.n_tokens = 1
+        batch.token[0] = token
+        batch.pos[0] = pos
+        batch.n_seq_id[0] = 1
+        batch.seq_id[0]![0] = 0
+        batch.logits[0] = 0
+        if llama_decode(ctx, batch) == 0 {
+            pos += 1
         }
     }
 
@@ -739,7 +799,12 @@ public final class LLaMa {
             let newTokenId = llama_sampler_sample(sampler, ctx, -1)
             llama_sampler_accept(sampler, newTokenId)
 
-            if llama_vocab_is_eog(vocab, newTokenId) { break }
+            if llama_vocab_is_eog(vocab, newTokenId) {
+                // Обязательно фиксируем закрывающий токен реплики (например, <|im_end|>) в KV-кэше,
+                // чтобы на следующем ходу реплики пользователя и ассистента не склеивались.
+                decodeSingleTokenIntoCache(ctx: ctx, token: newTokenId, pos: &nPast, batch: &batch)
+                break
+            }
 
             if !skipTokens.contains(newTokenId) {
                 let piece = tokenToString(newTokenId)
@@ -790,6 +855,7 @@ public final class LLaMa {
 
         func emitAcceptedToken(_ token: llama_token) -> Bool {
             if llama_vocab_is_eog(vocab, token) {
+                decodeSingleTokenIntoCache(ctx: ctx, token: token, pos: &nPast, batch: &batch)
                 return false
             }
             if !skipTokens.contains(token) {
@@ -888,8 +954,9 @@ public final class LLaMa {
             }
             nPast = validTargetPast
 
-            // Синхронизируем KV-кэш draft-модели: откатываем непринятые хвосты
-            let targetDraftPast = nPast - 1
+            // Синхронизируем KV-кэш draft-модели без сдвига позиций:
+            // dCtx обработала prompt (P) + lastTargetToken (1) + draftTokens (K), из которых валидны P + 1 + nAccepted
+            let targetDraftPast = baseTargetPos + Int32(nAccepted + 1)
             if targetDraftPast < nPastDraft {
                 let dMem = llama_get_memory(dCtx)
                 _ = llama_memory_seq_rm(dMem, 0, targetDraftPast, nPastDraft)
@@ -898,7 +965,6 @@ public final class LLaMa {
 
             if hitEog || shouldExit() { break }
 
-            // Если все черновые токены совпали, nextToken уже был сэмплирован на последнем шаге (i == draftTokens.count)
             lastTargetToken = nextToken
         }
 
