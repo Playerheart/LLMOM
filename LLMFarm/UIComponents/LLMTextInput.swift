@@ -67,6 +67,7 @@ public struct LLMTextInput: View {
     @Binding private var autoScroll: Bool
     @Binding private var enableRAG: Bool
     @Binding private var enableWebSearch: Bool
+    private var onActivateRAGNewChat: ((Dictionary<String, String>) -> Void)?
 
     @State private var isAttachmentPopoverPresented: Bool = false
     @State private var isImportingRagDoc: Bool = false
@@ -74,6 +75,7 @@ public struct LLMTextInput: View {
     @State private var isRagPanelExpanded: Bool = false
     @State private var isRagInfoPopoverPresented: Bool = false
     @State private var confirmingDeleteFileName: String? = nil
+    @State private var isCreatingRagChat: Bool = false
 
     private let targetDocExts = [".pdf", ".txt", ".md", ".log", ".csv", ".json", ".swift", ".py", ".yml", ".yaml"]
 
@@ -97,6 +99,23 @@ public struct LLMTextInput: View {
                 confirmingDeleteFileName = nil
             }
         }
+    }
+
+    private func openNewRagChatWithActiveModel() {
+        guard !isCreatingRagChat else { return }
+        if aiChatModel.Title.hasPrefix("RAG •") && aiChatModel.messages.isEmpty {
+            refreshRagFilesList()
+            return
+        }
+        isCreatingRagChat = true
+        if let newChatSelection = aiChatModel.createNewChatSession(
+            titlePrefix: "RAG",
+            icon: "doc.text.magnifyingglass"
+        ) {
+            onActivateRAGNewChat?(newChatSelection)
+        }
+        refreshRagFilesList()
+        isCreatingRagChat = false
     }
 
     private func deleteRagFile(named fileName: String) {
@@ -129,7 +148,7 @@ public struct LLMTextInput: View {
             let docsRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name) + "/docs"
             aiChatModel.ResetRAGUrl()
             let info = getChatInfo(aiChatModel.chat_name)
-            let cSize = max(info?["chunk_size"] as? Int ?? 850, 850)
+            let cSize = max(info?["chunk_size"] as? Int ?? 900, 900)
             let cOverlap = max(info?["chunk_overlap"] as? Int ?? 160, 160)
             let embModel = getCurrentModelFromStr(info?["current_model"] as? String ?? "")
             let metric = getComparisonAlgorithmFromStr(info?["comparison_algorithm"] as? String ?? "")
@@ -228,7 +247,7 @@ public struct LLMTextInput: View {
         .presentationCompactAdaptation(.popover)
     }
 
-    // MARK: - Кнопка «+ Добавить файл» (единая позиция в закрытом виде и на 3-й строке в раскрытом)
+    // MARK: - Кнопка «+ Добавить файл»
 
     private var addRagFileCapsuleButton: some View {
         Button {
@@ -254,7 +273,7 @@ public struct LLMTextInput: View {
         .disabled(isIndexingRagDoc || !canAddMoreRagFiles)
     }
 
-    // MARK: - Строка управления конкретным RAG-файлом (круглый чекбокс + имя + Удалить / Да / Нет)
+    // MARK: - Строка управления конкретным RAG-файлом
 
     @ViewBuilder
     private func ragExpandedFileRow(for doc: RAGDocumentRecord) -> some View {
@@ -281,7 +300,6 @@ public struct LLMTextInput: View {
 
             Spacer(minLength: 6)
 
-            // Кнопка удаления сохраняет фиксированную ширину ~114pt, чтобы при разделении на Да / Нет ничего не скакало
             ZStack {
                 if isConfirming {
                     HStack(spacing: 4) {
@@ -366,12 +384,9 @@ public struct LLMTextInput: View {
 
                 if enableRAG {
                     if isRagPanelExpanded && !ragDocs.isEmpty {
-                        // Раскрытое состояние: ровно 3 строки по высоте, плавно разворачивается вверх
                         VStack(alignment: .leading, spacing: 6) {
-                            // Строка 1: первый файл
                             ragExpandedFileRow(for: ragDocs[0])
 
-                            // Строка 2: второй файл или пустой слот
                             if ragDocs.count > 1 {
                                 ragExpandedFileRow(for: ragDocs[1])
                             } else {
@@ -389,7 +404,6 @@ public struct LLMTextInput: View {
                                 .frame(height: 26)
                             }
 
-                            // Строка 3: сворачивание слева и кнопка «Добавить файл» на своей прежней позиции справа
                             HStack(spacing: 8) {
                                 Button {
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -414,7 +428,6 @@ public struct LLMTextInput: View {
                             .frame(height: 26)
                         }
                     } else {
-                        // Закрытое состояние: 1 строка с кнопкой «ⓘ» перед иконкой файла
                         HStack(spacing: 7) {
                             Button {
                                 isRagInfoPopoverPresented = true
@@ -621,7 +634,8 @@ public struct LLMTextInput: View {
         .messageInputViewHeight(messageViewHeight)
         .onChange(of: enableRAG) { isEnabled in
             if isEnabled {
-                refreshRagFilesList()
+                isAttachmentPopoverPresented = false
+                openNewRagChatWithActiveModel()
             } else {
                 isRagPanelExpanded = false
                 confirmingDeleteFileName = nil
@@ -770,7 +784,8 @@ public struct LLMTextInput: View {
         focusedField: FocusState<Field?>.Binding,
         auto_scroll: Binding<Bool>,
         enableRAG: Binding<Bool>,
-        enableWebSearch: Binding<Bool> = .constant(false)
+        enableWebSearch: Binding<Bool> = .constant(false),
+        onActivateRAGNewChat: ((Dictionary<String, String>) -> Void)? = nil
     ) {
         self.messagePlaceholder = messagePlaceholder ?? NSLocalizedString(
             "chat.input.defaultPlaceholder",
@@ -778,9 +793,10 @@ public struct LLMTextInput: View {
         )
         self.showAttachmentBtn = show_attachment_btn
         self.focusedField = focusedField
-        self._autoScroll = auto_scroll
+        self._auto_scroll = auto_scroll
         self._enableRAG = enableRAG
         self._enableWebSearch = enableWebSearch
+        self.onActivateRAGNewChat = onActivateRAGNewChat
     }
 
     private func sendMessageButtonPressed(img_path: String?) {
