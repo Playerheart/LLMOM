@@ -8,3 +8,6 @@
 	path = similarity-search-kit
 	url = https://github.com/guinmoon/similarity-search-kit
 	branch = dev
+[submodule "llmfarm_core.swift/llama.cpp"]
+	path = llmfarm_core.swift/llama.cpp
+	url = https://github.com/ggml-org/llama.cpp.git
