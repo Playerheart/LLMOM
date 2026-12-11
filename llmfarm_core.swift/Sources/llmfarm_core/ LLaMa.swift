@@ -95,11 +95,19 @@ public final class LLaMa {
 
         var mparams = llama_model_default_params()
         mparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
-        mparams.use_mmap = contextParams.mmap
+
         #if os(iOS)
-        mparams.use_mlock = false
+        mparams.load_mode = contextParams.mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE
         #else
-        mparams.use_mlock = contextParams.mlock
+        if contextParams.mmap && contextParams.mlock {
+            mparams.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK
+        } else if contextParams.mlock {
+            mparams.load_mode = LLAMA_LOAD_MODE_MLOCK
+        } else if contextParams.mmap {
+            mparams.load_mode = LLAMA_LOAD_MODE_MMAP
+        } else {
+            mparams.load_mode = LLAMA_LOAD_MODE_NONE
+        }
         #endif
 
         var progressBoxPtr: UnsafeMutableRawPointer? = nil
@@ -221,7 +229,7 @@ public final class LLaMa {
 
     public func parse_skip_tokens() {
         skipTokens.removeAll()
-        guard let vocab = vocab else { return }
+        guard vocab != nil else { return }
 
         var rawItems = contextParams.skip_tokens
         if !contextParams.skip_tokens_str.isEmpty {
@@ -404,10 +412,13 @@ public final class LLaMa {
             }
         }
 
-        if sampleParams.repeat_penalty != 1.0 || sampleParams.frequency_penalty != 0.0 || sampleParams.presence_penalty != 0.0 {
+        if let v = vocab,
+           (sampleParams.repeat_penalty != 1.0 || sampleParams.frequency_penalty != 0.0 || sampleParams.presence_penalty != 0.0) {
+            let nVocab = llama_vocab_n_tokens(v)
             llama_sampler_chain_add(
                 chain,
                 llama_sampler_init_penalties(
+                    nVocab,
                     sampleParams.repeat_last_n,
                     sampleParams.repeat_penalty,
                     sampleParams.frequency_penalty,
