@@ -59,6 +59,25 @@ struct MessageView: View {
             }
         }
 
+        /// Лёгкий рендеринг inline-форматирования (**жирный**, *курсив*, `код`) во время стриминга
+        /// без тяжёлой перестройки блочного дерева MarkdownUI и без «прыжков» высоты.
+        private func streamingFormattedText(_ raw: String) -> Text {
+            guard chatStyle != "None" else {
+                return Text(verbatim: raw)
+            }
+            let normalized = raw
+                .replacingOccurrences(of: "(?m)^\\s*[-*]\\s+", with: "• ", options: .regularExpression)
+                .replacingOccurrences(of: "(?m)^#{1,6}\\s+(.+)$", with: "**$1**", options: .regularExpression)
+
+            let options = AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+            if let attr = try? AttributedString(markdown: normalized, options: options) {
+                return Text(attr)
+            }
+            return Text(verbatim: raw)
+        }
+
         var body: some View {
             switch message.state {
             case .none:
@@ -116,9 +135,7 @@ struct MessageView: View {
             case .predicting:
                 VStack(alignment: .leading, spacing: 6) {
                     if !message.text.isEmpty {
-                        // Во время стриминга используем стабильный нативный Text без пересборки MarkdownUI-дерева,
-                        // чтобы исключить дрожание строк от незакрытых тегов (** или списков).
-                        Text(verbatim: message.text)
+                        streamingFormattedText(message.text)
                             .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
