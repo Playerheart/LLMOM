@@ -16,7 +16,7 @@ import SimilaritySearchKitMiniLMMultiQA
 /// Максимальное количество RAG-документов в одном чате (1 документ для анализа или 2 для сравнения).
 public let maxRagFilesPerChat: Int = 2
 
-private var defaultSmartChunkSize: Int = 850
+private var defaultSmartChunkSize: Int = 900
 private var defaultSmartChunkOverlap: Int = 160
 private var scannedTargetURL: URL?
 private var folderContents: [DiskItem]?
@@ -118,6 +118,7 @@ public func syncRAGManifestWithDocs(
     ragURL: URL,
     semanticMap: SemanticContextMapManager? = nil
 ) async -> [RAGDocumentRecord] {
+    semanticMap?.bindStorageDirectory(ragURL)
     var manifest = loadRAGManifest(ragURL: ragURL)
     let targetExts = [".pdf", ".txt", ".md", ".log", ".csv", ".json", ".swift", ".py", ".yml", ".yaml"]
     let diskList = getFileListByExts(dir: docsRelDir, exts: targetExts) ?? []
@@ -156,7 +157,6 @@ public func syncRAGManifestWithDocs(
         saveRAGManifest(manifest, ragURL: ragURL)
     }
 
-    // Синхронизируем карту документа из сохранённого манифеста, если она ещё не заполнена
     if let semanticMap {
         for doc in manifest.documents {
             let alreadyIndexed = semanticMap.roots.contains { $0.isDocument && $0.entityName == doc.fileName }
@@ -179,7 +179,7 @@ public func syncRAGManifestWithDocs(
 }
 
 /// Гарантирует, что все документы из манифеста действительно присутствуют в `similarityIndex`.
-public func ensureDocumentsIndexed(ragURL: URL, chunkSize: Int = 850, chunkOverlap: Int = 160) async {
+public func ensureDocumentsIndexed(ragURL: URL, chunkSize: Int = 900, chunkOverlap: Int = 160) async {
     let manifest = loadRAGManifest(ragURL: ragURL)
     guard !manifest.documents.isEmpty else { return }
 
@@ -401,7 +401,6 @@ private func isSectionHeaderLine(_ line: String) -> Bool {
     return false
 }
 
-/// Использует DocumentClauseParser для точного выделения глав и пунктов X.Y. без разрыва слов и чисел
 private func extractClauses(from pages: [ParsedPageContent]) -> (entries: [RAGClauseEntry], parsed: [ParsedDocumentClause]) {
     let pageTuples = pages.map { (pageNumber: $0.pageNumber, text: $0.cleanedText) }
     let parsedClauses = DocumentClauseParser.parseClauses(from: pageTuples)
@@ -460,9 +459,9 @@ private func generateDocumentPassport(
     if let firstPage = pages.first {
         let headerSnippet = firstPage.cleanedText
             .components(separatedBy: .newlines)
-            .prefix(6)
+            .prefix(8)
             .joined(separator: " ")
-        lines.append("• Вводная часть: \(DocumentClauseParser.truncateAtWordBoundary(headerSnippet, maxChars: 300))")
+        lines.append("• Вводная часть: \(DocumentClauseParser.truncateAtWordBoundary(headerSnippet, maxChars: 340))")
     }
 
     let numbersSummary = extractKeyEntitiesSummary(from: fullText)
@@ -470,7 +469,6 @@ private func generateDocumentPassport(
         lines.append("• Реквизиты, суммы и даты: \(numbersSummary)")
     }
 
-    // Карта разделов и основных пунктов документа
     var structureMap: [String] = []
     var seenChapters = Set<String>()
     for clause in clauses {
@@ -488,7 +486,7 @@ private func generateDocumentPassport(
     }
 
     let rawPassport = lines.joined(separator: "\n")
-    return DocumentClauseParser.truncateAtWordBoundary(rawPassport, maxChars: 1350)
+    return DocumentClauseParser.truncateAtWordBoundary(rawPassport, maxChars: 1400)
 }
 
 private func extractKeyEntitiesSummary(from text: String) -> String {
@@ -603,7 +601,6 @@ private func buildSmartChunksForDocument(record: RAGDocumentRecord, chunkSize: I
     for clause in record.clauses {
         let clauseTag = clause.clauseId != "Преамбула" ? clause.clauseId : nil
 
-        // Если один пункт длиннее целевого размера — аккуратно делим его по предложениям, не разрывая слова
         if clause.text.count > targetSize {
             commitBuffer()
             let subParts = splitOversizedClauseSafely(clause.text, maxChars: targetSize)
@@ -761,10 +758,20 @@ public func addFileToIndex(fileURL: URL?, ragURL: URL?,
     saveIndex(url: ragURL, name: "RAG_index")
 }
 
-// MARK: - Гибридный поиск (Русские леммы NLTagger + Точные слова/цифры + Векторы + Карта страниц)
+// MARK: - Гибридный поиск + приоритет ключевых разделов/предмета договора
 
 public func searchIndexWithQuery(query: String, top: Int) async -> [SimilarityIndex.SearchResult]? {
     return await similarityIndex?.search(query, top: top, metric: distanceMetric)
+}
+
+private func isSubjectOrOverviewQuery(_ query: String) -> Bool {
+    let lower = query.lowercased()
+    let markers = [
+        "о чём договор", "о чем договор", "предмет договора", "предмет соглашения",
+        "суть договора", "о чём документ", "о чем документ", "в чём суть", "в чем суть",
+        "кто стороны", "стороны договора", "страхователь", "страховщик", "основные условия"
+    ]
+    return markers.contains { lower.contains($0) }
 }
 
 public func hybridSearchDocuments(
@@ -799,11 +806,14 @@ public func hybridSearchDocuments(
     let queryLemmas = extractRussianLemmas(from: query)
     let queryNumbers = extractExactNumbers(from: query)
     let preferredPageDigits = preferredPageHint?.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+    let isOverview = isSubjectOrOverviewQuery(query)
 
     var scoredHits: [RAGHybridSearchHit] = []
     for item in candidateItems {
         let docLemmas = extractRussianLemmas(from: item.text)
         let docNumbers = extractExactNumbers(from: item.text)
+        let lowerText = item.text.lowercased()
+        let sectionLower = (item.metadata["section"] ?? "").lowercased()
 
         var lemmaScore: Float = 0
         if !queryLemmas.isEmpty {
@@ -822,8 +832,17 @@ public func hybridSearchDocuments(
             mapPageBonus = 0.22
         }
 
+        var overviewBonus: Float = 0
+        if isOverview {
+            if sectionLower.contains("предмет") || lowerText.contains("глава 2. предмет договора") || lowerText.contains("2.1.") {
+                overviewBonus = 0.45
+            } else if item.metadata["page"] == "1" || item.metadata["page"] == "2" || item.metadata["page"] == "3" {
+                overviewBonus = 0.15
+            }
+        }
+
         let vecScore = vectorScoresById[item.id] ?? 0
-        let totalScore = (lemmaScore * 0.50) + (vecScore * 0.30) + exactNumberBonus + mapPageBonus
+        let totalScore = (lemmaScore * 0.48) + (vecScore * 0.30) + exactNumberBonus + mapPageBonus + overviewBonus
 
         scoredHits.append(RAGHybridSearchHit(
             text: item.text,
@@ -835,24 +854,25 @@ public func hybridSearchDocuments(
     }
 
     let sorted = scoredHits.sorted { $0.score > $1.score }
+    let targetLimit = max(top, 4)
 
     if activeFileNames.count >= 2 {
         var balanced: [RAGHybridSearchHit] = []
-        let perDocQuota = max(2, top / activeFileNames.count)
+        let perDocQuota = max(2, targetLimit / activeFileNames.count)
         for fileName in activeFileNames.sorted() {
             let docHits = sorted.filter { $0.source == fileName }.prefix(perDocQuota)
             balanced.append(contentsOf: docHits)
         }
         let usedTexts = Set(balanced.map { $0.text })
-        for hit in sorted where balanced.count < max(top, 6) {
+        for hit in sorted where balanced.count < targetLimit {
             if !usedTexts.contains(hit.text) {
                 balanced.append(hit)
             }
         }
-        return balanced
+        return Array(balanced.prefix(targetLimit))
     }
 
-    return Array(sorted.prefix(max(top, 6)))
+    return Array(sorted.prefix(targetLimit))
 }
 
 private func extractRussianLemmas(from text: String) -> Set<String> {
