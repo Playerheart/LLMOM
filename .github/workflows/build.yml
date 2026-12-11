@@ -3,9 +3,6 @@ name: Build iOS App
 on:
   workflow_dispatch:
 
-env:
-  LLAMA_CPP_TAG: "v1.1.1"
-
 concurrency:
   group: build-ios-${{ github.ref }}
   cancel-in-progress: true
@@ -23,19 +20,32 @@ jobs:
         submodules: 'recursive'
         fetch-depth: 0
 
-    - name: Checkout llama.cpp release tag (${{ env.LLAMA_CPP_TAG }})
+    - name: Resolve latest llama.cpp release tag
+      id: llama-rel
       run: |
+        LATEST_TAG=$(curl -sL -H "Accept: application/vnd.github+json" \
+          "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
+          | python3 -c "import sys, json; print(json.load(sys.stdin).get('tag_name', ''))")
+        if [ -z "$LATEST_TAG" ]; then
+          LATEST_TAG="v1.1.1"
+        fi
+        echo "=== Последний официальный релиз llama.cpp: $LATEST_TAG ==="
+        echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
+
+    - name: Checkout llama.cpp release (${{ steps.llama-rel.outputs.tag }})
+      run: |
+        TAG="${{ steps.llama-rel.outputs.tag }}"
         if [ ! -d "llmfarm_core.swift/llama.cpp/.git" ] && [ ! -f "llmfarm_core.swift/llama.cpp/.git" ]; then
-          git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp.git llmfarm_core.swift/llama.cpp
+          git clone --depth 1 --branch "${TAG}" https://github.com/ggml-org/llama.cpp.git llmfarm_core.swift/llama.cpp
         else
           cd llmfarm_core.swift/llama.cpp
-          git fetch --depth 1 origin tag "${LLAMA_CPP_TAG}"
-          git checkout "${LLAMA_CPP_TAG}"
+          git fetch --depth 1 origin tag "${TAG}"
+          git checkout "${TAG}"
           git submodule update --init --recursive
           cd ../..
         fi
         cd llmfarm_core.swift/llama.cpp
-        echo "=== llama.cpp зафиксирован на релизе: ${LLAMA_CPP_TAG} ($(git rev-parse --short HEAD)) ==="
+        echo "=== llama.cpp зафиксирован на релизе: ${TAG} ($(git rev-parse --short HEAD)) ==="
         cd ../..
 
     - name: Select Xcode
@@ -76,7 +86,7 @@ jobs:
       uses: actions/cache@v4
       with:
         path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
-        key: llama-xcframework-release-${{ env.LLAMA_CPP_TAG }}
+        key: llama-xcframework-release-${{ steps.llama-rel.outputs.tag }}
 
     - name: Build llama.xcframework
       if: steps.cache-llama.outputs.cache-hit != 'true'
@@ -108,17 +118,17 @@ jobs:
           ~/Library/org.swift.swiftpm
           .build
           build/SourcePackages
-        key: spm-release-${{ env.LLAMA_CPP_TAG }}-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
+        key: spm-release-${{ steps.llama-rel.outputs.tag }}-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
         restore-keys: |
-          spm-release-${{ env.LLAMA_CPP_TAG }}-
+          spm-release-${{ steps.llama-rel.outputs.tag }}-
 
     - name: Cache Xcode DerivedData
       uses: actions/cache@v4
       with:
         path: build
-        key: derived-release-${{ env.LLAMA_CPP_TAG }}-${{ hashFiles('LLMFarm/**/*.swift', 'llmfarm_core.swift/Sources/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
+        key: derived-release-${{ steps.llama-rel.outputs.tag }}-${{ hashFiles('LLMFarm/**/*.swift', 'llmfarm_core.swift/Sources/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
         restore-keys: |
-          derived-release-${{ env.LLAMA_CPP_TAG }}-
+          derived-release-${{ steps.llama-rel.outputs.tag }}-
 
     - name: Build the app (Unsigned)
       run: |
@@ -247,7 +257,7 @@ jobs:
       with:
         tag_name: build-${{ steps.date.outputs.date }}
         name: 'LLMFarm playerheart 2.39.106 build ${{ steps.date.outputs.date }}'
-        body: 'LLMFarm playerheart 2.39.106 build ${{ steps.date.outputs.date }} (llama.cpp ${{ env.LLAMA_CPP_TAG }})'
+        body: 'LLMFarm playerheart 2.39.106 build ${{ steps.date.outputs.date }} (llama.cpp ${{ steps.llama-rel.outputs.tag }})'
         files: LLMFarm.ipa
         draft: false
         prerelease: false
