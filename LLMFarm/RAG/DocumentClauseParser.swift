@@ -1,4 +1,14 @@
+//
+//  DocumentClauseParser.swift
+//  LLMFarm
+//
+//  Точный структурный парсер глав, разделов и нумерованных пунктов (X.Y.) документов
+//  с сохранением вложенных подпунктов (1), 2)...) внутри родительского пункта
+//  и безопасной нарезкой строго по границам предложений и слов.
+//
+
 import Foundation
+import NaturalLanguage
 
 public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
     public let id: UUID
@@ -13,7 +23,46 @@ public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
         var parts: [String] = []
         if let chapter, !chapter.isEmpty { parts.append(chapter) }
         if let clauseNumber, !clauseNumber.isEmpty { parts.append("п. \(clauseNumber)") }
-        parts.append("Стр. \(pageNumber)") return parts.joined(separator: " • ") }      public init( chapter: String?, clauseNumber: String?, title: String, content: String, pageNumber: Int, subItems: [String] = [] ) { self.id = UUID() self.chapter = chapter self.clauseNumber = clauseNumber self.title = title self.content = content self.pageNumber = pageNumber self.subItems = subItems } }  public enum DocumentClauseParser {      // Заголовки глав, разделов, статей, приложений (RU + KZ) private static let structuralHeaderRegex = try! NSRegularExpression( pattern: #"(?im)(?:^\vert{}(?<=\s\vert{}\n))((?:Глава\vert{}Раздел\vert{}Статья\vert{}Приложение\vert{}Бөлім\vert{}Тарау\vert{}Қосымша)\s+\d+[^\n.;]{0,90})"#, options: [] )      // Настоящие пункты вида "1.1.", "3.2.", "4.2.", "5.1.", "1.15." (не даты и не коды с 3+ точками) private static let clauseMarkerRegex = try! NSRegularExpression( pattern: #"(?:^\vert{}(?<=\s\vert{}\n))(\d{1,2}\.\d{1,2})\.(?!\d)(?=\s+[А-ЯЁA-ZӘІҢҒҮҰҚӨҺ«\"\(])"#, options: [] )      // Вложенные подпункты вида "1) ...", "2) ..." внутри пункта private static let subItemRegex = try! NSRegularExpression( pattern: #"(?:^\vert{}(?<=\s\vert{};\vert{}:))(\d{1,2}\))\s+([^;]+?)(?=(?:\s+\d{1,2}\)\s+)|$)"#,
+        parts.append("Стр. \(pageNumber)")
+        return parts.joined(separator: " • ")
+    }
+
+    public init(
+        chapter: String?,
+        clauseNumber: String?,
+        title: String,
+        content: String,
+        pageNumber: Int,
+        subItems: [String] = []
+    ) {
+        self.id = UUID()
+        self.chapter = chapter
+        self.clauseNumber = clauseNumber
+        self.title = title
+        self.content = content
+        self.pageNumber = pageNumber
+        self.subItems = subItems
+    }
+}
+
+public enum DocumentClauseParser {
+
+    // Заголовки глав, разделов, статей, приложений (RU + KZ + EN)
+    private static let structuralHeaderRegex = try! NSRegularExpression(
+        pattern: #"(?im)(?:^|(?<=\s|\n))((?:Глава|Раздел|Статья|Приложение|Бөлім|Тарау|Қосымша|Chapter|Section|Appendix)\s+[0-9№IVX]+[^\n.;]{0,90})"#,
+        options: []
+    )
+
+    // Настоящие пункты вида "1.1.", "3.2.", "4.2.", "5.1.", "1.15."
+    // Исключает даты (18.09.2026), коды с тремя сегментами (E99.293.012) и десятичные числа
+    private static let clauseMarkerRegex = try! NSRegularExpression(
+        pattern: #"(?:^|(?<=\s|\n))(\d{1,2}\.\d{1,2})\.(?!\d)(?=\s+[А-ЯЁA-ZӘІҢҒҮҰҚӨҺ«\"\(])"#,
+        options: []
+    )
+
+    // Вложенные подпункты вида "1) ...", "2) ..." внутри пункта
+    private static let subItemRegex = try! NSRegularExpression(
+        pattern: #"(?:^|(?<=\s|;|:))(\d{1,2}\))\s+([^;]+?)(?=(?:\s+\d{1,2}\)\s+)|$)"#,
         options: []
     )
 
@@ -40,11 +89,10 @@ public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
                 }
             }
 
-            // Находим границы всех пунктов X.Y. на странице
+            // Находим границы всех реальных пунктов X.Y. на странице
             let clauseMatches = clauseMarkerRegex.matches(in: normalizedText, range: fullRange)
 
             if clauseMatches.isEmpty {
-                // Если на странице нет нумерованных пунктов X.Y., режем по предложениям/строкам без разрыва слов
                 let fallbackClauses = splitBySentenceBoundaries(
                     text: normalizedText,
                     pageNumber: page.pageNumber,
@@ -54,7 +102,7 @@ public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
                 continue
             }
 
-            // Текст до первого пункта X.Y. на странице (например, вводная часть или заголовок главы)
+            // Текст до первого пункта X.Y. на странице (например, преамбула или заголовок главы)
             let firstClauseStart = clauseMatches[0].range.location
             if firstClauseStart > 20 {
                 let introText = nsText.substring(with: NSRange(location: 0, length: firstClauseStart))
@@ -87,10 +135,7 @@ public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !rawClause.isEmpty else { continue }
 
-                // Определяем главу, к которой относится этот пункт
                 let currentChapterForClause = chapterRanges.last(where: { $0.range.location <= startLoc })?.title ?? activeChapter
-
-                // Извлекаем вложенные подпункты 1), 2)... (оставляя их внутри родительского пункта)
                 let subItems = extractSubItems(from: rawClause)
                 let title = makeClauseTitle(from: rawClause, clauseNumber: clauseNum)
 
@@ -131,11 +176,10 @@ public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
             .replacingOccurrences(of: #"^\s*\d{1,2}\.\d{1,2}\.\s*"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Берём первое предложение или первые ~80 символов, не обрезая слово посередине
         if let sentenceEnd = withoutNumber.firstIndex(where: { ".!?;\n".contains($0) }) {
             let firstSentence = String(withoutNumber[..<sentenceEnd]).trimmingCharacters(in: .whitespaces)
             if firstSentence.count >= 8 {
-                return String(firstSentence.prefix(90))
+                return truncateAtWordBoundary(firstSentence, maxChars: 90)
             }
         }
         return truncateAtWordBoundary(withoutNumber, maxChars: 85)
@@ -153,7 +197,7 @@ public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
         }
     }
 
-    /// Безопасная разбивка по границам предложений/переносов строк без разрыва слов и чисел
+    /// Безопасная разбивка по границам предложений/строк без разрыва слов и чисел
     private static func splitBySentenceBoundaries(
         text: String,
         pageNumber: Int,
@@ -172,7 +216,7 @@ public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
         }
 
         if sentences.isEmpty {
-            let safeSnippet = truncateAtWordBoundary(text, maxChars: 600)
+            let safeSnippet = truncateAtWordBoundary(text, maxChars: 650)
             return [ParsedDocumentClause(
                 chapter: chapter,
                 clauseNumber: nil,
@@ -182,7 +226,6 @@ public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
             )]
         }
 
-        // Группируем соседние предложения в блоки до ~650 символов
         var chunks: [ParsedDocumentClause] = []
         var buffer: [String] = []
         var currentLen = 0
