@@ -64,7 +64,7 @@ public struct LLMTextInput: View {
     @State private var platformImage: UIImage?
 #endif
     @State public var imgCahcePath: String?
-    @Binding private var autoScroll: Bool
+    @State private var autoScrollState: Bool = true
     @Binding private var enableRAG: Bool
     @Binding private var enableWebSearch: Bool
     private var onActivateRAGNewChat: ((Dictionary<String, String>) -> Void)?
@@ -782,7 +782,7 @@ public struct LLMTextInput: View {
         messagePlaceholder: String? = nil,
         show_attachment_btn: Bool,
         focusedField: FocusState<Field?>.Binding,
-        auto_scroll: Binding<Bool>,
+        auto_scroll: Binding<Bool>? = nil,
         enableRAG: Binding<Bool>,
         enableWebSearch: Binding<Bool> = .constant(false),
         onActivateRAGNewChat: ((Dictionary<String, String>) -> Void)? = nil
@@ -793,7 +793,7 @@ public struct LLMTextInput: View {
         )
         self.showAttachmentBtn = show_attachment_btn
         self.focusedField = focusedField
-        self._auto_scroll = auto_scroll
+        self._autoScrollState = State(initialValue: auto_scroll?.wrappedValue ?? true)
         self._enableRAG = enableRAG
         self._enableWebSearch = enableWebSearch
         self.onActivateRAGNewChat = onActivateRAGNewChat
@@ -812,7 +812,7 @@ public struct LLMTextInput: View {
                 imgCahcePath = nil
                 image = nil
                 selectedPhoto = nil
-                autoScroll = true
+                autoScrollState = true
                 await aiChatModel.Send(
                     message: textToSend,
                     attachment: img_path,
