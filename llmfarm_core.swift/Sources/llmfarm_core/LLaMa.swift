@@ -8,6 +8,18 @@ private final class ProgressCallbackBox {
     }
 }
 
+public enum LLaMaError: LocalizedError {
+    case modelLoadFailed(String)
+    case contextInitFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .modelLoadFailed(let msg): return msg
+        case .contextInitFailed: return "Failed to allocate llama_context"
+        }
+    }
+}
+
 public final class LLaMa {
     public var model: OpaquePointer? = nil
     public var context: OpaquePointer? = nil
@@ -90,7 +102,7 @@ public final class LLaMa {
         return Int32(max(2, min(cores - 1, 6)))
     }
 
-    public func loadModel() {
+    public func loadModelSync() throws {
         unload()
 
         var mparams = llama_model_default_params()
@@ -129,8 +141,9 @@ public final class LLaMa {
         }
 
         guard let loadedModel = llama_model_load_from_file(modelPath, mparams) else {
-            modelLoadCompleteCallback?("Failed to load GGUF model at \(modelPath)")
-            return
+            let errMsg = "Failed to load GGUF model at \(modelPath)"
+            modelLoadCompleteCallback?(errMsg)
+            throw LLaMaError.modelLoadFailed(errMsg)
         }
         self.model = loadedModel
         self.vocab = llama_model_get_vocab(loadedModel)
@@ -152,7 +165,7 @@ public final class LLaMa {
             llama_model_free(loadedModel)
             self.model = nil
             modelLoadCompleteCallback?("Failed to allocate llama_context")
-            return
+            throw LLaMaError.contextInitFailed
         }
         self.context = loadedCtx
         self.nPast = 0
@@ -161,6 +174,10 @@ public final class LLaMa {
         restoreStateIfNeeded()
 
         modelLoadCompleteCallback?("[Done]")
+    }
+
+    public func loadModel() {
+        _ = try? loadModelSync()
     }
 
     private func applyLoraAdapters() {
@@ -312,7 +329,6 @@ public final class LLaMa {
             utf8CarryBuffer.removeAll(keepingCapacity: true)
             return decoded
         }
-        // Защита от зависания невалидных байтов
         if utf8CarryBuffer.count > 6 {
             let lossy = String(decoding: utf8CarryBuffer, as: UTF8.self)
             utf8CarryBuffer.removeAll(keepingCapacity: true)
@@ -494,6 +510,30 @@ public final class LLaMa {
                 nPast = 0
             }
         }
+    }
+
+    @discardableResult
+    public func Predict(
+        _ prompt: String,
+        _ tokenCallback: (String, Double) -> Bool,
+        system_prompt: String? = nil,
+        img_path: String? = nil
+    ) throws -> String {
+        var stoppedByCallback = false
+        var collected = ""
+        generate(
+            prompt: prompt,
+            systemPrompt: system_prompt,
+            shouldExit: { stoppedByCallback },
+            onToken: { str, dt in
+                collected += str
+                if tokenCallback(str, dt) {
+                    stoppedByCallback = true
+                }
+            },
+            onComplete: { _ in }
+        )
+        return collected
     }
 
     public func generate(
