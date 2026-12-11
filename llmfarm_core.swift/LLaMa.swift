@@ -1,0 +1,602 @@
+import Foundation
+import llama
+
+private final class ProgressCallbackBox {
+    let callback: (Float) -> Bool
+    init(_ callback: @escaping (Float) -> Bool) {
+        self.callback = callback
+    }
+}
+
+public final class LLaMa {
+    public var model: OpaquePointer? = nil
+    public var context: OpaquePointer? = nil
+    public var vocab: OpaquePointer? = nil
+
+    public var modelPath: String
+    public var contextParams: ModelContextParams
+    public var sampleParams: ModelSampleParams
+
+    public var nPast: Int32 = 0
+    public var skipTokens: Set<llama_token> = []
+
+    public var modelLoadProgressCallback: ((Float) -> Bool)? = nil
+    public var modelLoadCompleteCallback: ((String) -> Void)? = nil
+    public var evalCallback: ((Int) -> Bool)? = nil
+
+    private var loadedLoraAdapters: [OpaquePointer] = []
+    private var utf8CarryBuffer: [UInt8] = []
+
+    private static var backendInitialized: Bool = false
+    private static let backendLock = NSLock()
+
+    public init(modelPath: String, contextParams: ModelContextParams = ModelContextParams()) {
+        self.modelPath = modelPath
+        self.contextParams = contextParams
+        self.sampleParams = ModelSampleParams()
+        Self.ensureBackendInitialized()
+    }
+
+    deinit {
+        unload()
+    }
+
+    private static func ensureBackendInitialized() {
+        backendLock.lock()
+        defer { backendLock.unlock() }
+        if !backendInitialized {
+            ggml_backend_load_all()
+            llama_backend_init()
+            backendInitialized = true
+        }
+    }
+
+    public func unload() {
+        for adapter in loadedLoraAdapters {
+            llama_adapter_lora_free(adapter)
+        }
+        loadedLoraAdapters.removeAll()
+
+        if let ctx = context {
+            llama_free(ctx)
+            context = nil
+        }
+        if let mdl = model {
+            llama_model_free(mdl)
+            model = nil
+        }
+        vocab = nil
+        nPast = 0
+    }
+
+    private func resolveGGMLCacheType(_ str: String) -> ggml_type {
+        switch str.uppercased() {
+        case "F16":
+            return GGML_TYPE_F16
+        case "Q4_0":
+            return GGML_TYPE_Q4_0
+        case "Q8_0":
+            return GGML_TYPE_Q8_0
+        default:
+            return GGML_TYPE_Q8_0
+        }
+    }
+
+    private func optimalThreadCount() -> Int32 {
+        if contextParams.numberOfThreads > 0 {
+            return contextParams.numberOfThreads
+        }
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        return Int32(max(2, min(cores - 1, 6)))
+    }
+
+    public func loadModel() {
+        unload()
+
+        var mparams = llama_model_default_params()
+        mparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
+        mparams.use_mmap = contextParams.mmap
+        #if os(iOS)
+        mparams.use_mlock = false
+        #else
+        mparams.use_mlock = contextParams.mlock
+        #endif
+
+        var progressBoxPtr: UnsafeMutableRawPointer? = nil
+        if let cb = modelLoadProgressCallback {
+            let box = ProgressCallbackBox(cb)
+            progressBoxPtr = Unmanaged.passRetained(box).toOpaque()
+            mparams.progress_callback = { progress, userData -> Bool in
+                guard let userData = userData else { return true }
+                let box = Unmanaged<ProgressCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+                return box.callback(progress)
+            }
+            mparams.progress_callback_user_data = progressBoxPtr
+        }
+
+        defer {
+            if let ptr = progressBoxPtr {
+                Unmanaged<ProgressCallbackBox>.fromOpaque(ptr).release()
+            }
+        }
+
+        guard let loadedModel = llama_model_load_from_file(modelPath, mparams) else {
+            modelLoadCompleteCallback?("Failed to load GGUF model at \(modelPath)")
+            return
+        }
+        self.model = loadedModel
+        self.vocab = llama_model_get_vocab(loadedModel)
+
+        var cparams = llama_context_default_params()
+        let threads = optimalThreadCount()
+        cparams.n_ctx = UInt32(max(contextParams.context, 512))
+        cparams.n_batch = UInt32(max(contextParams.n_batch, 32))
+        cparams.n_ubatch = UInt32(max(contextParams.n_ubatch, 32))
+        cparams.n_threads = threads
+        cparams.n_threads_batch = threads
+        cparams.flash_attn_type = contextParams.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
+
+        let cacheType = resolveGGMLCacheType(contextParams.kv_cache_type)
+        cparams.type_k = cacheType
+        cparams.type_v = cacheType
+
+        guard let loadedCtx = llama_init_from_model(loadedModel, cparams) else {
+            llama_model_free(loadedModel)
+            self.model = nil
+            modelLoadCompleteCallback?("Failed to allocate llama_context")
+            return
+        }
+        self.context = loadedCtx
+        self.nPast = 0
+
+        applyLoraAdapters()
+        restoreStateIfNeeded()
+
+        modelLoadCompleteCallback?("[Done]")
+    }
+
+    private func applyLoraAdapters() {
+        guard let mdl = model, let ctx = context, !contextParams.lora_adapters.isEmpty else { return }
+
+        var adaptersToApply: [OpaquePointer?] = []
+        var scales: [Float] = []
+
+        for item in contextParams.lora_adapters {
+            guard let path = item["adapter"] as? String ?? item["path"] as? String,
+                  FileManager.default.fileExists(atPath: path) else { continue }
+            let scale = (item["scale"] as? Float) ?? Float((item["scale"] as? Double) ?? 1.0)
+            if let adapter = llama_adapter_lora_init(mdl, path) {
+                loadedLoraAdapters.append(adapter)
+                adaptersToApply.append(adapter)
+                scales.append(scale)
+            }
+        }
+
+        if !adaptersToApply.isEmpty {
+            adaptersToApply.withUnsafeMutableBufferPointer { adaptersBuf in
+                scales.withUnsafeMutableBufferPointer { scalesBuf in
+                    _ = llama_set_adapters_lora(
+                        ctx,
+                        adaptersBuf.baseAddress,
+                        adaptersBuf.count,
+                        scalesBuf.baseAddress
+                    )
+                }
+            }
+        }
+    }
+
+    public func save_state() {
+        guard contextParams.save_load_state,
+              !contextParams.state_dump_path.isEmpty,
+              let ctx = context,
+              nPast > 0 else { return }
+
+        let dirURL = URL(fileURLWithPath: contextParams.state_dump_path).deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        var dummyTokens: [llama_token] = [0]
+        _ = llama_state_save_file(ctx, contextParams.state_dump_path, &dummyTokens, 0)
+    }
+
+    private func restoreStateIfNeeded() {
+        guard contextParams.save_load_state,
+              !contextParams.state_dump_path.isEmpty,
+              FileManager.default.fileExists(atPath: contextParams.state_dump_path),
+              let ctx = context else { return }
+
+        var tokensOut = [llama_token](repeating: 0, count: Int(contextParams.context))
+        var nTokenCountOut: Int = 0
+        let ok = llama_state_load_file(
+            ctx,
+            contextParams.state_dump_path,
+            &tokensOut,
+            tokensOut.count,
+            &nTokenCountOut
+        )
+        if ok && nTokenCountOut > 0 {
+            self.nPast = Int32(nTokenCountOut)
+        }
+    }
+
+    public func parse_skip_tokens() {
+        skipTokens.removeAll()
+        guard let vocab = vocab else { return }
+
+        var rawItems = contextParams.skip_tokens
+        if !contextParams.skip_tokens_str.isEmpty {
+            let split = contextParams.skip_tokens_str
+                .components(separatedBy: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            rawItems.append(contentsOf: split)
+        }
+
+        for item in rawItems {
+            if let numericId = Int32(item) {
+                skipTokens.insert(numericId)
+            } else {
+                let toks = tokenize(text: item, addBos: false, parseSpecial: true)
+                if toks.count == 1 {
+                    skipTokens.insert(toks[0])
+                }
+            }
+        }
+    }
+
+    public func tokenize(text: String, addBos: Bool, parseSpecial: Bool) -> [llama_token] {
+        guard let vocab = vocab else { return [] }
+        let utf8Count = text.utf8.count
+        let maxTokens = utf8Count + (addBos ? 2 : 1)
+        var tokens = [llama_token](repeating: 0, count: max(maxTokens, 8))
+
+        let nTokens = text.withCString { cStr in
+            llama_tokenize(
+                vocab,
+                cStr,
+                Int32(utf8Count),
+                &tokens,
+                Int32(tokens.count),
+                addBos,
+                parseSpecial
+            )
+        }
+
+        if nTokens < 0 {
+            let needed = Int(-nTokens)
+            tokens = [llama_token](repeating: 0, count: needed)
+            let retry = text.withCString { cStr in
+                llama_tokenize(
+                    vocab,
+                    cStr,
+                    Int32(utf8Count),
+                    &tokens,
+                    Int32(tokens.count),
+                    addBos,
+                    parseSpecial
+                )
+            }
+            return retry > 0 ? Array(tokens.prefix(Int(retry))) : []
+        }
+
+        return Array(tokens.prefix(Int(nTokens)))
+    }
+
+    public func tokenToString(_ token: llama_token) -> String {
+        guard let vocab = vocab else { return "" }
+        var buf = [CChar](repeating: 0, count: 64)
+        let len = llama_token_to_piece(vocab, token, &buf, Int32(buf.count), 0, false)
+
+        var bytes: [UInt8] = []
+        if len < 0 {
+            let needed = Int(-len)
+            var bigBuf = [CChar](repeating: 0, count: needed + 1)
+            let retry = llama_token_to_piece(vocab, token, &bigBuf, Int32(bigBuf.count), 0, false)
+            if retry > 0 {
+                bytes = bigBuf.prefix(Int(retry)).map { UInt8(bitPattern: $0) }
+            }
+        } else if len > 0 {
+            bytes = buf.prefix(Int(len)).map { UInt8(bitPattern: $0) }
+        }
+
+        utf8CarryBuffer.append(contentsOf: bytes)
+        if let decoded = String(bytes: utf8CarryBuffer, encoding: .utf8) {
+            utf8CarryBuffer.removeAll(keepingCapacity: true)
+            return decoded
+        }
+        // Защита от зависания невалидных байтов
+        if utf8CarryBuffer.count > 6 {
+            let lossy = String(decoding: utf8CarryBuffer, as: UTF8.self)
+            utf8CarryBuffer.removeAll(keepingCapacity: true)
+            return lossy
+        }
+        return ""
+    }
+
+    public func formatPrompt(userPrompt: String, systemPrompt: String?) -> String {
+        if contextParams.auto_chat_template, let mdl = model {
+            if let tmplPtr = llama_model_chat_template(mdl, nil) {
+                var cMessages: [llama_chat_message] = []
+                var allocatedStrings: [UnsafeMutablePointer<CChar>] = []
+                defer {
+                    for ptr in allocatedStrings { free(ptr) }
+                }
+
+                func makeCString(_ str: String) -> UnsafePointer<CChar> {
+                    let dup = strdup(str)!
+                    allocatedStrings.append(dup)
+                    return UnsafePointer(dup)
+                }
+
+                if let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
+                    cMessages.append(llama_chat_message(
+                        role: makeCString("system"),
+                        content: makeCString(sys)
+                    ))
+                }
+                cMessages.append(llama_chat_message(
+                    role: makeCString("user"),
+                    content: makeCString(userPrompt)
+                ))
+
+                let initialCap = max(2048, (userPrompt.utf8.count + (systemPrompt?.utf8.count ?? 0)) * 2 + 512)
+                var outBuf = [CChar](repeating: 0, count: initialCap)
+                let written = cMessages.withUnsafeBufferPointer { msgBuf in
+                    llama_chat_apply_template(
+                        tmplPtr,
+                        msgBuf.baseAddress,
+                        msgBuf.count,
+                        true,
+                        &outBuf,
+                        Int32(outBuf.count)
+                    )
+                }
+
+                if written > 0 {
+                    if Int(written) >= outBuf.count {
+                        outBuf = [CChar](repeating: 0, count: Int(written) + 32)
+                        let retry = cMessages.withUnsafeBufferPointer { msgBuf in
+                            llama_chat_apply_template(
+                                tmplPtr,
+                                msgBuf.baseAddress,
+                                msgBuf.count,
+                                true,
+                                &outBuf,
+                                Int32(outBuf.count)
+                            )
+                        }
+                        if retry > 0 {
+                            return String(cString: outBuf)
+                        }
+                    } else {
+                        return String(cString: outBuf)
+                    }
+                }
+            }
+        }
+
+        var formatted = contextParams.prompt_format
+        if formatted.isEmpty {
+            formatted = "{{prompt}}"
+        }
+        formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
+        if let sys = systemPrompt, !sys.isEmpty {
+            if formatted.contains("{{system_prompt}}") {
+                formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: sys)
+            } else if nPast == 0 {
+                formatted = sys + "\n" + formatted
+            }
+        }
+        return formatted
+    }
+
+    private func buildSamplerChain() -> UnsafeMutablePointer<llama_sampler>? {
+        let sparams = llama_sampler_chain_default_params()
+        guard let chain = llama_sampler_chain_init(sparams) else { return nil }
+
+        if let grammarPath = contextParams.grammar_path,
+           !grammarPath.isEmpty,
+           let grammarStr = try? String(contentsOfFile: grammarPath, encoding: .utf8),
+           !grammarStr.isEmpty,
+           let v = vocab {
+            if let grammarSampler = llama_sampler_init_grammar(v, grammarStr, "root") {
+                llama_sampler_chain_add(chain, grammarSampler)
+            }
+        }
+
+        if sampleParams.repeat_penalty != 1.0 || sampleParams.frequency_penalty != 0.0 || sampleParams.presence_penalty != 0.0 {
+            llama_sampler_chain_add(
+                chain,
+                llama_sampler_init_penalties(
+                    sampleParams.repeat_last_n,
+                    sampleParams.repeat_penalty,
+                    sampleParams.frequency_penalty,
+                    sampleParams.presence_penalty
+                )
+            )
+        }
+
+        if sampleParams.temp <= 0.0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_greedy())
+            return chain
+        }
+
+        if sampleParams.mirostat == 1, let v = vocab {
+            let nVocab = llama_vocab_n_tokens(v)
+            llama_sampler_chain_add(
+                chain,
+                llama_sampler_init_mirostat(
+                    nVocab,
+                    sampleParams.seed,
+                    sampleParams.mirostat_tau,
+                    sampleParams.mirostat_eta,
+                    100
+                )
+            )
+            return chain
+        } else if sampleParams.mirostat == 2 {
+            llama_sampler_chain_add(
+                chain,
+                llama_sampler_init_mirostat_v2(
+                    sampleParams.seed,
+                    sampleParams.mirostat_tau,
+                    sampleParams.mirostat_eta
+                )
+            )
+            return chain
+        }
+
+        if sampleParams.top_k > 0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(sampleParams.top_k))
+        }
+        if sampleParams.typical_p < 1.0 && sampleParams.typical_p > 0.0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_typical(sampleParams.typical_p, 1))
+        }
+        if sampleParams.top_p < 1.0 && sampleParams.top_p > 0.0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_top_p(sampleParams.top_p, 1))
+        }
+        if sampleParams.min_p > 0.0 && sampleParams.min_p < 1.0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_min_p(sampleParams.min_p, 1))
+        }
+
+        llama_sampler_chain_add(chain, llama_sampler_init_temp(sampleParams.temp))
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(sampleParams.seed))
+        return chain
+    }
+
+    private func shiftContextIfNeeded(incomingTokensCount: Int32) {
+        guard let ctx = context else { return }
+        let nCtx = Int32(llama_n_ctx(ctx))
+        let safetyMargin: Int32 = 256
+
+        if nPast + incomingTokensCount + safetyMargin >= nCtx {
+            let keepPrefix: Int32 = min(128, nPast / 4)
+            let discardCount = max(incomingTokensCount + safetyMargin, (nPast - keepPrefix) / 2)
+            let mem = llama_get_memory(ctx)
+
+            if discardCount > 0 && keepPrefix + discardCount < nPast {
+                _ = llama_memory_seq_rm(mem, 0, keepPrefix, keepPrefix + discardCount)
+                llama_memory_seq_add(mem, 0, keepPrefix + discardCount, nPast, -discardCount)
+                nPast -= discardCount
+            } else {
+                llama_memory_clear(mem, true)
+                nPast = 0
+            }
+        }
+    }
+
+    public func generate(
+        prompt: String,
+        systemPrompt: String?,
+        shouldExit: @escaping () -> Bool,
+        onToken: @escaping (String, Double) -> Void,
+        onComplete: @escaping (String) -> Void
+    ) {
+        guard let ctx = context, let vocab = vocab else {
+            onComplete("")
+            return
+        }
+
+        utf8CarryBuffer.removeAll(keepingCapacity: true)
+        let formattedPrompt = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
+        let addBos = (nPast == 0) && contextParams.add_bos_token
+        let promptTokens = tokenize(
+            text: formattedPrompt,
+            addBos: addBos,
+            parseSpecial: contextParams.parse_special_tokens
+        )
+
+        guard !promptTokens.isEmpty else {
+            onComplete("")
+            return
+        }
+
+        shiftContextIfNeeded(incomingTokensCount: Int32(promptTokens.count))
+
+        let batchSize = Int(max(contextParams.n_batch, 32))
+        var batch = llama_batch_init(Int32(batchSize), 0, 1)
+        defer { llama_batch_free(batch) }
+
+        var idx = 0
+        while idx < promptTokens.count {
+            if shouldExit() {
+                onComplete("")
+                return
+            }
+
+            let chunkEnd = min(idx + batchSize, promptTokens.count)
+            batch.n_tokens = 0
+            for i in idx..<chunkEnd {
+                let pos = Int(batch.n_tokens)
+                batch.token[pos] = promptTokens[i]
+                batch.pos[pos] = nPast + Int32(i - idx)
+                batch.n_seq_id[pos] = 1
+                batch.seq_id[pos]![0] = 0
+                batch.logits[pos] = (i == promptTokens.count - 1) ? 1 : 0
+                batch.n_tokens += 1
+            }
+
+            let decodeStatus = llama_decode(ctx, batch)
+            if decodeStatus != 0 {
+                onComplete("")
+                return
+            }
+
+            nPast += Int32(chunkEnd - idx)
+            _ = evalCallback?(0)
+            idx = chunkEnd
+        }
+
+        guard let sampler = buildSamplerChain() else {
+            onComplete("")
+            return
+        }
+        defer { llama_sampler_free(sampler) }
+
+        let nCtx = Int32(llama_n_ctx(ctx))
+        var fullResponse = ""
+        var stepStart = DispatchTime.now()
+
+        while nPast < nCtx - 4 {
+            if shouldExit() {
+                break
+            }
+
+            let newTokenId = llama_sampler_sample(sampler, ctx, -1)
+            llama_sampler_accept(sampler, newTokenId)
+
+            if llama_vocab_is_eog(vocab, newTokenId) {
+                break
+            }
+
+            if !skipTokens.contains(newTokenId) {
+                let piece = tokenToString(newTokenId)
+                if !piece.isEmpty {
+                    let now = DispatchTime.now()
+                    let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                    stepStart = now
+                    fullResponse += piece
+                    onToken(piece, dt)
+                }
+            }
+
+            if shouldExit() {
+                break
+            }
+
+            batch.n_tokens = 1
+            batch.token[0] = newTokenId
+            batch.pos[0] = nPast
+            batch.n_seq_id[0] = 1
+            batch.seq_id[0]![0] = 0
+            batch.logits[0] = 1
+
+            if llama_decode(ctx, batch) != 0 {
+                break
+            }
+            nPast += 1
+        }
+
+        onComplete(fullResponse)
+    }
+}
