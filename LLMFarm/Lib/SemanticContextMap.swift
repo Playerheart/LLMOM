@@ -376,12 +376,13 @@ public final class SemanticContextMapManager {
 
     private func extractAllLemmas(from text: String) -> Set<String> {
         var result = Set<String>()
+        let lowerText = text.lowercased()
         let tagger = NLTagger(tagSchemes: [.lemma, .lexicalClass])
-        tagger.string = text.lowercased()
+        tagger.string = lowerText
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .omitOther]
 
-        tagger.enumerateTags(in: tagger.string.startIndex..<tagger.string.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
-            let token = String(tagger.string[range])
+        tagger.enumerateTags(in: lowerText.startIndex..<lowerText.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
+            let token = String(lowerText[range])
             let lemma = (tag?.rawValue ?? token).lowercased()
             if lemma.count >= 3 {
                 result.insert(lemma)
@@ -393,14 +394,15 @@ public final class SemanticContextMapManager {
 
     private func extractNounsAndLemmas(from text: String) -> Set<String> {
         var result = Set<String>()
+        let lowerText = text.lowercased()
         let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
-        tagger.string = text.lowercased()
+        tagger.string = lowerText
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace]
 
-        tagger.enumerateTags(in: tagger.string.startIndex..<tagger.string.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
+        tagger.enumerateTags(in: lowerText.startIndex..<lowerText.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
             if tag == .noun {
                 let (lemmaTag, _) = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
-                let val = (lemmaTag?.rawValue ?? String(tagger.string[range])).lowercased()
+                let val = (lemmaTag?.rawValue ?? String(lowerText[range])).lowercased()
                 if val.count >= 3 { result.insert(val) }
             }
             return true
@@ -410,14 +412,15 @@ public final class SemanticContextMapManager {
 
     private func extractOrderedNouns(from text: String) -> [String] {
         var result: [String] = []
+        let lowerText = text.lowercased()
         let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
-        tagger.string = text.lowercased()
+        tagger.string = lowerText
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace]
 
-        tagger.enumerateTags(in: tagger.string.startIndex..<tagger.string.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
+        tagger.enumerateTags(in: lowerText.startIndex..<lowerText.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
             if tag == .noun {
                 let (lemmaTag, _) = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
-                let val = (lemmaTag?.rawValue ?? String(tagger.string[range])).lowercased()
+                let val = (lemmaTag?.rawValue ?? String(lowerText[range])).lowercased()
                 if val.count >= 3 && !result.contains(val) { result.append(val) }
             }
             return true
