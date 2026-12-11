@@ -707,6 +707,158 @@ public final class LLaMa {
         return true
     }
 
+    private func runSpeculativeLoop(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        dCtx: OpaquePointer,
+        dVocab: OpaquePointer,
+        sampler: UnsafeMutablePointer<llama_sampler>,
+        batch: inout llama_batch,
+        batchSize: Int,
+        shouldExit: () -> Bool,
+        onToken: (String, Double) -> Void,
+        onComplete: (String) -> Void
+    ) {
+        let nCtx = Int32(llama_n_ctx(ctx))
+        let dCtxLen = Int32(llama_n_ctx(dCtx))
+        let nDraftMax = min(Int(max(contextParams.draft_n_max, 1)), max(1, batchSize - 2))
+
+        var fullResponse = ""
+        var stepStart = DispatchTime.now()
+
+        // Первый токен берётся из логитов уже декодированного промпта основной модели
+        var curToken = llama_sampler_sample(sampler, ctx, -1)
+        llama_sampler_accept(sampler, curToken)
+
+        while nPast < nCtx - Int32(nDraftMax) - 4 && nPastDraft < dCtxLen - Int32(nDraftMax) - 4 {
+            if shouldExit() { break }
+
+            if llama_vocab_is_eog(vocab, curToken) {
+                decodeSingleTokenIntoCache(ctx: ctx, token: curToken, pos: &nPast, batch: &batch)
+                break
+            }
+
+            if !skipTokens.contains(curToken) {
+                let piece = tokenToString(curToken)
+                if !piece.isEmpty {
+                    let now = DispatchTime.now()
+                    let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                    stepStart = now
+                    fullResponse += piece
+                    onToken(piece, dt)
+                }
+            }
+
+            if shouldExit() { break }
+
+            // 1. Генерируем до nDraftMax черновых токенов лёгкой draft-моделью (greedy)
+            var draftTokens: [llama_token] = []
+            var dLastToken = curToken
+
+            for _ in 0..<nDraftMax {
+                batch.n_tokens = 1
+                batch.token[0] = dLastToken
+                batch.pos[0] = nPastDraft
+                batch.n_seq_id[0] = 1
+                batch.seq_id[0]![0] = 0
+                batch.logits[0] = 1
+
+                if llama_decode(dCtx, batch) != 0 { break }
+                nPastDraft += 1
+
+                guard let dLogits = llama_get_logits_ith(dCtx, 0) else { break }
+                let dVocabSize = Int(llama_vocab_n_tokens(dVocab))
+                var bestId: llama_token = 0
+                var bestLogit: Float = -Float.infinity
+                for tid in 0..<dVocabSize {
+                    let val = dLogits[tid]
+                    if val > bestLogit {
+                        bestLogit = val
+                        bestId = llama_token(tid)
+                    }
+                }
+
+                if llama_vocab_is_eog(dVocab, bestId) { break }
+                draftTokens.append(bestId)
+                dLastToken = bestId
+            }
+
+            // 2. Верифицируем [curToken] + draftTokens одним батчем в основной модели
+            let verifyTokens = [curToken] + draftTokens
+            let baseTargetPos = nPast
+            batch.n_tokens = 0
+            for (idx, tok) in verifyTokens.enumerated() {
+                batch.token[idx] = tok
+                batch.pos[idx] = baseTargetPos + Int32(idx)
+                batch.n_seq_id[idx] = 1
+                batch.seq_id[idx]![0] = 0
+                batch.logits[idx] = 1
+                batch.n_tokens += 1
+            }
+
+            if llama_decode(ctx, batch) != 0 { break }
+
+            var nAccepted = 0
+            var nextTargetToken: llama_token = LLAMA_TOKEN_NULL
+
+            for i in 0..<verifyTokens.count {
+                let sampled = llama_sampler_sample(sampler, ctx, Int32(i))
+                llama_sampler_accept(sampler, sampled)
+
+                if i < draftTokens.count && sampled == draftTokens[i] {
+                    nAccepted += 1
+                    if llama_vocab_is_eog(vocab, sampled) {
+                        nextTargetToken = sampled
+                        break
+                    }
+                    if !skipTokens.contains(sampled) {
+                        let piece = tokenToString(sampled)
+                        if !piece.isEmpty {
+                            let now = DispatchTime.now()
+                            let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                            stepStart = now
+                            fullResponse += piece
+                            onToken(piece, dt)
+                        }
+                    }
+                    if shouldExit() { break }
+                } else {
+                    nextTargetToken = sampled
+                    break
+                }
+            }
+
+            // 3. Откатываем лишние позиции KV-кэша в обеих моделях
+            let validTargetPast = baseTargetPos + Int32(nAccepted + 1)
+            let totalDecodedTargetPast = baseTargetPos + Int32(verifyTokens.count)
+            if validTargetPast < totalDecodedTargetPast {
+                let mem = llama_get_memory(ctx)
+                _ = llama_memory_seq_rm(mem, 0, validTargetPast, totalDecodedTargetPast)
+            }
+            nPast = validTargetPast
+
+            let unacceptedDrafts = draftTokens.count - nAccepted
+            if unacceptedDrafts > 0 {
+                let dMem = llama_get_memory(dCtx)
+                let newDraftPast = max(0, nPastDraft - Int32(unacceptedDrafts))
+                _ = llama_memory_seq_rm(dMem, 0, newDraftPast, nPastDraft)
+                nPastDraft = newDraftPast
+            }
+
+            if nextTargetToken == LLAMA_TOKEN_NULL { break }
+            curToken = nextTargetToken
+        }
+
+        if shouldExit() {
+            let eos = llama_vocab_eos(vocab)
+            if eos != LLAMA_TOKEN_NULL {
+                decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
+            }
+        }
+
+        onComplete(fullResponse)
+    }
+
     @discardableResult
     public func Predict(
         _ prompt: String,
