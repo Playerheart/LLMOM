@@ -4,7 +4,7 @@ import SimilaritySearchKit
 import SimilaritySearchKitDistilbert
 import SimilaritySearchKitMiniLMAll
 import SimilaritySearchKitMiniLMMultiQA
-import llmfarm_core_cpp
+import llmfarm_core
 
 @MainActor
 func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int,
