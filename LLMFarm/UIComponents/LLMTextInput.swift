@@ -64,7 +64,7 @@ public struct LLMTextInput: View {
     @State private var platformImage: UIImage?
 #endif
     @State public var imgCahcePath: String?
-    @State private var autoScrollState: Bool = true
+    @Binding private var autoScroll: Bool
     @Binding private var enableRAG: Bool
     @Binding private var enableWebSearch: Bool
     private var onActivateRAGNewChat: ((Dictionary<String, String>) -> Void)?
@@ -247,7 +247,7 @@ public struct LLMTextInput: View {
         .presentationCompactAdaptation(.popover)
     }
 
-    // MARK: - Кнопка «+ Добавить файл»
+    // MARK: - Кнопка «+ Добавить файл» (единая позиция в закрытом виде и на 3-й строке в раскрытом)
 
     private var addRagFileCapsuleButton: some View {
         Button {
@@ -273,7 +273,7 @@ public struct LLMTextInput: View {
         .disabled(isIndexingRagDoc || !canAddMoreRagFiles)
     }
 
-    // MARK: - Строка управления конкретным RAG-файлом
+    // MARK: - Строка управления конкретным RAG-файлом (круглый чекбокс + имя + Удалить / Да / Нет)
 
     @ViewBuilder
     private func ragExpandedFileRow(for doc: RAGDocumentRecord) -> some View {
@@ -782,7 +782,7 @@ public struct LLMTextInput: View {
         messagePlaceholder: String? = nil,
         show_attachment_btn: Bool,
         focusedField: FocusState<Field?>.Binding,
-        auto_scroll: Binding<Bool>? = nil,
+        auto_scroll: Binding<Bool>,
         enableRAG: Binding<Bool>,
         enableWebSearch: Binding<Bool> = .constant(false),
         onActivateRAGNewChat: ((Dictionary<String, String>) -> Void)? = nil
@@ -793,7 +793,7 @@ public struct LLMTextInput: View {
         )
         self.showAttachmentBtn = show_attachment_btn
         self.focusedField = focusedField
-        self._autoScrollState = State(initialValue: auto_scroll?.wrappedValue ?? true)
+        self._autoScroll = auto_scroll
         self._enableRAG = enableRAG
         self._enableWebSearch = enableWebSearch
         self.onActivateRAGNewChat = onActivateRAGNewChat
@@ -812,7 +812,7 @@ public struct LLMTextInput: View {
                 imgCahcePath = nil
                 image = nil
                 selectedPhoto = nil
-                autoScrollState = true
+                autoScroll = true
                 await aiChatModel.Send(
                     message: textToSend,
                     attachment: img_path,
