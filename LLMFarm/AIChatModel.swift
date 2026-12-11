@@ -718,7 +718,7 @@ final class AIChatModel: ObservableObject {
         let tagger = NLTagger(tagSchemes: [.lemma])
         tagger.string = text.lowercased()
         var lemmas: Set<String> = []
-        let options: NLTagger.Options = [.omitWhitespace, .omitPunctuation, .omitSymbols]
+        let options: NLTagger.Options = [.omitWhitespace, .omitPunctuation]
         tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
             let token = (tag?.rawValue ?? String(text[range])).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             if token.count >= 4 {
