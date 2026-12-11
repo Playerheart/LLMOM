@@ -2,12 +2,10 @@
 //  SummaryIntent.swift
 //  LLMFarm
 //
-//  Created by guinmoon on 16.10.2024.
-//
 
 import Foundation
 import AppIntents
-import llmfarm_core_cpp
+import llmfarm_core
 
 struct LLMSummaryIntent: AppIntent {
     static let title: LocalizedStringResource = "Summarize text"
