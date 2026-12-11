@@ -9,7 +9,7 @@ import Foundation
 import AppIntents
 import PDFKit
 import SwiftUI
-import llmfarm_core_cpp
+import llmfarm_core
 
 
 
