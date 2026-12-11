@@ -21,15 +21,21 @@ jobs:
         fetch-depth: 0
 
     - name: Update llama.cpp submodule
+      id: llama-rev
       run: |
+        if [ ! -d "llmfarm_core.swift/llama.cpp/.git" ] && [ ! -f "llmfarm_core.swift/llama.cpp/.git" ]; then
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llmfarm_core.swift/llama.cpp
+        fi
         cd llmfarm_core.swift/llama.cpp
         echo "=== Origin URL ==="
         git remote -v
         git fetch --depth=1 origin master
         git checkout origin/master
         git submodule update --init --recursive
-        echo "=== llama.cpp обновлён до: $(git rev-parse --short HEAD) ==="
-        cd ../../..
+        SHA=$(git rev-parse --short HEAD)
+        echo "=== llama.cpp обновлён до: $SHA ==="
+        echo "sha=$SHA" >> $GITHUB_OUTPUT
+        cd ../..
 
     - name: Select Xcode
       run: sudo xcode-select -switch /Applications/Xcode.app
@@ -69,22 +75,24 @@ jobs:
       uses: actions/cache@v4
       with:
         path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
-        key: llama-xcframework-${{ hashFiles('llmfarm_core.swift/llama.cpp/CMakeLists.txt', 'llmfarm_core.swift/llama.cpp/ggml/**', 'llmfarm_core.swift/llama.cpp/src/**') }}
+        key: llama-xcframework-v2-${{ steps.llama-rev.outputs.sha }}-${{ hashFiles('llmfarm_core.swift/llama.cpp/CMakeLists.txt', 'llmfarm_core.swift/llama.cpp/build-xcframework.sh') }}
         restore-keys: |
-          llama-xcframework-
+          llama-xcframework-v2-
 
     - name: Build llama.xcframework
       if: steps.cache-llama.outputs.cache-hit != 'true'
       run: |
+        set -o pipefail
         cd llmfarm_core.swift/llama.cpp
+        rm -rf build-apple build-ios-device build-ios-sim build-macos
         if [ -f "build-xcframework.sh" ]; then
           chmod +x build-xcframework.sh
-          ./build-xcframework.sh
+          ./build-xcframework.sh 2>&1 | tee ../../xcframework_build.log
         else
-          echo "Скрипт build-xcframework.sh не найден!"
+          echo "Скрипт build-xcframework.sh не найден!" | tee ../../xcframework_build.log
           exit 1
         fi
-        cd ../../..
+        cd ../..
 
     - name: Verify llama.xcframework exists
       run: |
@@ -101,20 +109,92 @@ jobs:
           ~/Library/org.swift.swiftpm
           .build
           build/SourcePackages
-        key: spm-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
+        key: spm-v2-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
         restore-keys: |
-          spm-
+          spm-v2-
 
     - name: Cache Xcode DerivedData
       uses: actions/cache@v4
       with:
         path: build
-        key: derived-v4-${{ hashFiles('LLMFarm/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
+        key: derived-v5-${{ hashFiles('LLMFarm/**/*.swift', 'llmfarm_core.swift/Sources/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
         restore-keys: |
-          derived-v4-
+          derived-v5-
 
     - name: Build the app (Unsigned)
-      run: xcodebuild clean build -project LLMFarm.xcodeproj -scheme LLMFarm_Release -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ./build MARKETING_VERSION=2.39.106 CURRENT_PROJECT_VERSION=2.39.106 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+      run: |
+        set -o pipefail
+        xcodebuild clean build \
+          -project LLMFarm.xcodeproj \
+          -scheme LLMFarm_Release \
+          -configuration Release \
+          -sdk iphoneos \
+          -destination 'generic/platform=iOS' \
+          -derivedDataPath ./build \
+          MARKETING_VERSION=2.39.106 \
+          CURRENT_PROJECT_VERSION=2.39.106 \
+          CODE_SIGN_IDENTITY="" \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGNING_ALLOWED=NO 2>&1 | tee xcode_build.log
+
+    - name: Extract and summarize build errors (Core + App)
+      if: always()
+      run: |
+        python3 - << 'EOF'
+        import os, re
+
+        log_files = ["xcframework_build.log", "xcode_build.log"]
+        error_pattern = re.compile(
+            r"(:\d+:\d+:\s*(?:fatal\s+)?error:|:\d+:\s*(?:fatal\s+)?error:|^\s*error:|Undefined symbols|ld:\s*symbol\(s\)\s*not\s*found|clang:\s*error:|swiftc:\s*error:|CMake Error|BUILD FAILED|The following build commands failed)",
+            re.IGNORECASE
+        )
+
+        out_lines = []
+        total_errors = 0
+
+        for fname in log_files:
+            if not os.path.exists(fname):
+                continue
+            with open(fname, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+
+            matched_indices = set()
+            for i, line in enumerate(lines):
+                if error_pattern.search(line):
+                    total_errors += 1
+                    for j in range(max(0, i - 1), min(len(lines), i + 4)):
+                        matched_indices.add(j)
+
+            if matched_indices:
+                out_lines.append(f"================ {fname} ================")
+                prev = -2
+                for idx in sorted(matched_indices):
+                    if idx > prev + 1:
+                        out_lines.append("---")
+                    out_lines.append(lines[idx].rstrip("\n"))
+                    prev = idx
+
+        summary = "\n".join(out_lines) if out_lines else "Ошибок компиляции не обнаружено."
+        with open("build-errors-summary.txt", "w", encoding="utf-8") as out_f:
+            out_f.write(summary + "\n")
+
+        print("\n" + "=" * 60)
+        print(f"СВОДКА ОШИБОК СБОРКИ (найдено совпадений: {total_errors})")
+        print("=" * 60)
+        print(summary[:28000])
+        print("=" * 60 + "\n")
+        EOF
+
+    - name: Upload build error summary (on failure)
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: build-errors-summary
+        path: |
+          build-errors-summary.txt
+          xcframework_build.log
+          xcode_build.log
+        if-no-files-found: ignore
 
     - name: Inject localizations and permissions into .app
       run: |
