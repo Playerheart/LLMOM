@@ -70,20 +70,27 @@ public final class LLaMa {
         self.modelPath = modelPath
         self.contextParams = contextParams
         self.sampleParams = ModelSampleParams()
-        Self.ensureBackendInitialized()
     }
 
     deinit {
         unload()
     }
 
-    private static func ensureBackendInitialized() {
+    /// Инициализирует Metal/GGML бэкенд строго в фоновом потоке (никогда не блокируя UI при первом запуске).
+    public static func ensureBackendInitialized() {
         backendLock.lock()
         defer { backendLock.unlock() }
         if !backendInitialized {
             ggml_backend_load_all()
             llama_backend_init()
             backendInitialized = true
+        }
+    }
+
+    /// Фоновый прогрев Metal-шейдеров и GGML при старте приложения, чтобы первая загрузка модели начиналась мгновенно.
+    public static func warmUpBackendInBackground() {
+        DispatchQueue.global(qos: .utility).async {
+            ensureBackendInitialized()
         }
     }
 
@@ -115,6 +122,25 @@ public final class LLaMa {
         }
         vocab = nil
         nPast = 0
+    }
+
+    /// Откатывает KV-кэш до указанной позиции (используется при повторном вопросе после смены тумблеров Web/RAG,
+    /// чтобы неудачный предыдущий ответ не влиял на новую генерацию по инерции).
+    public func rewindContext(toPos targetPos: Int32) {
+        let clampedPos = max(0, min(targetPos, nPast))
+        guard clampedPos < nPast else { return }
+        if let ctx = context {
+            let mem = llama_get_memory(ctx)
+            _ = llama_memory_seq_rm(mem, 0, clampedPos, nPast)
+        }
+        nPast = clampedPos
+        if let dCtx = draftContext {
+            let dMem = llama_get_memory(dCtx)
+            if clampedPos < nPastDraft {
+                _ = llama_memory_seq_rm(dMem, 0, clampedPos, nPastDraft)
+                nPastDraft = clampedPos
+            }
+        }
     }
 
     private func resolveGGMLCacheType(_ str: String) -> ggml_type {
@@ -227,6 +253,7 @@ public final class LLaMa {
     }
 
     public func loadModelSync() throws {
+        Self.ensureBackendInitialized()
         unload()
 
         var mparams = llama_model_default_params()
@@ -610,7 +637,6 @@ public final class LLaMa {
         let safetyMargin: Int32 = 384
 
         if nPast + incomingTokensCount + safetyMargin >= nCtx {
-            // Attention Sink + Sliding Window: сохраняем начальный префикс и свежий хвост диалога
             let keepPrefix: Int32 = min(256, nPast / 4)
             let discardCount = max(incomingTokensCount + safetyMargin, (nPast - keepPrefix) / 2)
             let mem = llama_get_memory(ctx)
@@ -800,8 +826,6 @@ public final class LLaMa {
             llama_sampler_accept(sampler, newTokenId)
 
             if llama_vocab_is_eog(vocab, newTokenId) {
-                // Обязательно фиксируем закрывающий токен реплики (например, <|im_end|>) в KV-кэше,
-                // чтобы на следующем ходу реплики пользователя и ассистента не склеивались.
                 decodeSingleTokenIntoCache(ctx: ctx, token: newTokenId, pos: &nPast, batch: &batch)
                 break
             }
@@ -871,7 +895,6 @@ public final class LLaMa {
             return !shouldExit()
         }
 
-        // Первый токен сэмплируем из уже декодированного промпта
         var lastTargetToken = llama_sampler_sample(sampler, ctx, -1)
         llama_sampler_accept(sampler, lastTargetToken)
 
@@ -883,7 +906,6 @@ public final class LLaMa {
         while nPast < nCtx - Int32(nDraftMax + 8) {
             if shouldExit() { break }
 
-            // 1. Набрасываем до nDraftMax черновых токенов на быстрой draft-модели
             var draftTokens: [llama_token] = []
             var draftFeedToken = lastTargetToken
 
@@ -906,7 +928,6 @@ public final class LLaMa {
                 draftFeedToken = cand
             }
 
-            // 2. Подаём lastTargetToken + все draftTokens в основную модель одним батчем
             let verifyTokens = [lastTargetToken] + draftTokens
             let baseTargetPos = nPast
             batch.n_tokens = 0
@@ -921,7 +942,6 @@ public final class LLaMa {
 
             if llama_decode(ctx, batch) != 0 { break }
 
-            // 3. Верифицируем каждый черновой токен по логитам основной модели
             var nAccepted = 0
             var nextToken: llama_token = 0
             var hitEog = false
@@ -945,7 +965,6 @@ public final class LLaMa {
                 }
             }
 
-            // Корректируем KV-кэш основной модели до фактически принятой длины (1 + nAccepted + бонус)
             let validTargetPast = baseTargetPos + Int32(nAccepted + 1)
             let totalDecodedTargetPast = baseTargetPos + Int32(verifyTokens.count)
             if validTargetPast < totalDecodedTargetPast {
@@ -954,8 +973,6 @@ public final class LLaMa {
             }
             nPast = validTargetPast
 
-            // Синхронизируем KV-кэш draft-модели без сдвига позиций:
-            // dCtx обработала prompt (P) + lastTargetToken (1) + draftTokens (K), из которых валидны P + 1 + nAccepted
             let targetDraftPast = baseTargetPos + Int32(nAccepted + 1)
             if targetDraftPast < nPastDraft {
                 let dMem = llama_get_memory(dCtx)
