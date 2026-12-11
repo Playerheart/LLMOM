@@ -1,14 +1,24 @@
+//
+//  SemanticContextMap.swift
+//  LLMFarm
+//
+//  Семантическая карта диалога и документов:
+//  - Строит иерархическое дерево тем из ответов модели (например: Картофель -> Кулинария / Промышленность)
+//  - Строит структурную карту документа при индексации (Глава / Пункт / Страница)
+//  - Связывает неполные вопросы ("дай самые популярные блюда?") с нужной веткой
+//  - Формирует наводящий уточняющий вопрос при неоднозначности
+//
+
 import Foundation
 import NaturalLanguage
 
-// MARK: - Модели графа семантической карты
-
 public struct SemanticBranch: Codable, Identifiable, Equatable {
     public let id: UUID
-    public var title: String              // Например: "Кулинария" или "Приложение 1. Список застрахованных"
-    public var keywords: Set<String>      // Леммы ключевых слов ветки
-    public var summary: String            // Краткая выжимка фактов ветки
-    public var pageHint: String?          // Для документов: "Стр. 7"
+    public var title: String
+    public var keywords: Set<String>
+    public var summary: String
+    public var pageHint: String?
+    public var clauseNumber: String?
     public var lastActivatedTurn: Int
     public var weight: Double
 
@@ -17,6 +27,7 @@ public struct SemanticBranch: Codable, Identifiable, Equatable {
         keywords: Set<String>,
         summary: String,
         pageHint: String? = nil,
+        clauseNumber: String? = nil,
         lastActivatedTurn: Int = 0,
         weight: Double = 1.0
     ) {
@@ -25,6 +36,7 @@ public struct SemanticBranch: Codable, Identifiable, Equatable {
         self.keywords = keywords
         self.summary = summary
         self.pageHint = pageHint
+        self.clauseNumber = clauseNumber
         self.lastActivatedTurn = lastActivatedTurn
         self.weight = weight
     }
@@ -32,7 +44,7 @@ public struct SemanticBranch: Codable, Identifiable, Equatable {
 
 public struct SemanticRootNode: Codable, Identifiable, Equatable {
     public let id: UUID
-    public var entityName: String         // Например: "Картофель" или "Договор.pdf"
+    public var entityName: String
     public var entityLemmas: Set<String>
     public var branches: [SemanticBranch]
     public var lastActivatedTurn: Int
@@ -55,30 +67,27 @@ public struct SemanticRootNode: Codable, Identifiable, Equatable {
 }
 
 public enum SemanticResolutionResult {
-    /// Точно определена цепочка: Корень -> Ветка (например: "Картофель -> Кулинария")
     case resolved(root: SemanticRootNode, branch: SemanticBranch?, confidence: Double)
-    /// Обнаружена неоднозначность — нужен наводящий вопрос пользователю
     case needsClarification(question: String, candidates: [(root: SemanticRootNode, branch: SemanticBranch?)])
-    /// Самостоятельный новый вопрос / смена темы
     case independentTopic
 }
-
-// MARK: - Менеджер семантической карты диалога и документов
 
 public final class SemanticContextMapManager {
     public private(set) var roots: [SemanticRootNode] = []
     private var currentTurn: Int = 0
 
-    // Синонимические ассоциации для связывания неполных вопросов с ветками
+    // Семантические ассоциации для связывания неполных уточняющих вопросов с ветками
     private let semanticAssociations: [String: Set<String>] = [
-        "блюдо": ["кулинария", "готовка", "рецепт", "пища", "еда", "приготовление", "жарка", "варка"],
+        "блюдо": ["кулинария", "готовка", "рецепт", "пища", "еда", "приготовление", "жарка", "варка", "пюре"],
         "рецепт": ["кулинария", "блюдо", "готовка", "приготовление"],
-        "витамин": ["состав", "химия", "нутриент", "польза", "элемент", "минерал"],
+        "готовить": ["кулинария", "блюдо", "рецепт", "приготовление"],
+        "витамин": ["состав", "химия", "нутриент", "польза", "элемент", "минерал", "миллиграмм"],
         "калория": ["состав", "пищевой", "кулинария", "польза"],
-        "завод": ["промышленность", "производство", "переработка", "крахмал"],
-        "сумма": ["финансы", "оплата", "премия", "стоимость", "тариф", "приложение"],
-        "иин": ["реквизит", "застрахованный", "паспорт", "список", "приложение"],
-        "услуга": ["перечень", "помощь", "лечение", "диагностика", "приложение"]
+        "завод": ["промышленность", "производство", "переработка", "крахмал", "спирт"],
+        "сумма": ["финансы", "оплата", "премия", "стоимость", "тариф", "приложение", "тенге", "мрп"],
+        "иин": ["реквизит", "застрахованный", "паспорт", "список", "приложение", "страхователь"],
+        "услуга": ["перечень", "помощь", "лечение", "диагностика", "приложение", "стационар"],
+        "выплата": ["страховой", "случай", "уведомление", "документ", "глава"]
     ]
 
     public init() {}
@@ -88,14 +97,13 @@ public final class SemanticContextMapManager {
         currentTurn = 0
     }
 
-    // MARK: 1. Построение/обновление карты из ответа модели
+    // MARK: 1. Индексация ответа ассистента в карту диалога
 
     public func indexAssistantResponse(userQuery: String, assistantResponse: String) {
         currentTurn += 1
         let cleanResponse = stripThinkBlocks(from: assistantResponse)
         guard !cleanResponse.isEmpty else { return }
 
-        // 1. Определяем корневую сущность из запроса пользователя или первого предложения ответа
         let queryNouns = extractNounsAndLemmas(from: userQuery)
         let responseFirstSentence = cleanResponse.components(separatedBy: CharacterSet(charactersIn: ".!\n")).first ?? ""
         let rootCandidateTitle = extractPrimaryTopicTitle(from: userQuery, fallbackSentence: responseFirstSentence)
@@ -103,7 +111,6 @@ public final class SemanticContextMapManager {
         guard !rootCandidateTitle.isEmpty else { return }
         let rootLemmas = extractAllLemmas(from: rootCandidateTitle)
 
-        // Ищем существующий корень или создаём новый
         let rootIndex: Int
         if let existingIdx = roots.firstIndex(where: { !$0.isDocument && !rootLemmas.isDisjoint(with: $0.entityLemmas) }) {
             rootIndex = existingIdx
@@ -120,10 +127,11 @@ public final class SemanticContextMapManager {
             rootIndex = roots.count - 1
         }
 
-        // 2. Разбиваем ответ на смысловые ветки (по заголовкам Markdown, буллитам или абзацам)
         let extractedBranches = extractBranchesFromText(cleanResponse)
         for branch in extractedBranches {
-            if let bIdx = roots[rootIndex].branches.firstIndex(where: { !$0.keywords.isDisjoint(with: branch.keywords) && $0.title.lowercased() == branch.title.lowercased() }) {
+            if let bIdx = roots[rootIndex].branches.firstIndex(where: {
+                !$0.keywords.isDisjoint(with: branch.keywords) && $0.title.lowercased() == branch.title.lowercased()
+            }) {
                 roots[rootIndex].branches[bIdx].summary = branch.summary
                 roots[rootIndex].branches[bIdx].keywords.formUnion(branch.keywords)
                 roots[rootIndex].branches[bIdx].lastActivatedTurn = currentTurn
@@ -134,57 +142,38 @@ public final class SemanticContextMapManager {
             }
         }
 
-        // Ограничиваем память графа последними 6 корневыми темами
-        if roots.count > 6 {
-            roots.sort { $0.lastActivatedTurn > $1.lastActivatedTurn }
-            roots = Array(roots.prefix(6))
+        // Храним последние 8 корневых сущностей
+        if roots.count > 8 {
+            let docRoots = roots.filter { $0.isDocument }
+            let dialogRoots = roots.filter { !$0.isDocument }
+                .sorted { $0.lastActivatedTurn > $1.lastActivatedTurn }
+                .prefix(6)
+            roots = docRoots + dialogRoots
         }
     }
 
-    // MARK: 2. Построение карты документа при индексации RAG
+    // MARK: 2. Построение структурной карты документа из точных пунктов
 
-    public func indexDocumentStructure(fileName: String, pages: [(pageNumber: Int, text: String)]) {
+    public func indexDocumentClauses(fileName: String, clauses: [ParsedDocumentClause]) {
         let docLemmas = extractAllLemmas(from: fileName)
         var branches: [SemanticBranch] = []
 
-        let sectionRegex = try? NSRegularExpression(
-            pattern: #"(?m)^(?:Глава|Раздел|Статья|Приложение|Пункт|\d+\.)\s*[^\n]{3,90}"#,
-            options: [.caseInsensitive]
-        )
+        for clause in clauses {
+            let titlePrefix = clause.clauseNumber != nil ? "п. \(clause.clauseNumber!): " : ""
+            let branchTitle = "\(titlePrefix)\(clause.title)"
+            let chapterContext = clause.chapter ?? ""
+            let combinedForKeywords = "\(chapterContext) \(branchTitle) \(clause.content)"
+            let kw = extractAllLemmas(from: combinedForKeywords)
 
-        for page in pages {
-            let nsText = page.text as NSString
-            let matches = sectionRegex?.matches(in: page.text, range: NSRange(location: 0, length: nsText.length)) ?? []
-
-            if matches.isEmpty {
-                // Если явных заголовков нет — берём смысловую выжимку страницы
-                let preview = String(page.text.prefix(180)).replacingOccurrences(of: "\n", with: " ")
-                let kw = extractAllLemmas(from: preview)
-                if !kw.isEmpty {
-                    branches.append(SemanticBranch(
-                        title: "Страница \(page.pageNumber)",
-                        keywords: kw,
-                        summary: preview,
-                        pageHint: "Стр. \(page.pageNumber)"
-                    ))
-                }
-            } else {
-                for match in matches {
-                    let heading = nsText.substring(with: match.range).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let afterStart = min(nsText.length, match.range.location + match.range.length)
-                    let contextLen = min(220, nsText.length - afterStart)
-                    let snippet = contextLen > 0 ? nsText.substring(with: NSRange(location: afterStart, length: contextLen)) : ""
-                    let combined = "\(heading) \(snippet)"
-                    let kw = extractAllLemmas(from: combined)
-
-                    branches.append(SemanticBranch(
-                        title: heading,
-                        keywords: kw,
-                        summary: snippet.trimmingCharacters(in: .whitespacesAndNewlines),
-                        pageHint: "Стр. \(page.pageNumber)"
-                    ))
-                }
-            }
+            guard !kw.isEmpty else { continue }
+            branches.append(SemanticBranch(
+                title: branchTitle,
+                keywords: kw,
+                summary: DocumentClauseParser.truncateAtWordBoundary(clause.content, maxChars: 200),
+                pageHint: "Стр. \(clause.pageNumber)",
+                clauseNumber: clause.clauseNumber,
+                lastActivatedTurn: currentTurn
+            ))
         }
 
         roots.removeAll { $0.isDocument && $0.entityName == fileName }
@@ -197,7 +186,11 @@ public final class SemanticContextMapManager {
         ))
     }
 
-    // MARK: 3. Разрешение нового запроса по карте контекста
+    public func removeDocument(fileName: String) {
+        roots.removeAll { $0.isDocument && $0.entityName == fileName }
+    }
+
+    // MARK: 3. Разрешение нового запроса по семантической карте
 
     public func resolveQuery(_ query: String, activeDocumentNames: [String] = []) -> SemanticResolutionResult {
         guard !roots.isEmpty else { return .independentTopic }
@@ -206,7 +199,6 @@ public final class SemanticContextMapManager {
         let queryNouns = extractNounsAndLemmas(from: query)
         let isElliptical = isFollowUpOrEllipticalQuery(query, nouns: queryNouns)
 
-        // Фильтруем корни: диалоговые + только активные документы
         let candidateRoots = roots.filter { !$0.isDocument || activeDocumentNames.contains($0.entityName) }
         guard !candidateRoots.isEmpty else { return .independentTopic }
 
@@ -214,7 +206,7 @@ public final class SemanticContextMapManager {
 
         for root in candidateRoots {
             let rootOverlap = jaccardScore(queryLemmas, root.entityLemmas)
-            let recencyBonus = (root.lastActivatedTurn == currentTurn) ? 0.18 : 0.0
+            let recencyBonus = (!root.isDocument && root.lastActivatedTurn == currentTurn) ? 0.18 : 0.0
 
             if root.branches.isEmpty {
                 let total = rootOverlap + (isElliptical ? recencyBonus : 0.0)
@@ -226,10 +218,15 @@ public final class SemanticContextMapManager {
 
             for branch in root.branches {
                 let branchOverlap = jaccardScore(queryLemmas, branch.keywords)
-                // Если вопрос неполный ("дай самые популярные блюда?"), бонус даётся последнему активному корню
-                let contextLinkBonus = (isElliptical && root.lastActivatedTurn == currentTurn) ? 0.25 : 0.0
-                let score = (branchOverlap * 1.4) + (rootOverlap * 0.8) + contextLinkBonus + recencyBonus
+                let contextLinkBonus = (isElliptical && !root.isDocument && root.lastActivatedTurn == currentTurn) ? 0.24 : 0.0
+                let clauseNumberBonus: Double
+                if let cNum = branch.clauseNumber, query.contains(cNum) {
+                    clauseNumberBonus = 0.45
+                } else {
+                    clauseNumberBonus = 0.0
+                }
 
+                let score = (branchOverlap * 1.4) + (rootOverlap * 0.75) + contextLinkBonus + recencyBonus + clauseNumberBonus
                 if score >= 0.28 {
                     scoredPaths.append((root, branch, min(1.0, score)))
                 }
@@ -241,13 +238,13 @@ public final class SemanticContextMapManager {
             return .independentTopic
         }
 
-        // Проверяем, нет ли второй конкурирующей ветки с близким весом (неоднозначность)
+        // Проверка на неоднозначность (2+ конкурирующие ветки с близким весом)
         if scoredPaths.count >= 2 {
             let second = scoredPaths[1]
-            let isDifferentRoot = best.root.id != second.root.id
-            let isCloseScore = (best.score - second.score) < 0.15
+            let isDifferentBranch = best.branch?.id != second.branch?.id
+            let isCloseScore = (best.score - second.score) < 0.14
 
-            if isElliptical && isCloseScore && (isDifferentRoot || best.score < 0.62) {
+            if isElliptical && isDifferentBranch && isCloseScore && best.score < 0.65 {
                 let clarification = buildClarificationQuestion(first: best, second: second)
                 return .needsClarification(
                     question: clarification,
@@ -256,17 +253,16 @@ public final class SemanticContextMapManager {
             }
         }
 
-        // Если уверенность средняя и вопрос очень короткий/двусмысленный — мягко уточняем
-        if isElliptical && best.score >= 0.32 && best.score < 0.52 {
+        // Если вопрос неполный, а уверенность пограничная — задаём наводящий вопрос
+        if isElliptical && best.score >= 0.30 && best.score < 0.48 {
             let branchLabel = best.branch.map { " («\($0.title)»)" } ?? ""
-            let question = "Уточните, пожалуйста, речь идёт о теме **«\(best.root.entityName)»**\(branchLabel)?"
+            let question = "Уточните, пожалуйста, речь идёт о **«\(best.root.entityName)»**\(branchLabel)?"
             return .needsClarification(question: question, candidates: [(best.root, best.branch)])
         }
 
         return .resolved(root: best.root, branch: best.branch, confidence: best.score)
     }
 
-    /// Формирует компактный системный якорь для LLM (экономит токены и удерживает тему)
     public func formatContextHint(for resolution: SemanticResolutionResult) -> String? {
         switch resolution {
         case .resolved(let root, let branch, _):
@@ -277,13 +273,13 @@ public final class SemanticContextMapManager {
                 return "[КАРТА КОНТЕКСТА: \(root.entityName)]"
             }
         case .needsClarification(let question, _):
-            return "[ИНСТРУКЦИЯ УТОЧНЕНИЯ: Запрос пользователя неоднозначен. Задай короткий наводящий вопрос: «\(question)» и дождись подтверждения.]"
+            return "[ИНСТРУКЦИЯ УТОЧНЕНИЯ: Запрос пользователя неоднозначен. Задай короткий наводящий вопрос: «\(question)» и дождись ответа.]"
         case .independentTopic:
             return nil
         }
     }
 
-    // MARK: - Вспомогательные NLP-методы (Apple NaturalLanguage)
+    // MARK: - NLP-утилиты
 
     private func buildClarificationQuestion(
         first: (root: SemanticRootNode, branch: SemanticBranch?, score: Double),
@@ -297,7 +293,7 @@ public final class SemanticContextMapManager {
     private func isFollowUpOrEllipticalQuery(_ query: String, nouns: Set<String>) -> Bool {
         let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let words = lower.split(separator: " ")
-        let pronouns = ["он", "она", "оно", "они", "его", "её", "их", "это", "этого", "том", "там", "ещё", "еще", "подробнее", "какие", "сколько"]
+        let pronouns = ["он", "она", "оно", "они", "его", "её", "их", "это", "этого", "том", "там", "ещё", "еще", "подробнее", "какие", "сколько", "дай"]
         if words.count <= 6 { return true }
         if words.contains(where: { pronouns.contains(String($0)) }) && nouns.count <= 1 { return true }
         return false
@@ -333,7 +329,7 @@ public final class SemanticContextMapManager {
                 result.append(SemanticBranch(
                     title: currentTitle,
                     keywords: kw,
-                    summary: String(body.prefix(180))
+                    summary: DocumentClauseParser.truncateAtWordBoundary(body, maxChars: 180)
                 ))
             }
             currentBuffer.removeAll()
@@ -343,7 +339,6 @@ public final class SemanticContextMapManager {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
 
-            // Заголовки Markdown (## Кулинария) или жирные пункты списка (- **Кулинария:** ...)
             if line.hasPrefix("#") {
                 flushBranch()
                 currentTitle = line.replacingOccurrences(of: "#", with: "")
