@@ -63,6 +63,7 @@ final class AIChatModel: ObservableObject {
     @Published var isThinking: Bool = false
     private var answerStarted: Bool = false
     private var thinkBuffer: String = ""
+    private var currentStreamedAnswer: String = ""
 
     private var lastUIUpdateTime: UInt64 = 0
     private let uiUpdateIntervalNs: UInt64 = 55_000_000
@@ -393,6 +394,7 @@ final class AIChatModel: ObservableObject {
         self.isThinking = false
         self.answerStarted = false
         self.thinkBuffer = ""
+        self.currentStreamedAnswer = ""
     }
 
     private func finalizeGeneration(
@@ -414,9 +416,10 @@ final class AIChatModel: ObservableObject {
         messages_lock.lock()
         if !messages.isEmpty {
             let idx = messages.endIndex - 1
-            let rawBase = messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let streamedBase = self.currentStreamedAnswer.isEmpty ? messages[idx].text : self.currentStreamedAnswer
+            let rawBase = completionText.count >= streamedBase.count
                 ? completionText
-                : messages[idx].text
+                : streamedBase
             var cleanedText = self.sanitizeAssistantResponse(rawBase)
             if !cleanedText.isEmpty && !sourcesFooter.isEmpty {
                 cleanedText += sourcesFooter
@@ -499,8 +502,11 @@ final class AIChatModel: ObservableObject {
             return false
         }
 
-        let check = check_stop_words(str, &message.text)
+        var candidateText = self.currentStreamedAnswer + str
+        let check = check_stop_words(str, &candidateText)
         if !check {
+            self.currentStreamedAnswer = candidateText
+            message.text = self.currentStreamedAnswer
             update_last_message(&message, force: true)
             self.stop_predict()
             return false
@@ -512,10 +518,11 @@ final class AIChatModel: ObservableObject {
         self.numberOfTokens += 1
 
         if self.answerStarted {
+            self.currentStreamedAnswer += str
             message.state = .predicting
-            message.text += str
+            message.text = self.currentStreamedAnswer
             update_last_message(&message)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
+            VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
             return true
         }
 
@@ -526,10 +533,11 @@ final class AIChatModel: ObservableObject {
             self.isThinking = false
             let after = String(self.thinkBuffer[range.upperBound...])
             self.thinkBuffer = ""
+            self.currentStreamedAnswer = after.trimmingCharacters(in: .whitespacesAndNewlines)
             message.state = .predicting
-            message.text = after.trimmingCharacters(in: .whitespacesAndNewlines)
+            message.text = self.currentStreamedAnswer
             update_last_message(&message, force: true)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
+            VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
             return true
         }
 
@@ -548,10 +556,11 @@ final class AIChatModel: ObservableObject {
             self.answerStarted = true
             let flushed = self.thinkBuffer
             self.thinkBuffer = ""
+            self.currentStreamedAnswer += flushed
             message.state = .predicting
-            message.text += flushed
+            message.text = self.currentStreamedAnswer
             update_last_message(&message, force: true)
-            VoiceAssistantManager.shared.appendStreamingText(message.text, messageID: message.id, isFinal: false)
+            VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
             return true
         }
 
@@ -1024,3 +1033,6 @@ final class AIChatModel: ObservableObject {
         }
     }
 }
+```
+
+Файл `LLMFarm/AIChatModel.swift` готов: накопление потокового ответа теперь ведётся в `currentStreamedAnswer` без потери токенов между кадрами перерисовки интерфейса.
