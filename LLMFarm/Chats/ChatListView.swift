@@ -153,6 +153,20 @@ struct ChatListView: View {
             after_chat_edit = refresh_chat_list
             refresh_chat_list()
         }
+        .onChange(of: aiChatModel.chat_name) { newChatName in
+            guard !newChatName.isEmpty, newChatName != "Not selected" else { return }
+            let updatedList = get_chats_list() ?? []
+            self.chats_previews = updatedList
+            if let matched = updatedList.first(where: { $0["chat"] == newChatName }) {
+                self.chat_selection = matched
+                if let matchedModel = matched["model"], !matchedModel.isEmpty {
+                    self.model_name = matchedModel
+                }
+                if let matchedTitle = matched["title"] {
+                    self.title = matchedTitle
+                }
+            }
+        }
         .navigationTitle("chat.list.title")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
