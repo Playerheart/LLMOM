@@ -17,11 +17,13 @@ struct ChatMemoryRecord: Codable {
     var chatName: String
     var updatedAt: Date
     var activeTopicEntities: [String]
+    var rollingSummary: String
     var recentTurns: [ChatMemoryTurn]
 }
 
-/// Локальное персистентное хранилище контекстной памяти чата с использованием Apple NaturalLanguage (NLTagger)
-/// для точного выделения именованных сущностей (персон, мест, организаций) без словесного мусора.
+/// Локальное персистентное хранилище контекстной памяти чата на диске:
+/// хранит компактную сводку ранних ходов + последние реплики без `<think>` и суррогатов,
+/// чтобы не забивать RAM и сохранять нить разговора при длинных сессиях и переключениях.
 final class ChatMemoryManager {
     static let shared = ChatMemoryManager()
 
@@ -55,7 +57,13 @@ final class ChatMemoryManager {
         guard let url = memoryFileURL(for: chatName),
               let data = try? Data(contentsOf: url),
               let record = try? JSONDecoder().decode(ChatMemoryRecord.self, from: data) else {
-            return ChatMemoryRecord(chatName: chatName, updatedAt: Date(), activeTopicEntities: [], recentTurns: [])
+            return ChatMemoryRecord(
+                chatName: chatName,
+                updatedAt: Date(),
+                activeTopicEntities: [],
+                rollingSummary: "",
+                recentTurns: []
+            )
         }
         return record
     }
@@ -81,6 +89,8 @@ final class ChatMemoryManager {
            let thinkClose = cleaned.range(of: "</think>"),
            thinkOpen.lowerBound < thinkClose.upperBound {
             cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
+        } else if let thinkClose = cleaned.range(of: "</think>") {
+            cleaned.removeSubrange(cleaned.startIndex..<thinkClose.upperBound)
         }
 
         if let footerRange = cleaned.range(of: "\n\n*🔎") {
@@ -90,6 +100,28 @@ final class ChatMemoryManager {
         return cleaned
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func appendTurnToRollingSummary(record: inout ChatMemoryRecord, evictedTurn: ChatMemoryTurn) {
+        let prefix = evictedTurn.role == "user" ? "В" : "О"
+        let snippet = DocumentClauseParser.truncateAtWordBoundary(evictedTurn.text, maxChars: 110)
+        guard !snippet.isEmpty else { return }
+        let entry = "\(prefix): \(snippet)"
+        if record.rollingSummary.isEmpty {
+            record.rollingSummary = entry
+        } else {
+            let combined = "\(record.rollingSummary) | \(entry)"
+            if combined.count > 650 {
+                let startIdx = combined.index(combined.endIndex, offsetBy: -650)
+                if let pipeIdx = combined[startIdx...].firstIndex(of: "|") {
+                    record.rollingSummary = String(combined[combined.index(after: pipeIdx)...]).trimmingCharacters(in: .whitespaces)
+                } else {
+                    record.rollingSummary = String(combined[startIdx...])
+                }
+            } else {
+                record.rollingSummary = combined
+            }
+        }
     }
 
     func syncFromMessagesIfNeeded(chatName: String, messages: [Message]) {
@@ -136,8 +168,9 @@ final class ChatMemoryManager {
         }
 
         record.recentTurns.append(ChatMemoryTurn(id: UUID(), role: "user", text: compact, timestamp: Date()))
-        if record.recentTurns.count > maxRecentTurns {
-            record.recentTurns.removeFirst(record.recentTurns.count - maxRecentTurns)
+        while record.recentTurns.count > maxRecentTurns {
+            let evicted = record.recentTurns.removeFirst()
+            appendTurnToRollingSummary(record: &record, evictedTurn: evicted)
         }
 
         let extracted = extractNamedEntities(from: compact)
@@ -163,8 +196,9 @@ final class ChatMemoryManager {
         }
 
         record.recentTurns.append(ChatMemoryTurn(id: UUID(), role: "assistant", text: compact, timestamp: Date()))
-        if record.recentTurns.count > maxRecentTurns {
-            record.recentTurns.removeFirst(record.recentTurns.count - maxRecentTurns)
+        while record.recentTurns.count > maxRecentTurns {
+            let evicted = record.recentTurns.removeFirst()
+            appendTurnToRollingSummary(record: &record, evictedTurn: evicted)
         }
 
         let lower = compact.lowercased()
@@ -186,8 +220,7 @@ final class ChatMemoryManager {
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// Возвращает 1–2 главные сущности текущей темы разговора (например, «Биг-Бен», «Пушкин»)
-    /// для разрешения местоимений и неполных вопросов («В каком году построено здание?», «Что означает это слово?»).
+    /// Возвращает 1–2 главные сущности текущей темы разговора для разрешения местоимений и неполных вопросов.
     func activeTopicHint(for chatName: String, excluding currentQuery: String) -> String {
         let record = loadMemory(for: chatName)
         let currentLower = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -220,8 +253,7 @@ final class ChatMemoryManager {
         return fallback.joined(separator: " ")
     }
 
-    /// Формирует историю диалога ТОЛЬКО при холодном старте (`nPast == 0`),
-    /// чтобы не дублировать уже загруженный в KV-кэш контекст.
+    /// Формирует компактную историю диалога + сохранённую на диске краткую память ранних ходов.
     func buildColdStartDialogueBlock(
         for chatName: String,
         excluding currentQuery: String,
@@ -235,25 +267,41 @@ final class ChatMemoryManager {
             turns.removeLast()
         }
         let recent = Array(turns.suffix(6))
-        guard !recent.isEmpty else { return "" }
+        guard !recent.isEmpty || !record.rollingSummary.isEmpty else { return "" }
 
-        let header = "Предыдущие сообщения этого диалога:\n"
-        var selectedLines: [String] = []
-        var currentLength = header.count
+        var parts: [String] = []
+        var currentLength = 0
 
-        for turn in recent.reversed() {
-            let label = (turn.role == "user") ? "Пользователь" : "Ассистент"
-            let line = "\(label): \(String(turn.text.prefix(450)))"
-            let addedLength = line.count + (selectedLines.isEmpty ? 0 : 1)
-            if currentLength + addedLength > maxChars {
-                break
+        if !record.rollingSummary.isEmpty {
+            let summaryLine = "Краткая память ранних ходов: \(DocumentClauseParser.truncateAtWordBoundary(record.rollingSummary, maxChars: max(180, maxChars / 3)))"
+            if summaryLine.count < maxChars {
+                parts.append(summaryLine)
+                currentLength += summaryLine.count + 2
             }
-            selectedLines.insert(line, at: 0)
-            currentLength += addedLength
         }
 
-        guard !selectedLines.isEmpty else { return "" }
-        return header + selectedLines.joined(separator: "\n")
+        if !recent.isEmpty {
+            let header = "Предыдущие сообщения этого диалога:"
+            var selectedLines: [String] = []
+            currentLength += header.count + 1
+
+            for turn in recent.reversed() {
+                let label = (turn.role == "user") ? "Пользователь" : "Ассистент"
+                let line = "\(label): \(String(turn.text.prefix(420)))"
+                let addedLength = line.count + 1
+                if currentLength + addedLength > maxChars {
+                    break
+                }
+                selectedLines.insert(line, at: 0)
+                currentLength += addedLength
+            }
+
+            if !selectedLines.isEmpty {
+                parts.append(header + "\n" + selectedLines.joined(separator: "\n"))
+            }
+        }
+
+        return parts.joined(separator: "\n\n")
     }
 
     // MARK: - Выделение именованных сущностей через Apple NaturalLanguage
@@ -261,7 +309,6 @@ final class ChatMemoryManager {
     private func extractNamedEntities(from text: String) -> [String] {
         var entities: [String] = []
 
-        // 1. Названия в кавычках («Евгений Онегин», «Биг-Бен»)
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         for regex in Self.quoteRegexes {
@@ -274,7 +321,6 @@ final class ChatMemoryManager {
             }
         }
 
-        // 2. Именованные сущности (Персоны, Географические названия, Организации) через NLTagger
         let tagger = NLTagger(tagSchemes: [.nameType])
         tagger.string = text
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
@@ -290,7 +336,6 @@ final class ChatMemoryManager {
             return entities.count < 4
         }
 
-        // 3. Дефисные имена собственные (например, Биг-Бен, Олд-Бейли, Санкт-Петербург)
         if let hyphenRegex = Self.hyphenRegex {
             let matches = hyphenRegex.matches(in: text, range: fullRange)
             for match in matches.prefix(2) {
