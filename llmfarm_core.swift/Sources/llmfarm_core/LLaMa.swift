@@ -76,7 +76,6 @@ public final class LLaMa {
         unload()
     }
 
-    /// Инициализирует Metal/GGML бэкенд строго в фоновом потоке (никогда не блокируя UI при первом запуске).
     public static func ensureBackendInitialized() {
         backendLock.lock()
         defer { backendLock.unlock() }
@@ -87,7 +86,6 @@ public final class LLaMa {
         }
     }
 
-    /// Фоновый прогрев Metal-шейдеров и GGML при старте приложения, чтобы первая загрузка модели начиналась мгновенно.
     public static func warmUpBackendInBackground() {
         DispatchQueue.global(qos: .utility).async {
             ensureBackendInitialized()
@@ -124,8 +122,6 @@ public final class LLaMa {
         nPast = 0
     }
 
-    /// Откатывает KV-кэш до указанной позиции (используется при повторном вопросе после смены тумблеров Web/RAG,
-    /// чтобы неудачный предыдущий ответ не влиял на новую генерацию по инерции).
     public func rewindContext(toPos targetPos: Int32) {
         let clampedPos = max(0, min(targetPos, nPast))
         guard clampedPos < nPast else { return }
@@ -675,6 +671,40 @@ public final class LLaMa {
         }
     }
 
+    /// Гарантированно закрывает прерванный ход ассистента в KV-кэше (включая незакрытый <think> и токен EOG + \n),
+    /// чтобы следующий запрос пользователя не обрывался мгновенно в 0 токенов.
+    private func closeInterruptedAssistantTurnInCache(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        hasUnclosedThink: Bool,
+        batch: inout llama_batch
+    ) {
+        var closingSequence = ""
+        if hasUnclosedThink {
+            closingSequence += "\n</think>\n"
+        }
+        if let stopStr = contextParams.reverse_prompt.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            closingSequence += stopStr
+        }
+
+        if !closingSequence.isEmpty {
+            let closingTokens = tokenize(text: closingSequence, addBos: false, parseSpecial: true)
+            for tok in closingTokens {
+                decodeSingleTokenIntoCache(ctx: ctx, token: tok, pos: &nPast, batch: &batch)
+            }
+        } else {
+            let eos = llama_vocab_eos(vocab)
+            if eos != LLAMA_TOKEN_NULL {
+                decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
+            }
+        }
+
+        let newlineTokens = tokenize(text: "\n", addBos: false, parseSpecial: false)
+        for tok in newlineTokens {
+            decodeSingleTokenIntoCache(ctx: ctx, token: tok, pos: &nPast, batch: &batch)
+        }
+    }
+
     private func decodeTokensChunked(
         ctx: OpaquePointer,
         tokens: [llama_token],
@@ -726,7 +756,6 @@ public final class LLaMa {
         var fullResponse = ""
         var stepStart = DispatchTime.now()
 
-        // Первый токен берётся из логитов уже декодированного промпта основной модели
         var curToken = llama_sampler_sample(sampler, ctx, -1)
         llama_sampler_accept(sampler, curToken)
 
@@ -751,7 +780,6 @@ public final class LLaMa {
 
             if shouldExit() { break }
 
-            // 1. Генерируем до nDraftMax черновых токенов лёгкой draft-моделью (greedy)
             var draftTokens: [llama_token] = []
             var dLastToken = curToken
 
@@ -783,7 +811,6 @@ public final class LLaMa {
                 dLastToken = bestId
             }
 
-            // 2. Верифицируем [curToken] + draftTokens одним батчем в основной модели
             let verifyTokens = [curToken] + draftTokens
             let baseTargetPos = nPast
             batch.n_tokens = 0
@@ -828,7 +855,6 @@ public final class LLaMa {
                 }
             }
 
-            // 3. Откатываем лишние позиции KV-кэша в обеих моделях
             let validTargetPast = baseTargetPos + Int32(nAccepted + 1)
             let totalDecodedTargetPast = baseTargetPos + Int32(verifyTokens.count)
             if validTargetPast < totalDecodedTargetPast {
@@ -850,10 +876,13 @@ public final class LLaMa {
         }
 
         if shouldExit() {
-            let eos = llama_vocab_eos(vocab)
-            if eos != LLAMA_TOKEN_NULL {
-                decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
-            }
+            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            closeInterruptedAssistantTurnInCache(
+                ctx: ctx,
+                vocab: vocab,
+                hasUnclosedThink: hasUnclosedThink,
+                batch: &batch
+            )
         }
 
         onComplete(fullResponse)
@@ -1006,13 +1035,15 @@ public final class LLaMa {
             nPast += 1
         }
 
-        // Если генерация была прервана пользователем или stop_word до естественного EOG,
-        // закрываем реплику ассистента токеном EOS в KV-кэше, чтобы следующий ход не сливался с незакрытым ответом.
+        // При любой принудительной остановке корректно закрываем ход ассистента в KV-кэше
         if shouldExit() {
-            let eos = llama_vocab_eos(vocab)
-            if eos != LLAMA_TOKEN_NULL {
-                decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
-            }
+            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            closeInterruptedAssistantTurnInCache(
+                ctx: ctx,
+                vocab: vocab,
+                hasUnclosedThink: hasUnclosedThink,
+                batch: &batch
+            )
         }
 
         onComplete(fullResponse)
