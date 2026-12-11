@@ -32,6 +32,12 @@ public struct ModelContextParams {
     public var clip_model_path: String? = nil
     public var lora_adapters: [[String: Any]] = []
 
+    // Speculative Decoding (Draft model / MTP)
+    public var draft_model_path: String? = nil
+    public var draft_n_max: Int32 = 4
+    public var draft_p_min: Float = 0.75
+    public var use_mtp: Bool = true
+
     public var save_load_state: Bool = false
     public var state_dump_path: String = ""
 
@@ -119,6 +125,19 @@ public func get_model_context_param_by_config(_ config: [String: AnyObject]) -> 
     if let loras = config["lora_adapters"] as? [[String: Any]] {
         params.lora_adapters = loras
     }
+
+    if let draft = config["draft_model"] as? String, !draft.isEmpty, draft != "<None>" {
+        params.draft_model_path = draft
+    } else if let draftPath = config["draft_model_path"] as? String, !draftPath.isEmpty, draftPath != "<None>" {
+        params.draft_model_path = draftPath
+    }
+    if let dMax = config["draft_n_max"] as? Int32 { params.draft_n_max = dMax }
+    else if let dMax = config["draft_n_max"] as? Int { params.draft_n_max = Int32(dMax) }
+
+    if let dPMin = config["draft_p_min"] as? Double { params.draft_p_min = Float(dPMin) }
+    else if let dPMin = config["draft_p_min"] as? Float { params.draft_p_min = dPMin }
+
+    if let useMtp = config["use_mtp"] as? Bool { params.use_mtp = useMtp }
 
     return params
 }
