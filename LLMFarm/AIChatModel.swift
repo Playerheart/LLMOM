@@ -68,7 +68,7 @@ final class AIChatModel: ObservableObject {
 
     public var ragUrl: URL
     private var ragTop: Int = 3
-    private var chunkSize: Int = 850
+    private var chunkSize: Int = 900
     private var chunkOverlap: Int = 160
     private var currentModel: EmbeddingModelType = .minilmMultiQA
     private var comparisonAlgorithm: SimilarityMetricType = .dotproduct
@@ -110,6 +110,7 @@ final class AIChatModel: ObservableObject {
     public func ResetRAGUrl() {
         let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
         ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
+        semanticMap.bindStorageDirectory(ragUrl)
     }
 
     public func invalidatePrefixCache() {
@@ -117,6 +118,82 @@ final class AIChatModel: ObservableObject {
         lastTurnSnippetSignatures.removeAll()
         turnsSinceLastHeavyContext = 0
         previousTurnTopicLemmas.removeAll()
+    }
+
+    /// Создаёт новый чат на базе текущих параметров/модели (сохраняя загруженную модель в памяти при совпадении модели)
+    /// и возвращает словарь чата для перехода в него.
+    public func createNewChatSession(
+        titlePrefix: String = "RAG",
+        icon: String = "doc.text.magnifyingglass"
+    ) -> Dictionary<String, String>? {
+        self.stop_predict()
+
+        let baseConfig: Dictionary<String, AnyObject> = getChatInfo(self.chat_name)
+            ?? getChatInfo("demo")
+            ?? [:]
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd.MM HH:mm"
+        let timeStamp = formatter.string(from: Date())
+        let newTitle = "\(titlePrefix) • \(timeStamp)"
+
+        let newChatFileName = "\(titlePrefix.lowercased())_\(UUID().uuidString.prefix(6))"
+        var newConfig = baseConfig
+        newConfig["title"] = newTitle as AnyObject
+        newConfig["icon"] = icon as AnyObject
+
+        let modelName = (newConfig["model"] as? String) ?? self.model_name
+        if !modelName.isEmpty {
+            newConfig["model"] = modelName as AnyObject
+        }
+
+        if let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let chatJsonURL = docsDir.appendingPathComponent("\(newChatFileName).json")
+            if let data = try? JSONSerialization.data(withJSONObject: newConfig, options: [.prettyPrinted]) {
+                try? data.write(to: chatJsonURL, options: .atomic)
+            }
+            let chatFolderURL = docsDir.appendingPathComponent("documents").appendingPathComponent(newChatFileName)
+            try? FileManager.default.createDirectory(at: chatFolderURL, withIntermediateDirectories: true)
+        }
+
+        save_chat_history([], newChatFileName + ".json")
+
+        let selection: Dictionary<String, String> = [
+            "chat": newChatFileName,
+            "title": newTitle,
+            "icon": icon,
+            "model": modelName,
+            "mmodal": self.is_mmodal ? "1" : "0"
+        ]
+
+        // Сохраняем активную модель в памяти, если загружена та же модель
+        let keepLoadedModel = (self.chat?.model != nil && self.chat?.model?.context != nil && self.model_name == modelName)
+        let existingChat = keepLoadedModel ? self.chat : nil
+
+        self.chat_name = newChatFileName
+        self.Title = newTitle
+        self.replaceMessagesSafe([])
+        self.invalidatePrefixCache()
+        self.semanticMap.reset()
+        self.state_dump_path = get_state_path_by_chat_name(newChatFileName) ?? ""
+        self.ragIndexLoaded = false
+
+        if let existingChat, let existingModel = existingChat.model {
+            existingChat.chatName = newChatFileName
+            existingModel.chatName = newChatFileName
+            existingModel.nPast = 0
+            if let ctx = existingModel.context {
+                let mem = llama_get_memory(ctx)
+                llama_memory_clear(mem, true)
+            }
+            self.chat = existingChat
+        } else {
+            self.chat = nil
+        }
+
+        self.ResetRAGUrl()
+        self.AI_typing += 1
+        return selection
     }
 
     public func refreshRAGDocumentsState() async {
@@ -150,7 +227,6 @@ final class AIChatModel: ObservableObject {
         lastTurnSnippetSignatures.removeAll()
     }
 
-    /// Загружает RAG-индекс из директории чата и при необходимости доиндексирует документы из манифеста.
     public func LoadRAGIndex(ragURL: URL) async {
         updateIndexComponents(
             currentModel: self.currentModel,
@@ -404,7 +480,7 @@ final class AIChatModel: ObservableObject {
             model_context_param.grammar_path = get_grammar_path_by_name(grammar)
         }
 
-        self.chunkSize = max(chat_config["chunk_size"] as? Int ?? self.chunkSize, 850)
+        self.chunkSize = max(chat_config["chunk_size"] as? Int ?? self.chunkSize, 900)
         self.chunkOverlap = max(chat_config["chunk_overlap"] as? Int ?? self.chunkOverlap, 160)
         self.ragTop = min(max(chat_config["rag_top"] as? Int ?? self.ragTop, 2), 4)
         self.currentModel = getCurrentModelFromStr(chat_config["current_model"] as? String ?? "")
@@ -543,7 +619,6 @@ final class AIChatModel: ObservableObject {
                 reason: finalReason,
                 durationSec: self.total_sec
             )
-            // Защита от нулевой генерации после прерванного KV-кэша: откатываем хвост и делаем 1 повторный проход
             if self.emptyGenerationRetryCount < 1, let chatModel = self.chat?.model {
                 self.emptyGenerationRetryCount += 1
                 chatModel.rewindContext(toPos: self.nPastBeforeLastTurn)
@@ -810,7 +885,7 @@ final class AIChatModel: ObservableObject {
         let availableTokens = max(160, totalTokens - usedTokens - reserveForReplyTokens)
         let avgCharsPerToken = 2.25
         let rawChars = Int(Double(availableTokens) * avgCharsPerToken)
-        return min(max(rawChars, 420), 4200)
+        return min(max(rawChars, 420), 4400)
     }
 
     // MARK: - Детектор смены темы для мгновенного сброса ротации
@@ -899,7 +974,6 @@ final class AIChatModel: ObservableObject {
         )
     }
 
-    /// Проверяет, имеет ли смысл давать модели право вызывать [SEARCH: ...] (отсекает школьные/общие вопросы)
     private func shouldOfferAgenticWebSearch(for query: String) -> Bool {
         let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if lower.count < 8 { return false }
@@ -1010,7 +1084,6 @@ final class AIChatModel: ObservableObject {
         let activeDocs = useRag ? self.ragDocuments.filter { $0.isSelected } : []
         let activeDocNames = activeDocs.map { $0.fileName }
 
-        // Разрешаем запрос по семантической карте диалога и документов
         let semanticResolution = self.semanticMap.resolveQuery(in_text, activeDocumentNames: activeDocNames)
         let semanticHint = self.semanticMap.formatContextHint(for: semanticResolution)
         var preferredPageHint: String? = nil
@@ -1021,7 +1094,7 @@ final class AIChatModel: ObservableObject {
         let requiresImmediateWeb = useWebSearch && self.queryRequiresImmediateFreshness(in_text)
         let enableAgenticProbe = useWebSearch && !requiresImmediateWeb && self.shouldOfferAgenticWebSearch(for: in_text)
 
-        let passportBudget = activeDocs.isEmpty ? 0 : min(650, dynamicBudgetChars / 5)
+        let passportBudget = activeDocs.isEmpty ? 0 : min(700, dynamicBudgetChars / 5)
         let prefixBundle = self.resolveCachedPrefix(
             rawSystemPrompt: system_prompt,
             includeWebSearchInstruction: enableAgenticProbe && chatModel.nPast == 0,
@@ -1345,7 +1418,7 @@ final class AIChatModel: ObservableObject {
                 query: query,
                 prefixPassportBlock: prefixPassportBlock,
                 preferredPageHint: preferredPageHint,
-                maxChars: max(250, ragBudget)
+                maxChars: max(280, ragBudget)
             )
             if !ragContext.isEmpty {
                 supplementalBlocks.append(ragContext)
@@ -1504,7 +1577,7 @@ final class AIChatModel: ObservableObject {
         if trimmed.count <= maxChars {
             return trimmed
         }
-        return String(trimmed.prefix(maxChars))
+        return DocumentClauseParser.truncateAtWordBoundary(trimmed, maxChars: maxChars)
     }
 
     private func sanitizeAssistantResponse(_ raw: String) -> String {
