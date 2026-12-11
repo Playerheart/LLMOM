@@ -25,6 +25,12 @@ public final class LLaMa {
     public var context: OpaquePointer? = nil
     public var vocab: OpaquePointer? = nil
 
+    // Speculative decoding (Draft model)
+    public var draftModel: OpaquePointer? = nil
+    public var draftContext: OpaquePointer? = nil
+    public var draftVocab: OpaquePointer? = nil
+    public var nPastDraft: Int32 = 0
+
     public var modelPath: String
     public var contextParams: ModelContextParams
     public var sampleParams: ModelSampleParams
@@ -69,6 +75,17 @@ public final class LLaMa {
         }
         loadedLoraAdapters.removeAll()
 
+        if let dCtx = draftContext {
+            llama_free(dCtx)
+            draftContext = nil
+        }
+        if let dMdl = draftModel {
+            llama_model_free(dMdl)
+            draftModel = nil
+        }
+        draftVocab = nil
+        nPastDraft = 0
+
         if let ctx = context {
             llama_free(ctx)
             context = nil
@@ -102,25 +119,75 @@ public final class LLaMa {
         return Int32(max(2, min(cores - 1, 6)))
     }
 
+    private func resolveLoadMode() -> llama_load_mode {
+        #if os(iOS)
+        return contextParams.mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE
+        #else
+        if contextParams.mmap && contextParams.mlock {
+            return LLAMA_LOAD_MODE_MMAP_MLOCK
+        } else if contextParams.mlock {
+            return LLAMA_LOAD_MODE_MLOCK
+        } else if contextParams.mmap {
+            return LLAMA_LOAD_MODE_MMAP
+        } else {
+            return LLAMA_LOAD_MODE_NONE
+        }
+        #endif
+    }
+
+    private func resolveDraftModelFullPath() -> String? {
+        guard let raw = contextParams.draft_model_path, !raw.isEmpty else { return nil }
+        if FileManager.default.fileExists(atPath: raw) {
+            return raw
+        }
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let candidate = docs.appendingPathComponent("models").appendingPathComponent(raw).path
+            if FileManager.default.fileExists(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func loadDraftModelIfConfigured() {
+        guard let draftPath = resolveDraftModelFullPath() else { return }
+
+        var dmparams = llama_model_default_params()
+        dmparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
+        dmparams.load_mode = resolveLoadMode()
+
+        guard let loadedDraft = llama_model_load_from_file(draftPath, dmparams) else {
+            return
+        }
+
+        var dcparams = llama_context_default_params()
+        let threads = optimalThreadCount()
+        dcparams.n_ctx = UInt32(max(contextParams.context, 512))
+        dcparams.n_batch = UInt32(max(contextParams.n_batch, 32))
+        dcparams.n_ubatch = UInt32(max(contextParams.n_ubatch, 32))
+        dcparams.n_threads = threads
+        dcparams.n_threads_batch = threads
+        dcparams.flash_attn_type = contextParams.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
+        dcparams.type_k = GGML_TYPE_Q8_0
+        dcparams.type_v = GGML_TYPE_Q8_0
+
+        guard let loadedDraftCtx = llama_init_from_model(loadedDraft, dcparams) else {
+            llama_model_free(loadedDraft)
+            return
+        }
+
+        self.draftModel = loadedDraft
+        self.draftContext = loadedDraftCtx
+        self.draftVocab = llama_model_get_vocab(loadedDraft)
+        self.nPastDraft = 0
+    }
+
     public func loadModelSync() throws {
         unload()
 
         var mparams = llama_model_default_params()
         mparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
-
-        #if os(iOS)
-        mparams.load_mode = contextParams.mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE
-        #else
-        if contextParams.mmap && contextParams.mlock {
-            mparams.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK
-        } else if contextParams.mlock {
-            mparams.load_mode = LLAMA_LOAD_MODE_MLOCK
-        } else if contextParams.mmap {
-            mparams.load_mode = LLAMA_LOAD_MODE_MMAP
-        } else {
-            mparams.load_mode = LLAMA_LOAD_MODE_NONE
-        }
-        #endif
+        mparams.load_mode = resolveLoadMode()
 
         var progressBoxPtr: UnsafeMutableRawPointer? = nil
         if let cb = modelLoadProgressCallback {
@@ -170,6 +237,7 @@ public final class LLaMa {
         self.context = loadedCtx
         self.nPast = 0
 
+        loadDraftModelIfConfigured()
         applyLoraAdapters()
         restoreStateIfNeeded()
 
@@ -510,12 +578,53 @@ public final class LLaMa {
                 nPast = 0
             }
         }
+
+        if let dCtx = draftContext {
+            let dCtxLen = Int32(llama_n_ctx(dCtx))
+            if nPastDraft + incomingTokensCount + safetyMargin >= dCtxLen {
+                let dMem = llama_get_memory(dCtx)
+                llama_memory_clear(dMem, true)
+                nPastDraft = 0
+            }
+        }
+    }
+
+    private func decodeTokensChunked(
+        ctx: OpaquePointer,
+        tokens: [llama_token],
+        startPos: inout Int32,
+        batch: inout llama_batch,
+        batchSize: Int,
+        logitsOnLastOnly: Bool,
+        shouldExit: () -> Bool
+    ) -> Bool {
+        var idx = 0
+        while idx < tokens.count {
+            if shouldExit() { return false }
+            let chunkEnd = min(idx + batchSize, tokens.count)
+            batch.n_tokens = 0
+            for i in idx..<chunkEnd {
+                let pos = Int(batch.n_tokens)
+                batch.token[pos] = tokens[i]
+                batch.pos[pos] = startPos + Int32(i - idx)
+                batch.n_seq_id[pos] = 1
+                batch.seq_id[pos]![0] = 0
+                batch.logits[pos] = (!logitsOnLastOnly || i == tokens.count - 1) ? 1 : 0
+                batch.n_tokens += 1
+            }
+            if llama_decode(ctx, batch) != 0 {
+                return false
+            }
+            startPos += Int32(chunkEnd - idx)
+            idx = chunkEnd
+        }
+        return true
     }
 
     @discardableResult
     public func Predict(
         _ prompt: String,
-        _ tokenCallback: (String, Double) -> Bool,
+        _ tokenCallback: @escaping (String, Double) -> Bool,
         system_prompt: String? = nil,
         img_path: String? = nil
     ) throws -> String {
@@ -568,35 +677,19 @@ public final class LLaMa {
         var batch = llama_batch_init(Int32(batchSize), 0, 1)
         defer { llama_batch_free(batch) }
 
-        var idx = 0
-        while idx < promptTokens.count {
-            if shouldExit() {
-                onComplete("")
-                return
-            }
-
-            let chunkEnd = min(idx + batchSize, promptTokens.count)
-            batch.n_tokens = 0
-            for i in idx..<chunkEnd {
-                let pos = Int(batch.n_tokens)
-                batch.token[pos] = promptTokens[i]
-                batch.pos[pos] = nPast + Int32(i - idx)
-                batch.n_seq_id[pos] = 1
-                batch.seq_id[pos]![0] = 0
-                batch.logits[pos] = (i == promptTokens.count - 1) ? 1 : 0
-                batch.n_tokens += 1
-            }
-
-            let decodeStatus = llama_decode(ctx, batch)
-            if decodeStatus != 0 {
-                onComplete("")
-                return
-            }
-
-            nPast += Int32(chunkEnd - idx)
-            _ = evalCallback?(0)
-            idx = chunkEnd
+        if !decodeTokensChunked(
+            ctx: ctx,
+            tokens: promptTokens,
+            startPos: &nPast,
+            batch: &batch,
+            batchSize: batchSize,
+            logitsOnLastOnly: true,
+            shouldExit: shouldExit
+        ) {
+            onComplete("")
+            return
         }
+        _ = evalCallback?(0)
 
         guard let sampler = buildSamplerChain() else {
             onComplete("")
@@ -604,21 +697,49 @@ public final class LLaMa {
         }
         defer { llama_sampler_free(sampler) }
 
+        // Speculative Decoding (Draft model) path
+        if let dCtx = draftContext, let dVocab = draftVocab, contextParams.draft_n_max > 0 {
+            let dMem = llama_get_memory(dCtx)
+            llama_memory_clear(dMem, true)
+            nPastDraft = 0
+
+            if decodeTokensChunked(
+                ctx: dCtx,
+                tokens: promptTokens,
+                startPos: &nPastDraft,
+                batch: &batch,
+                batchSize: batchSize,
+                logitsOnLastOnly: true,
+                shouldExit: shouldExit
+            ) {
+                runSpeculativeLoop(
+                    ctx: ctx,
+                    vocab: vocab,
+                    dCtx: dCtx,
+                    dVocab: dVocab,
+                    sampler: sampler,
+                    batch: &batch,
+                    batchSize: batchSize,
+                    shouldExit: shouldExit,
+                    onToken: onToken,
+                    onComplete: onComplete
+                )
+                return
+            }
+        }
+
+        // Standard autoregressive decoding loop
         let nCtx = Int32(llama_n_ctx(ctx))
         var fullResponse = ""
         var stepStart = DispatchTime.now()
 
         while nPast < nCtx - 4 {
-            if shouldExit() {
-                break
-            }
+            if shouldExit() { break }
 
             let newTokenId = llama_sampler_sample(sampler, ctx, -1)
             llama_sampler_accept(sampler, newTokenId)
 
-            if llama_vocab_is_eog(vocab, newTokenId) {
-                break
-            }
+            if llama_vocab_is_eog(vocab, newTokenId) { break }
 
             if !skipTokens.contains(newTokenId) {
                 let piece = tokenToString(newTokenId)
@@ -631,9 +752,7 @@ public final class LLaMa {
                 }
             }
 
-            if shouldExit() {
-                break
-            }
+            if shouldExit() { break }
 
             batch.n_tokens = 1
             batch.token[0] = newTokenId
@@ -642,10 +761,145 @@ public final class LLaMa {
             batch.seq_id[0]![0] = 0
             batch.logits[0] = 1
 
-            if llama_decode(ctx, batch) != 0 {
-                break
-            }
+            if llama_decode(ctx, batch) != 0 { break }
             nPast += 1
+        }
+
+        onComplete(fullResponse)
+    }
+
+    private func runSpeculativeLoop(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        dCtx: OpaquePointer,
+        dVocab: OpaquePointer,
+        sampler: UnsafeMutablePointer<llama_sampler>,
+        batch: inout llama_batch,
+        batchSize: Int,
+        shouldExit: @escaping () -> Bool,
+        onToken: @escaping (String, Double) -> Void,
+        onComplete: @escaping (String) -> Void
+    ) {
+        let nCtx = Int32(llama_n_ctx(ctx))
+        let nDraftMax = Int(min(max(contextParams.draft_n_max, 1), 8))
+        let draftSampler = llama_sampler_init_greedy()
+        defer { if let ds = draftSampler { llama_sampler_free(ds) } }
+
+        var fullResponse = ""
+        var stepStart = DispatchTime.now()
+
+        func emitAcceptedToken(_ token: llama_token) -> Bool {
+            if llama_vocab_is_eog(vocab, token) {
+                return false
+            }
+            if !skipTokens.contains(token) {
+                let piece = tokenToString(token)
+                if !piece.isEmpty {
+                    let now = DispatchTime.now()
+                    let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                    stepStart = now
+                    fullResponse += piece
+                    onToken(piece, dt)
+                }
+            }
+            return !shouldExit()
+        }
+
+        // Первый токен сэмплируем из уже декодированного промпта
+        var lastTargetToken = llama_sampler_sample(sampler, ctx, -1)
+        llama_sampler_accept(sampler, lastTargetToken)
+
+        if !emitAcceptedToken(lastTargetToken) {
+            onComplete(fullResponse)
+            return
+        }
+
+        while nPast < nCtx - Int32(nDraftMax + 8) {
+            if shouldExit() { break }
+
+            // 1. Набрасываем до nDraftMax черновых токенов на быстрой draft-модели
+            var draftTokens: [llama_token] = []
+            var draftFeedToken = lastTargetToken
+
+            for _ in 0..<nDraftMax {
+                batch.n_tokens = 1
+                batch.token[0] = draftFeedToken
+                batch.pos[0] = nPastDraft
+                batch.n_seq_id[0] = 1
+                batch.seq_id[0]![0] = 0
+                batch.logits[0] = 1
+
+                if llama_decode(dCtx, batch) != 0 { break }
+                nPastDraft += 1
+
+                guard let ds = draftSampler else { break }
+                let cand = llama_sampler_sample(ds, dCtx, -1)
+                if llama_vocab_is_eog(dVocab, cand) { break }
+
+                draftTokens.append(cand)
+                draftFeedToken = cand
+            }
+
+            // 2. Подаём lastTargetToken + все draftTokens в основную модель одним батчем
+            let verifyTokens = [lastTargetToken] + draftTokens
+            let baseTargetPos = nPast
+            batch.n_tokens = 0
+            for (i, tok) in verifyTokens.enumerated() {
+                batch.token[i] = tok
+                batch.pos[i] = baseTargetPos + Int32(i)
+                batch.n_seq_id[i] = 1
+                batch.seq_id[i]![0] = 0
+                batch.logits[i] = 1
+                batch.n_tokens += 1
+            }
+
+            if llama_decode(ctx, batch) != 0 { break }
+
+            // 3. Верифицируем каждый черновой токен по логитам основной модели
+            var nAccepted = 0
+            var nextToken: llama_token = 0
+            var hitEog = false
+
+            for i in 0..<verifyTokens.count {
+                let sampled = llama_sampler_sample(sampler, ctx, Int32(i))
+                llama_sampler_accept(sampler, sampled)
+
+                if i < draftTokens.count && sampled == draftTokens[i] {
+                    nAccepted += 1
+                    if !emitAcceptedToken(sampled) {
+                        hitEog = true
+                        break
+                    }
+                } else {
+                    nextToken = sampled
+                    if !emitAcceptedToken(sampled) {
+                        hitEog = true
+                    }
+                    break
+                }
+            }
+
+            // Корректируем KV-кэш основной модели до фактически принятой длины (1 + nAccepted + бонус)
+            let validTargetPast = baseTargetPos + Int32(nAccepted + 1)
+            let totalDecodedTargetPast = baseTargetPos + Int32(verifyTokens.count)
+            if validTargetPast < totalDecodedTargetPast {
+                let mem = llama_get_memory(ctx)
+                _ = llama_memory_seq_rm(mem, 0, validTargetPast, totalDecodedTargetPast)
+            }
+            nPast = validTargetPast
+
+            // Синхронизируем KV-кэш draft-модели: откатываем непринятые хвосты
+            let targetDraftPast = nPast - 1
+            if targetDraftPast < nPastDraft {
+                let dMem = llama_get_memory(dCtx)
+                _ = llama_memory_seq_rm(dMem, 0, targetDraftPast, nPastDraft)
+                nPastDraft = targetDraftPast
+            }
+
+            if hitEog || shouldExit() { break }
+
+            // Если все черновые токены совпали, nextToken уже был сэмплирован на последнем шаге (i == draftTokens.count)
+            lastTargetToken = nextToken
         }
 
         onComplete(fullResponse)
