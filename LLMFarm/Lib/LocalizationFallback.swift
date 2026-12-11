@@ -117,6 +117,9 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chatSettings.section.other": "Дополнительно",
         "chatSettings.section.appManage": "Управление приложением",
         "chatSettings.autoSummary.title": "Автоматическая конфигурация",
+        "chatSettings.autoSummary.draftMode": "Режим черновика (draft-mtp):",
+        "chatSettings.autoSummary.draftActive": "Активно",
+        "chatSettings.autoSummary.draftInactive": "Не активно",
         "chatSettings.autoSummary.preset": "Профиль модели:",
         "chatSettings.autoSummary.precision": "Точность ответа:",
         "chatSettings.advanced.open": "Продвинутые настройки",
@@ -388,6 +391,9 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "chatSettings.section.other": "Other Settings",
         "chatSettings.section.appManage": "App & Models",
         "chatSettings.autoSummary.title": "Automatic Configuration",
+        "chatSettings.autoSummary.draftMode": "Draft prediction (draft-mtp):",
+        "chatSettings.autoSummary.draftActive": "Active",
+        "chatSettings.autoSummary.draftInactive": "Inactive",
         "chatSettings.autoSummary.preset": "Detected family:",
         "chatSettings.autoSummary.precision": "Accuracy profile:",
         "chatSettings.advanced.open": "Advanced Settings",
@@ -594,6 +600,8 @@ struct InferenceDiagnosticRecord: Identifiable, Codable {
     let topP: Float
     let topK: Int32
     let repeatPenalty: Float
+    let mtpActive: Bool
+    let speculativeMode: String
     let promptLengthChars: Int
     let systemPromptPreview: String
     let userPromptPreview: String
@@ -634,6 +642,8 @@ final class InferenceDiagnosticsManager: ObservableObject {
     private var activeTopP: Float = 0.0
     private var activeTopK: Int32 = 0
     private var activeRepeatPenalty: Float = 1.0
+    private var activeMtpActive: Bool = false
+    private var activeSpeculativeMode: String = "off"
     private var activePromptChars: Int = 0
     private var activeSystemPreview: String = ""
     private var activeUserPreview: String = ""
@@ -650,7 +660,9 @@ final class InferenceDiagnosticsManager: ObservableObject {
         promptText: String,
         systemPrompt: String?,
         contextParams: ModelAndContextParams,
-        sampleParams: ModelSampleParams
+        sampleParams: ModelSampleParams,
+        mtpActive: Bool = false,
+        speculativeMode: String = "off"
     ) {
         lock.lock()
         defer { lock.unlock() }
@@ -664,6 +676,8 @@ final class InferenceDiagnosticsManager: ObservableObject {
         activeTopP = sampleParams.top_p
         activeTopK = sampleParams.top_k
         activeRepeatPenalty = sampleParams.repeat_penalty
+        activeMtpActive = mtpActive
+        activeSpeculativeMode = speculativeMode
         activePromptChars = promptText.count
         activeSystemPreview = String((systemPrompt ?? "").prefix(300))
         activeUserPreview = String(promptText.prefix(500))
@@ -720,6 +734,8 @@ final class InferenceDiagnosticsManager: ObservableObject {
             topP: activeTopP,
             topK: activeTopK,
             repeatPenalty: activeRepeatPenalty,
+            mtpActive: activeMtpActive,
+            speculativeMode: activeSpeculativeMode,
             promptLengthChars: activePromptChars,
             systemPromptPreview: activeSystemPreview,
             userPromptPreview: activeUserPreview,
