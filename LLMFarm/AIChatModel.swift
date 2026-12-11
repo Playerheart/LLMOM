@@ -53,6 +53,8 @@ final class AIChatModel: ObservableObject {
     private var lastTurnSnippetSignatures: Set<String> = []
     private var turnsSinceLastHeavyContext: Int = 0
     private var previousTurnTopicLemmas: Set<String> = []
+    private var lastUserQueryNormalized: String = ""
+    private var nPastBeforeLastTurn: Int32 = 0
 
     // Состояние Agentic Web Search (модель сначала опирается на свои знания и сама решает, нужен ли поиск в сети)
     private var agenticProbeActive: Bool = false
@@ -60,7 +62,7 @@ final class AIChatModel: ObservableObject {
     private var pendingAgenticSearchQuery: String? = nil
 
     public var ragUrl: URL
-    private var ragTop: Int = 5
+    private var ragTop: Int = 3
     private var chunkSize: Int = 850
     private var chunkOverlap: Int = 160
     private var currentModel: EmbeddingModelType = .minilmMultiQA
@@ -73,7 +75,7 @@ final class AIChatModel: ObservableObject {
     private var currentStreamedAnswer: String = ""
 
     private var lastUIUpdateTime: UInt64 = 0
-    private let uiUpdateIntervalNs: UInt64 = 55_000_000
+    private let uiUpdateIntervalNs: UInt64 = 75_000_000
 
     @Published var predicting = false
     @Published var AI_typing = 0
@@ -88,10 +90,13 @@ final class AIChatModel: ObservableObject {
     @Published var ragDocuments: [RAGDocumentRecord] = []
 
     private static let defaultAssistantSystemPrompt =
-        "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, без лишней воды. Строго опирайся на проверенные факты и справочные материалы, не выдумывая сомнительные биографии или теории."
+        "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, оформляя ответ в аккуратный Markdown (заголовки, списки, таблицы при необходимости). Строго опирайся на проверенные факты и приведённые документы."
 
     public init() {
         LocalizationBundle.activate()
+        // Запускаем прогрев GGML/Metal бэкенда в фоне при создании модели чата,
+        // чтобы первый вызов загрузки модели не замораживал UI на 5-6 секунд.
+        LLaMa.warmUpBackendInBackground()
         let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
         ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
     }
@@ -142,7 +147,6 @@ final class AIChatModel: ObservableObject {
             comparisonAlgorithm: self.comparisonAlgorithm,
             chunkMethod: self.chunkMethod
         )
-        await loadExistingIndex(url: ragURL, name: "RAG_index")
         let docsRelDir = GetRagDirRelPath(chat_name: self.chat_name) + "/docs"
         self.ragDocuments = await syncRAGManifestWithDocs(docsRelDir: docsRelDir, ragURL: ragURL)
         await ensureDocumentsIndexed(ragURL: ragURL, chunkSize: self.chunkSize, chunkOverlap: self.chunkOverlap)
@@ -374,7 +378,7 @@ final class AIChatModel: ObservableObject {
 
         self.chunkSize = max(chat_config["chunk_size"] as? Int ?? self.chunkSize, 850)
         self.chunkOverlap = max(chat_config["chunk_overlap"] as? Int ?? self.chunkOverlap, 160)
-        self.ragTop = max(chat_config["rag_top"] as? Int ?? self.ragTop, 5)
+        self.ragTop = min(max(chat_config["rag_top"] as? Int ?? self.ragTop, 2), 4)
         self.currentModel = getCurrentModelFromStr(chat_config["current_model"] as? String ?? "")
         self.comparisonAlgorithm = getComparisonAlgorithmFromStr(chat_config["comparison_algorithm"] as? String ?? "")
         self.chunkMethod = getChunkMethodFromStr(chat_config["chunk_method"] as? String ?? "")
@@ -551,15 +555,12 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
-    /// Проверяет, не запросила ли модель поиск в интернете через `[SEARCH: ...]`
-    /// в режиме Agentic Web Search. Возвращает true, если буферизация ещё продолжается.
     private func handleAgenticProbeToken(_ piece: String, message: inout Message) -> Bool {
         guard self.agenticProbeActive else { return false }
 
         self.agenticProbeBuffer += piece
         let trimmed = self.agenticProbeBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Если модель размышляет внутри <think>...</think>, ждём закрытия тега перед оценкой команды [SEARCH: ...]
         if trimmed.contains("<think>") && !trimmed.contains("</think>") {
             return true
         }
@@ -590,13 +591,11 @@ final class AIChatModel: ObservableObject {
             return true
         }
 
-        // Проверяем, может ли начало строки ещё превратиться в "[SEARCH:"
         let targetPrefix = "[SEARCH:"
         if upper.count < targetPrefix.count && targetPrefix.hasPrefix(upper) {
             return true
         }
 
-        // Модель решила ответить сама из своей базы знаний — выпускаем накопленный буфер в обычный поток
         let flushed = self.agenticProbeBuffer
         self.agenticProbeActive = false
         self.agenticProbeBuffer = ""
@@ -635,7 +634,6 @@ final class AIChatModel: ObservableObject {
         if self.answerStarted {
             self.currentStreamedAnswer += str
 
-            // Защита от запоздалого закрывающего тега </think>, когда шаблон GGUF открыл <think> внутри промпта
             if let closeRange = self.currentStreamedAnswer.range(of: "</think>") {
                 let afterClose = String(self.currentStreamedAnswer[closeRange.upperBound...])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -708,8 +706,7 @@ final class AIChatModel: ObservableObject {
         let availableTokens = max(160, totalTokens - usedTokens - reserveForReplyTokens)
         let avgCharsPerToken = 2.25
         let rawChars = Int(Double(availableTokens) * avgCharsPerToken)
-        // Защита от скачков памяти при почти заполненном окне
-        return min(max(rawChars, 420), max(1200, Int(Double(totalTokens) * avgCharsPerToken)))
+        return min(max(rawChars, 420), 4200)
     }
 
     // MARK: - Детектор смены темы для мгновенного сброса ротации
@@ -741,7 +738,6 @@ final class AIChatModel: ObservableObject {
         let unionCount = max(previousTurnTopicLemmas.union(currentLemmas).count, 1)
         let jaccardSimilarity = Double(intersection) / Double(unionCount)
         if jaccardSimilarity < 0.15 {
-            // Тема разговора сменилась: сбрасываем отработавшие чанки, чтобы модель могла искать заново
             self.lastTurnSnippetSignatures.removeAll()
             self.turnsSinceLastHeavyContext = 0
         }
@@ -771,7 +767,7 @@ final class AIChatModel: ObservableObject {
         var passportParts: [String] = []
         var used = 0
         for doc in activeDocs {
-            let trimmedPassport = self.trimContextPayload(doc.passportSummary, maxChars: max(250, passportBudgetChars / max(activeDocs.count, 1)))
+            let trimmedPassport = self.trimContextPayload(doc.passportSummary, maxChars: max(220, passportBudgetChars / max(activeDocs.count, 1)))
             if !trimmedPassport.isEmpty && used + trimmedPassport.count + 8 <= passportBudgetChars {
                 passportParts.append(trimmedPassport)
                 used += trimmedPassport.count + 8
@@ -818,7 +814,16 @@ final class AIChatModel: ObservableObject {
         }
 
         if self.chat == nil {
+            self.load_progress = 0.0
             self.state = .loading
+            self.model_loading = true
+            self.AI_typing += 1
+
+            // Даём SwiftUI гарантированно отрисовать кадр с индикатором «Загрузка модели в память…»
+            // до начала инициализации Metal-шейдеров и чтения GGUF с диска.
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 35_000_000)
+
             guard self.load_model_by_chat_name_prepare(
                 self.chat_name,
                 in_text: in_text,
@@ -844,6 +849,15 @@ final class AIChatModel: ObservableObject {
             return
         }
 
+        let normalizedCurrentQuery = in_text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedCurrentQuery.isEmpty && normalizedCurrentQuery == self.lastUserQueryNormalized && self.nPastBeforeLastTurn < chatModel.nPast {
+            // Если пользователь повторяет тот же вопрос (например, после включения/выключения Web или RAG),
+            // откатываем прошлый неудачный ход из KV-кэша, чтобы модель не копировала свой старый ответ.
+            chatModel.rewindContext(toPos: self.nPastBeforeLastTurn)
+        }
+        self.lastUserQueryNormalized = normalizedCurrentQuery
+        self.nPastBeforeLastTurn = chatModel.nPast
+
         self.updateTopicShiftAndResetCacheIfNeeded(for: in_text)
 
         let generationID = UUID()
@@ -859,7 +873,6 @@ final class AIChatModel: ObservableObject {
         appendMessageSafe(assistantMsg)
         self.AI_typing += 1
 
-        // 1. Динамический бюджет по оставшемуся контексту (context - nPast)
         let dynamicBudgetChars = self.computeRemainingContextBudgetChars(
             contextTotal: chatModel.contextParams.context,
             nPast: chatModel.nPast,
@@ -867,16 +880,14 @@ final class AIChatModel: ObservableObject {
         )
 
         let activeDocs = useRag ? self.ragDocuments.filter { $0.isSelected } : []
-        let passportBudget = activeDocs.isEmpty ? 0 : min(1400, dynamicBudgetChars / 4)
+        let passportBudget = activeDocs.isEmpty ? 0 : min(650, dynamicBudgetChars / 5)
         let prefixBundle = self.resolveCachedPrefix(
             rawSystemPrompt: system_prompt,
-            maxSystemChars: max(500, dynamicBudgetChars / 4),
+            maxSystemChars: max(450, dynamicBudgetChars / 5),
             activeDocs: activeDocs,
             passportBudgetChars: passportBudget
         )
 
-        // При включённом Web Search: если запрос явно требует свежих данных (погода, курс, новости, 2025/2026),
-        // ищем сразу; в остальных случаях даём модели сначала опереться на свою базу знаний (Agentic Search).
         let requiresImmediateWeb = useWebSearch && self.queryRequiresImmediateFreshness(in_text)
         let enableAgenticProbe = useWebSearch && !requiresImmediateWeb
 
@@ -970,7 +981,6 @@ final class AIChatModel: ObservableObject {
                     : completionFinalString
 
                 DispatchQueue.main.async {
-                    // Проверяем, не запросила ли модель веб-поиск через [SEARCH: ...]
                     if let requestedSearchQuery = self.pendingAgenticSearchQuery ?? self.extractAgenticSearchCommand(from: resolvedText) {
                         self.pendingAgenticSearchQuery = nil
                         self.agenticProbeActive = false
@@ -1172,7 +1182,7 @@ final class AIChatModel: ObservableObject {
         var resolvedQuery = query
 
         if isColdStart {
-            let coldBudget = min(2200, max(350, maxChars / 3))
+            let coldBudget = min(1400, max(300, maxChars / 4))
             let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
                 for: self.chat_name,
                 excluding: query,
@@ -1204,7 +1214,6 @@ final class AIChatModel: ObservableObject {
                 topicHint: topicHint,
                 maxResults: 4
             )
-            // Фильтруем уже использованные на прошлом ходу веб-сниппеты для ротации контекста
             let freshSnippets = searchRes.snippets.filter { item in
                 let sig = String(item.snippet.prefix(90)).lowercased()
                 return !self.lastTurnSnippetSignatures.contains(sig)
@@ -1227,7 +1236,6 @@ final class AIChatModel: ObservableObject {
 
         if !useRag && !(useWebSearch && !webSnippets.isEmpty) {
             self.turnsSinceLastHeavyContext += 1
-            // Через 2 обычных хода сбрасываем кэш отработавших чанков, чтобы при возврате к теме их можно было найти заново
             if self.turnsSinceLastHeavyContext >= 2 {
                 self.lastTurnSnippetSignatures.removeAll()
             }
@@ -1247,36 +1255,31 @@ final class AIChatModel: ObservableObject {
         maxChars: Int
     ) async -> String {
         ResetRAGUrl()
-        await self.refreshRAGDocumentsState()
+        if self.ragDocuments.isEmpty {
+            await self.refreshRAGDocumentsState()
+        }
         guard !self.ragDocuments.isEmpty else { return "" }
 
         if !self.ragIndexLoaded {
             await self.LoadRAGIndex(ragURL: self.ragUrl)
-        } else {
-            await ensureDocumentsIndexed(ragURL: self.ragUrl, chunkSize: self.chunkSize, chunkOverlap: self.chunkOverlap)
         }
 
         let activeDocs = self.ragDocuments.filter { $0.isSelected }
         guard !activeDocs.isEmpty else { return "" }
 
         var sections: [String] = []
-        sections.append("""
-        [ИНСТРУКЦИЯ ПО АНАЛИЗУ ДОКУМЕНТОВ]
-        1. Отвечай строго на основе приведённого Паспорта документа и найденных фрагментов.
-        2. Если в документе указан закрытый перечень услуг, условий или показаний, а запрошенного пункта там нет — прямо ответь, что он НЕ предусмотрен документом.
-        3. Обращай особое внимание на модальные глаголы («вправе» / «обязан»), отрицания («не», «за исключением», «кроме») и сроки («рабочие» / «календарные» дни). Всегда указывай номер пункта и страницу.
-        """)
+        sections.append("[ПРАВИЛА ОТВЕТА ПО ДОКУМЕНТУ: отвечай строго по приведённым фрагментам с указанием пункта/страницы; если данных нет — прямо сообщи об этом.]")
 
-        var usedChars = sections.joined(separator: "\n").count
+        var usedChars = sections[0].count
 
-        if !prefixPassportBlock.isEmpty && usedChars + prefixPassportBlock.count + 10 <= maxChars {
+        if !prefixPassportBlock.isEmpty && usedChars + prefixPassportBlock.count + 8 <= maxChars {
             sections.append(prefixPassportBlock)
-            usedChars += prefixPassportBlock.count + 10
+            usedChars += prefixPassportBlock.count + 8
         }
 
-        if activeDocs.count == 2 {
-            let diffBudget = isComparisonQuery(query) ? min(2200, maxChars - usedChars) : min(1100, (maxChars - usedChars) / 2)
-            if diffBudget > 350 {
+        if activeDocs.count == 2 && isComparisonQuery(query) {
+            let diffBudget = min(1400, maxChars - usedChars)
+            if diffBudget > 300 {
                 let diffReport = buildActiveDocumentsDiffReport(ragURL: self.ragUrl, maxChars: diffBudget)
                 if !diffReport.isEmpty && usedChars + diffReport.count <= maxChars {
                     sections.append(diffReport)
@@ -1285,16 +1288,14 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        // Динамически подбираем adaptiveTop под оставшийся бюджет контекста
-        let adaptiveTop = maxChars < 1200 ? 2 : (maxChars < 2400 ? 4 : max(self.ragTop, 6))
+        let adaptiveTop = maxChars < 1200 ? 2 : min(max(self.ragTop, 2), 3)
         let hits = await hybridSearchDocuments(query: query, ragURL: self.ragUrl, top: adaptiveTop)
 
-        // Ротация: сначала берём свежие чанки, которых не было на предыдущих ходах; если их меньше — дополняем остальными
         let freshHits = hits.filter { !self.lastTurnSnippetSignatures.contains(self.snippetSignature($0.text)) }
         let orderedHits = freshHits.isEmpty ? hits : (freshHits + hits.filter { self.lastTurnSnippetSignatures.contains(self.snippetSignature($0.text)) })
 
         if !orderedHits.isEmpty {
-            var hitLines: [String] = ["[НАЙДЕННЫЕ ФРАГМЕНТЫ ДОКУМЕНТОВ (\(orderedHits.count))]"]
+            var hitLines: [String] = ["[ФРАГМЕНТЫ ДОКУМЕНТА]"]
             var nextSignatures: Set<String> = []
             for hit in orderedHits {
                 let clean = hit.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1306,7 +1307,6 @@ final class AIChatModel: ObservableObject {
             }
             if hitLines.count > 1 {
                 sections.append(hitLines.joined(separator: "\n\n"))
-                // Храним окно последних использованных сигнатур (до 18 чанков), чтобы старые фрагменты не повторялись подряд
                 self.lastTurnSnippetSignatures.formUnion(nextSignatures)
                 if self.lastTurnSnippetSignatures.count > 18 {
                     self.lastTurnSnippetSignatures = nextSignatures
@@ -1367,7 +1367,6 @@ final class AIChatModel: ObservableObject {
            thinkOpen.lowerBound < thinkClose.upperBound {
             cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
         } else if let thinkClose = cleaned.range(of: "</think>") {
-            // Если шаблон GGUF открыл <think> в промпте, удаляем всё рассуждение до закрывающего </think>
             cleaned.removeSubrange(cleaned.startIndex..<thinkClose.upperBound)
         }
 
