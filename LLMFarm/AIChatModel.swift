@@ -180,12 +180,8 @@ final class AIChatModel: ObservableObject {
 
         if let existingChat, let existingModel = existingChat.model {
             existingChat.chatName = newChatFileName
-            existingModel.chatName = newChatFileName
+            existingModel.rewindContext(toPos: 0)
             existingModel.nPast = 0
-            if let ctx = existingModel.context {
-                let mem = llama_get_memory(ctx)
-                llama_memory_clear(mem, true)
-            }
             self.chat = existingChat
         } else {
             self.chat = nil
