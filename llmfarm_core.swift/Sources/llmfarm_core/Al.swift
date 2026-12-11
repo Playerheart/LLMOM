@@ -1,5 +1,11 @@
 import Foundation
 
+public enum ExceptionCather {
+    public static func catchException(_ block: () throws -> Void) throws {
+        try block()
+    }
+}
+
 public final class AI {
     public var model: LLaMa? = nil
     public var modelPath: String
@@ -26,6 +32,11 @@ public final class AI {
         inferenceQueue.async {
             mdl.loadModel()
         }
+    }
+
+    public func loadModel_sync() throws {
+        guard let mdl = self.model else { return }
+        try mdl.loadModelSync()
     }
 
     public func conversation(
