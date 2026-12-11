@@ -61,6 +61,10 @@ struct ChatSettingsView: View {
 
     @State private var enable_thinking: Bool = false
     @State private var supports_thinking: Bool = false
+    @State private var is_draft_mtp_active: Bool = false
+    @State private var use_mtp: Bool = false
+    @State private var draft_n_max: Int32 = 0
+    @State private var draft_p_min: Float = 0.75
 
     @State private var model_context: Int32 = ModelPresetDetector.deviceContextLength()
     @State private var model_n_batch: Int32 = 1024
@@ -103,9 +107,9 @@ struct ChatSettingsView: View {
     @State private var chat_style: String = "DocC"
     @State private var chat_styles = ["None", "DocC", "Basic", "GitHub"]
 
-    @State private var ragTop: Int = 3
-    @State private var chunkSize: Int = 256
-    @State private var chunkOverlap: Int = 100
+    @State private var ragTop: Int = 5
+    @State private var chunkSize: Int = 850
+    @State private var chunkOverlap: Int = 160
     @State private var currentModel: EmbeddingModelType = .minilmMultiQA
     @State private var comparisonAlgorithm: SimilarityMetricType = .dotproduct
     @State private var chunkMethod: TextSplitterType = .recursive
@@ -145,10 +149,20 @@ struct ChatSettingsView: View {
         if let title = chat_config["title"] as? String { self._chat_title = State(initialValue: title) }
         if let model = chat_config["model"] as? String {
             self._model_file_path = State(initialValue: model)
-            let savedThinking = chat_config["enable_thinking"] as? Bool ?? false
+            let fullModelPath = get_path_by_short_name(model)
+            let detectedBase = ModelPresetDetector.detect(from: model, filePath: fullModelPath, enableThinking: nil)
+            let savedThinking = (chat_config["enable_thinking"] as? Bool) ?? detectedBase.autoEnableThinking
             self._enable_thinking = State(initialValue: savedThinking)
-            let detected = ModelPresetDetector.detect(from: model, enableThinking: savedThinking)
+            let detected = ModelPresetDetector.detect(from: model, filePath: fullModelPath, enableThinking: savedThinking)
             self._supports_thinking = State(initialValue: detected.supportsThinking)
+            let savedUseMtp = (chat_config["use_mtp"] as? Bool) ?? detected.supportsDraftMTP
+            let hasExternalDraft = ((chat_config["draft_model"] as? String) ?? "").isEmpty == false
+            let activeMTP = detected.supportsDraftMTP || hasExternalDraft || savedUseMtp
+            self._is_draft_mtp_active = State(initialValue: activeMTP)
+            self._use_mtp = State(initialValue: activeMTP)
+            self._draft_n_max = State(initialValue: (chat_config["draft_n_max"] as? Int32) ?? detected.draftNMax)
+            self._draft_p_min = State(initialValue: (chat_config["draft_p_min"] as? Float) ?? detected.draftPMin)
+
             let savedTemplate = chat_config["model_settings_template"] as? String ?? ""
             var tmpl = ChatSettingsTemplate()
             if !savedTemplate.isEmpty && savedTemplate != "Custom" {
@@ -247,11 +261,28 @@ struct ChatSettingsView: View {
         #endif
     }
 
-    private func applyDetectedPreset(for fileName: String) {
+    private func applyDetectedPreset(for fileName: String, preserveManualThinking: Bool = false) {
         guard !fileName.isEmpty, fileName != "Select model" else { return }
-        let preset = ModelPresetDetector.detect(from: fileName, enableThinking: enable_thinking)
+        let fullPath = model_file_url.path != "/" ? model_file_url.path : get_path_by_short_name(fileName)
+        let initialProbe = ModelPresetDetector.detect(from: fileName, filePath: fullPath, enableThinking: nil)
+
+        if !preserveManualThinking {
+            enable_thinking = initialProbe.autoEnableThinking
+        }
+
+        let preset = ModelPresetDetector.detect(
+            from: fileName,
+            filePath: fullPath,
+            enableThinking: enable_thinking
+        )
+
         chat_settings_template.template_name = preset.familyName
         supports_thinking = preset.supportsThinking
+        is_draft_mtp_active = preset.supportsDraftMTP
+        use_mtp = preset.supportsDraftMTP
+        draft_n_max = preset.draftNMax
+        draft_p_min = preset.draftPMin
+
         if preset.isVisionModel {
             has_clip = true
         }
@@ -325,6 +356,9 @@ struct ChatSettingsView: View {
             "model": model_file_path,
             "model_settings_template": chat_settings_template.template_name,
             "enable_thinking": enable_thinking,
+            "use_mtp": use_mtp,
+            "draft_n_max": draft_n_max,
+            "draft_p_min": draft_p_min,
             "clip_model": has_clip ? clip_model_file_path : "Select Clip model",
             "lora_adapters": lora_adapters,
             "title": chat_title,
@@ -469,7 +503,7 @@ struct ChatSettingsView: View {
                             )
                         }
                         .onChange(of: model_file_path) { newModel in
-                            applyDetectedPreset(for: newModel)
+                            applyDetectedPreset(for: newModel, preserveManualThinking: false)
                         }
 
                         if supports_thinking {
@@ -485,7 +519,7 @@ struct ChatSettingsView: View {
                                         }
                                     }
                                     .onChange(of: enable_thinking) { _ in
-                                        applyDetectedPreset(for: model_file_path)
+                                        applyDetectedPreset(for: model_file_path, preserveManualThinking: true)
                                     }
 
                                     if enable_thinking {
@@ -508,7 +542,28 @@ struct ChatSettingsView: View {
                         }
 
                         GroupBox(label: Text("chatSettings.autoSummary.title")) {
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("chatSettings.autoSummary.draftMode")
+                                    Spacer()
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(is_draft_mtp_active ? Color.green : Color.secondary.opacity(0.45))
+                                            .frame(width: 9, height: 9)
+                                            .shadow(
+                                                color: is_draft_mtp_active ? Color.green.opacity(0.55) : Color.clear,
+                                                radius: 4
+                                            )
+                                        Text(
+                                            is_draft_mtp_active
+                                                ? "chatSettings.autoSummary.draftActive"
+                                                : "chatSettings.autoSummary.draftInactive"
+                                        )
+                                        .foregroundColor(is_draft_mtp_active ? .primary : .secondary)
+                                        .fontWeight(is_draft_mtp_active ? .medium : .regular)
+                                    }
+                                }
+                                Divider()
                                 HStack {
                                     Text("prediction.context")
                                     Spacer()
@@ -525,9 +580,13 @@ struct ChatSettingsView: View {
                                 HStack {
                                     Text("chatSettings.autoSummary.precision")
                                     Spacer()
-                                    Text("Temp \(String(format: "%.2f", model_temp)) • Min-P \(String(format: "%.2f", model_min_p))")
-                                        .foregroundColor(.secondary)
-                                        .monospacedDigit()
+                                    Text(
+                                        supports_thinking && enable_thinking
+                                            ? "Temp \(String(format: "%.2f", model_temp)) • Min-P \(String(format: "%.2f", model_min_p)) • <think>"
+                                            : "Temp \(String(format: "%.2f", model_temp)) • Min-P \(String(format: "%.2f", model_min_p))"
+                                    )
+                                    .foregroundColor(.secondary)
+                                    .monospacedDigit()
                                 }
                             }
                             .font(.footnote)
