@@ -112,8 +112,12 @@ public func setRAGDocumentSelected(fileName: String, isSelected: Bool, ragURL: U
     return manifest.documents
 }
 
-/// Синхронизирует манифест с реальными файлами в папке `docs` чата (если файлы были добавлены ранее).
-public func syncRAGManifestWithDocs(docsRelDir: String, ragURL: URL) async -> [RAGDocumentRecord] {
+/// Синхронизирует манифест с реальными файлами в папке `docs` чата.
+public func syncRAGManifestWithDocs(
+    docsRelDir: String,
+    ragURL: URL,
+    semanticMap: SemanticContextMapManager? = nil
+) async -> [RAGDocumentRecord] {
     var manifest = loadRAGManifest(ragURL: ragURL)
     let targetExts = [".pdf", ".txt", ".md", ".log", ".csv", ".json", ".swift", ".py", ".yml", ".yaml"]
     let diskList = getFileListByExts(dir: docsRelDir, exts: targetExts) ?? []
@@ -121,9 +125,13 @@ public func syncRAGManifestWithDocs(docsRelDir: String, ragURL: URL) async -> [R
 
     var changed = false
     let beforeCount = manifest.documents.count
+    let removedNames = manifest.documents.filter { !diskNames.contains($0.fileName) }.map { $0.fileName }
     manifest.documents.removeAll { !diskNames.contains($0.fileName) }
     if manifest.documents.count != beforeCount {
         changed = true
+        for name in removedNames {
+            semanticMap?.removeDocument(fileName: name)
+        }
     }
 
     if let docsBase = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(docsRelDir) {
@@ -131,7 +139,7 @@ public func syncRAGManifestWithDocs(docsRelDir: String, ragURL: URL) async -> [R
             guard let fName = item["file_name"] else { continue }
             if !manifest.documents.contains(where: { $0.fileName == fName }) && manifest.documents.count < maxRagFilesPerChat {
                 let fileURL = docsBase.appendingPathComponent(fName)
-                if let record = buildDocumentRecord(from: fileURL, isSelected: true) {
+                if let record = buildDocumentRecord(from: fileURL, isSelected: true, semanticMap: semanticMap) {
                     manifest.documents.append(record)
                     changed = true
                 }
@@ -147,10 +155,30 @@ public func syncRAGManifestWithDocs(docsRelDir: String, ragURL: URL) async -> [R
     if changed {
         saveRAGManifest(manifest, ragURL: ragURL)
     }
+
+    // Синхронизируем карту документа из сохранённого манифеста, если она ещё не заполнена
+    if let semanticMap {
+        for doc in manifest.documents {
+            let alreadyIndexed = semanticMap.roots.contains { $0.isDocument && $0.entityName == doc.fileName }
+            if !alreadyIndexed {
+                let parsedClauses = doc.clauses.map { entry in
+                    ParsedDocumentClause(
+                        chapter: entry.sectionTitle,
+                        clauseNumber: entry.clauseId == "Преамбула" ? nil : entry.clauseId,
+                        title: DocumentClauseParser.truncateAtWordBoundary(entry.text, maxChars: 80),
+                        content: entry.text,
+                        pageNumber: entry.page
+                    )
+                }
+                semanticMap.indexDocumentClauses(fileName: doc.fileName, clauses: parsedClauses)
+            }
+        }
+    }
+
     return manifest.documents
 }
 
-/// Гарантирует, что все документы из манифеста действительно присутствуют в `similarityIndex` (решает проблему пустого поиска при уже лежащем на диске файле).
+/// Гарантирует, что все документы из манифеста действительно присутствуют в `similarityIndex`.
 public func ensureDocumentsIndexed(ragURL: URL, chunkSize: Int = 850, chunkOverlap: Int = 160) async {
     let manifest = loadRAGManifest(ragURL: ragURL)
     guard !manifest.documents.isEmpty else { return }
@@ -316,7 +344,7 @@ private func normalizeAndCleanPages(_ rawPages: [(Int, String)]) -> [ParsedPageC
             }
 
             if isSectionHeaderLine(line) {
-                currentSection = String(line.prefix(90))
+                currentSection = DocumentClauseParser.truncateAtWordBoundary(line, maxChars: 90)
                 activeTableHeaders = []
             }
 
@@ -367,74 +395,45 @@ private func isSectionHeaderLine(_ line: String) -> Bool {
     if lower.hasPrefix("глава ") || lower.hasPrefix("раздел ") || lower.hasPrefix("приложение ") || lower.hasPrefix("статья ") {
         return true
     }
-    if line.range(of: "^(Глава|Раздел|Приложение|Статья)\\s+[0-9№]+", options: [.regularExpression, .caseInsensitive]) != nil {
+    if line.range(of: "^(Глава|Раздел|Приложение|Статья|Бөлім|Тарау|Қосымша)\\s+[0-9№IVX]+", options: [.regularExpression, .caseInsensitive]) != nil {
         return true
     }
     return false
 }
 
-private func extractClauses(from pages: [ParsedPageContent]) -> [RAGClauseEntry] {
-    var clauses: [RAGClauseEntry] = []
-    var currentClauseId = "Преамбула"
-    var currentPage = pages.first?.pageNumber ?? 1
-    var currentSection = pages.first?.sectionHeading ?? "Документ"
-    var bufferLines: [String] = []
+/// Использует DocumentClauseParser для точного выделения глав и пунктов X.Y. без разрыва слов и чисел
+private func extractClauses(from pages: [ParsedPageContent]) -> (entries: [RAGClauseEntry], parsed: [ParsedDocumentClause]) {
+    let pageTuples = pages.map { (pageNumber: $0.pageNumber, text: $0.cleanedText) }
+    let parsedClauses = DocumentClauseParser.parseClauses(from: pageTuples)
 
-    let clauseStartRegex = try? NSRegularExpression(
-        pattern: "^(Глава\\s+\\d+|Приложение\\s+[№0-9]+|\\d+\\.\\d+(?:\\.\\d+)?\\.?|\\d+\\))\\s+",
-        options: [.caseInsensitive]
-    )
-
-    func flushClause() {
-        let text = bufferLines.joined(separator: " ")
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.count >= 15 {
-            clauses.append(RAGClauseEntry(
-                clauseId: currentClauseId,
-                page: currentPage,
-                sectionTitle: currentSection,
-                text: text
-            ))
-        }
-        bufferLines.removeAll(keepingCapacity: true)
+    let entries = parsedClauses.map { clause in
+        RAGClauseEntry(
+            clauseId: clause.clauseNumber ?? "Преамбула",
+            page: clause.pageNumber,
+            sectionTitle: clause.chapter ?? "Документ",
+            text: clause.content
+        )
     }
-
-    for page in pages {
-        let lines = page.cleanedText.components(separatedBy: .newlines)
-        for line in lines {
-            let nsLine = line as NSString
-            let range = NSRange(location: 0, length: nsLine.length)
-            if let match = clauseStartRegex?.firstMatch(in: line, options: [], range: range),
-               match.numberOfRanges >= 2 {
-                flushClause()
-                currentClauseId = nsLine.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
-                currentPage = page.pageNumber
-                currentSection = page.sectionHeading
-                bufferLines.append(line)
-            } else {
-                if bufferLines.isEmpty {
-                    currentPage = page.pageNumber
-                    currentSection = page.sectionHeading
-                }
-                bufferLines.append(line)
-            }
-        }
-    }
-    flushClause()
-    return clauses
+    return (entries, parsedClauses)
 }
 
-private func buildDocumentRecord(from fileURL: URL, isSelected: Bool) -> RAGDocumentRecord? {
+private func buildDocumentRecord(
+    from fileURL: URL,
+    isSelected: Bool,
+    semanticMap: SemanticContextMapManager? = nil
+) -> RAGDocumentRecord? {
     let pages = extractPagesFromDocument(at: fileURL)
     guard !pages.isEmpty else { return nil }
 
     let fullText = pages.map { $0.cleanedText }.joined(separator: "\n")
-    let clauses = extractClauses(from: pages)
+    let extracted = extractClauses(from: pages)
+    semanticMap?.indexDocumentClauses(fileName: fileURL.lastPathComponent, clauses: extracted.parsed)
+
     let fileSize = Int64(fileSize(fromPath: fileURL.path) ?? 0)
     let passport = generateDocumentPassport(
         fileName: fileURL.lastPathComponent,
         pages: pages,
+        clauses: extracted.parsed,
         fullText: fullText
     )
 
@@ -445,38 +444,51 @@ private func buildDocumentRecord(from fileURL: URL, isSelected: Bool) -> RAGDocu
         fileSizeBytes: fileSize,
         isSelected: isSelected,
         passportSummary: passport,
-        clauses: clauses
+        clauses: extracted.entries
     )
 }
 
-private func generateDocumentPassport(fileName: String, pages: [ParsedPageContent], fullText: String) -> String {
+private func generateDocumentPassport(
+    fileName: String,
+    pages: [ParsedPageContent],
+    clauses: [ParsedDocumentClause],
+    fullText: String
+) -> String {
     var lines: [String] = []
-    lines.append("ПАСПОРТ ДОКУМЕНТА «\(fileName)» (Всего страниц: \(pages.count), объём: \(fullText.count) знаков):")
+    lines.append("ПАСПОРТ ДОКУМЕНТА «\(fileName)» (Страниц: \(pages.count), пунктов: \(clauses.count)):")
 
     if let firstPage = pages.first {
         let headerSnippet = firstPage.cleanedText
             .components(separatedBy: .newlines)
             .prefix(6)
             .joined(separator: " ")
-        lines.append("• Реквизиты/Вводная часть: \(String(headerSnippet.prefix(340)))")
+        lines.append("• Вводная часть: \(DocumentClauseParser.truncateAtWordBoundary(headerSnippet, maxChars: 300))")
     }
 
     let numbersSummary = extractKeyEntitiesSummary(from: fullText)
     if !numbersSummary.isEmpty {
-        lines.append("• Ключевые суммы, даты и идентификаторы: \(numbersSummary)")
+        lines.append("• Реквизиты, суммы и даты: \(numbersSummary)")
     }
 
-    var pageMap: [String] = []
-    for p in pages {
-        let preview = p.cleanedText
-            .components(separatedBy: .newlines)
-            .first(where: { $0.count >= 12 }) ?? p.sectionHeading
-        pageMap.append("Стр.\(p.pageNumber) [\(p.sectionHeading)]: \(String(preview.prefix(65)))")
+    // Карта разделов и основных пунктов документа
+    var structureMap: [String] = []
+    var seenChapters = Set<String>()
+    for clause in clauses {
+        if let chapter = clause.chapter, !seenChapters.contains(chapter) {
+            seenChapters.insert(chapter)
+            structureMap.append("Стр.\(clause.pageNumber) — \(chapter)")
+        } else if let num = clause.clauseNumber, structureMap.count < 14 {
+            structureMap.append("Стр.\(clause.pageNumber) [п.\(num)]: \(DocumentClauseParser.truncateAtWordBoundary(clause.title, maxChars: 55))")
+        }
+        if structureMap.count >= 16 { break }
     }
-    lines.append("• Оглавление по страницам:\n  " + pageMap.joined(separator: "\n  "))
+
+    if !structureMap.isEmpty {
+        lines.append("• Карта разделов и пунктов:\n  " + structureMap.joined(separator: "\n  "))
+    }
 
     let rawPassport = lines.joined(separator: "\n")
-    return String(rawPassport.prefix(1350))
+    return DocumentClauseParser.truncateAtWordBoundary(rawPassport, maxChars: 1350)
 }
 
 private func extractKeyEntitiesSummary(from text: String) -> String {
@@ -563,46 +575,105 @@ func getTokenLength(_ text: String) -> Int {
 
 private func buildSmartChunksForDocument(record: RAGDocumentRecord, chunkSize: Int, chunkOverlap: Int) -> [(id: String, text: String, metadata: [String: String])] {
     let targetSize = max(chunkSize, defaultSmartChunkSize)
-    let overlap = max(chunkOverlap, defaultSmartChunkOverlap)
 
     var chunks: [(id: String, text: String, metadata: [String: String])] = []
     var currentBuffer = ""
     var currentPage = record.clauses.first?.page ?? 1
     var currentSection = record.clauses.first?.sectionTitle ?? "Документ"
+    var currentClauseIds: [String] = []
 
     func commitBuffer() {
         let clean = currentBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        let taggedText = "[\(record.fileName) | Стр. \(currentPage) | \(currentSection)]\n\(clean)"
+        let clauseLabel = currentClauseIds.isEmpty ? "" : " | п. \(currentClauseIds.joined(separator: ", "))"
+        let taggedText = "[\(record.fileName) | Стр. \(currentPage) | \(currentSection)\(clauseLabel)]\n\(clean)"
         chunks.append((
             id: UUID().uuidString,
             text: taggedText,
             metadata: [
                 "source": record.fileName,
                 "page": "\(currentPage)",
-                "section": currentSection
+                "section": currentSection,
+                "clauses": currentClauseIds.joined(separator: ",")
             ]
         ))
+        currentClauseIds.removeAll(keepingCapacity: true)
     }
 
     for clause in record.clauses {
+        let clauseTag = clause.clauseId != "Преамбула" ? clause.clauseId : nil
+
+        // Если один пункт длиннее целевого размера — аккуратно делим его по предложениям, не разрывая слова
+        if clause.text.count > targetSize {
+            commitBuffer()
+            let subParts = splitOversizedClauseSafely(clause.text, maxChars: targetSize)
+            for part in subParts {
+                let cLabel = clauseTag != nil ? " | п. \(clauseTag!)" : ""
+                let taggedText = "[\(record.fileName) | Стр. \(clause.page) | \(clause.sectionTitle)\(cLabel)]\n\(part)"
+                chunks.append((
+                    id: UUID().uuidString,
+                    text: taggedText,
+                    metadata: [
+                        "source": record.fileName,
+                        "page": "\(clause.page)",
+                        "section": clause.sectionTitle,
+                        "clauses": clauseTag ?? ""
+                    ]
+                ))
+            }
+            currentBuffer = ""
+            continue
+        }
+
         if currentBuffer.isEmpty {
             currentPage = clause.page
             currentSection = clause.sectionTitle
             currentBuffer = clause.text
-        } else if currentBuffer.count + clause.text.count + 1 <= targetSize && clause.page == currentPage {
+            if let tag = clauseTag { currentClauseIds.append(tag) }
+        } else if currentBuffer.count + clause.text.count + 1 <= targetSize && clause.page == currentPage && clause.sectionTitle == currentSection {
             currentBuffer += "\n" + clause.text
+            if let tag = clauseTag, !currentClauseIds.contains(tag) {
+                currentClauseIds.append(tag)
+            }
         } else {
             commitBuffer()
-            let tail = currentBuffer.count > overlap ? String(currentBuffer.suffix(overlap)) : ""
             currentPage = clause.page
             currentSection = clause.sectionTitle
-            currentBuffer = tail.isEmpty ? clause.text : (tail + "\n" + clause.text)
+            currentBuffer = clause.text
+            if let tag = clauseTag { currentClauseIds.append(tag) }
         }
     }
     commitBuffer()
 
     return chunks
+}
+
+private func splitOversizedClauseSafely(_ text: String, maxChars: Int) -> [String] {
+    let tokenizer = NLTokenizer(unit: .sentence)
+    tokenizer.string = text
+    var sentences: [String] = []
+    tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+        let s = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty { sentences.append(s) }
+        return true
+    }
+
+    guard !sentences.isEmpty else {
+        return [DocumentClauseParser.truncateAtWordBoundary(text, maxChars: maxChars)]
+    }
+
+    var blocks: [String] = []
+    var buf = ""
+    for s in sentences {
+        if !buf.isEmpty && buf.count + s.count + 1 > maxChars {
+            blocks.append(buf)
+            buf = s
+        } else {
+            buf = buf.isEmpty ? s : (buf + " " + s)
+        }
+    }
+    if !buf.isEmpty { blocks.append(buf) }
+    return blocks
 }
 
 public func removeFileFromIndex(fileName: String?, ragURL: URL?, onlyCheck: Bool = false) async -> Bool {
@@ -690,7 +761,7 @@ public func addFileToIndex(fileURL: URL?, ragURL: URL?,
     saveIndex(url: ragURL, name: "RAG_index")
 }
 
-// MARK: - Гибридный поиск (Русские леммы NLTagger + Точные слова/цифры + Векторы + Квота по файлам)
+// MARK: - Гибридный поиск (Русские леммы NLTagger + Точные слова/цифры + Векторы + Карта страниц)
 
 public func searchIndexWithQuery(query: String, top: Int) async -> [SimilarityIndex.SearchResult]? {
     return await similarityIndex?.search(query, top: top, metric: distanceMetric)
@@ -699,7 +770,8 @@ public func searchIndexWithQuery(query: String, top: Int) async -> [SimilarityIn
 public func hybridSearchDocuments(
     query: String,
     ragURL: URL,
-    top: Int = 5
+    top: Int = 5,
+    preferredPageHint: String? = nil
 ) async -> [RAGHybridSearchHit] {
     let manifest = loadRAGManifest(ragURL: ragURL)
     let activeDocs = manifest.documents.filter { $0.isSelected }
@@ -726,6 +798,7 @@ public func hybridSearchDocuments(
 
     let queryLemmas = extractRussianLemmas(from: query)
     let queryNumbers = extractExactNumbers(from: query)
+    let preferredPageDigits = preferredPageHint?.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
 
     var scoredHits: [RAGHybridSearchHit] = []
     for item in candidateItems {
@@ -744,8 +817,13 @@ public func hybridSearchDocuments(
             exactNumberBonus = Float(numMatches) / Float(queryNumbers.count) * 0.35
         }
 
+        var mapPageBonus: Float = 0
+        if let prefPage = preferredPageDigits, !prefPage.isEmpty, item.metadata["page"] == prefPage {
+            mapPageBonus = 0.22
+        }
+
         let vecScore = vectorScoresById[item.id] ?? 0
-        let totalScore = (lemmaScore * 0.55) + (vecScore * 0.30) + exactNumberBonus
+        let totalScore = (lemmaScore * 0.50) + (vecScore * 0.30) + exactNumberBonus + mapPageBonus
 
         scoredHits.append(RAGHybridSearchHit(
             text: item.text,
@@ -854,13 +932,13 @@ public func buildActiveDocumentsDiffReport(ragURL: URL, maxChars: Int = 2600) ->
                     diffBlocks.append("• [Пункт \(clauseA.clauseId) / \(clauseB.clauseId) — ИЗМЕНЁН]:\n  \(wordDiff)")
                 }
             } else {
-                diffBlocks.append("• [Пункт \(clauseA.clauseId) | Стр. \(clauseA.page) — УДАЛЁН из «\(docB.fileName)»]:\n  [- \(String(clauseA.text.prefix(260))) -]")
+                diffBlocks.append("• [Пункт \(clauseA.clauseId) | Стр. \(clauseA.page) — УДАЛЁН из «\(docB.fileName)»]:\n  [- \(DocumentClauseParser.truncateAtWordBoundary(clauseA.text, maxChars: 260)) -]")
             }
         }
     }
 
     for (idxB, clauseB) in docB.clauses.enumerated() where !matchedBIndices.contains(idxB) {
-        diffBlocks.append("• [Пункт \(clauseB.clauseId) | Стр. \(clauseB.page) — ДОБАВЛЕН в «\(docB.fileName)»]:\n  [+ \(String(clauseB.text.prefix(260))) +]")
+        diffBlocks.append("• [Пункт \(clauseB.clauseId) | Стр. \(clauseB.page) — ДОБАВЛЕН в «\(docB.fileName)»]:\n  [+ \(DocumentClauseParser.truncateAtWordBoundary(clauseB.text, maxChars: 260)) +]")
     }
 
     if diffBlocks.isEmpty {
@@ -921,7 +999,7 @@ private func highlightWordLevelDiff(oldText: String, newText: String) -> String 
 
     let diff = newTokens.difference(from: oldTokens)
     if diff.isEmpty {
-        return String(newText.prefix(320))
+        return DocumentClauseParser.truncateAtWordBoundary(newText, maxChars: 320)
     }
 
     var removedIndices = Set<Int>()
@@ -965,7 +1043,7 @@ private func highlightWordLevelDiff(oldText: String, newText: String) -> String 
     }
 
     let joined = resultTokens.joined(separator: " ")
-    return String(joined.prefix(460))
+    return DocumentClauseParser.truncateAtWordBoundary(joined, maxChars: 460)
 }
 
 // MARK: - Сохранение / загрузка индекса
@@ -1008,7 +1086,6 @@ func loadExistingIndex(url: URL, name: String) async {
 }
 
 #if os(iOS)
-/// Системный пикер документов для добавления файлов в RAG-базу чата.
 public struct RAGDocumentPickerView: UIViewControllerRepresentable {
     public var allowedContentTypes: [UTType]
     public var allowsMultipleSelection: Bool
