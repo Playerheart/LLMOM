@@ -504,7 +504,6 @@ final class AIChatModel: ObservableObject {
         }
 
         self.chat = nil
-        // Сохраняем состояние роутера при первичной загрузке модели
         self.cachedPrefix = nil
         self.lastTurnSnippetSignatures.removeAll()
         self.turnsSinceLastHeavyContext = 0
@@ -606,7 +605,6 @@ final class AIChatModel: ObservableObject {
 
     public func save_chat_history_and_state() {
         save_chat_history(self.messages, self.chat_name + ".json")
-        self.chat?.model?.save_state()
     }
 
     private func resetThinkingState() {
@@ -617,6 +615,13 @@ final class AIChatModel: ObservableObject {
         self.agenticProbeActive = false
         self.agenticProbeBuffer = ""
         self.pendingAgenticSearchQuery = nil
+    }
+
+    private func safeRewindContextToZero(_ chatModel: Model) {
+        chatModel.rewindContext(toPos: 0)
+        chatModel.nPast = 0
+        self.lastUserQueryNormalized = ""
+        self.nPastBeforeLastTurn = 0
     }
 
     private func finalizeGeneration(
@@ -692,12 +697,13 @@ final class AIChatModel: ObservableObject {
             )
             if allowRetryOnEmpty && self.emptyGenerationRetryCount < 1, let chatModel = self.chat?.model {
                 self.emptyGenerationRetryCount += 1
-                chatModel.rewindContext(toPos: 0)
-                chatModel.nPast = 0
                 let retryQuery = self.activeTurnUserQuery
                 let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && currentRoute?.category != .greetingCasual
                 if !retryQuery.isEmpty {
                     Task {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        guard let currentModel = self.chat?.model else { return }
+                        self.safeRewindContextToZero(currentModel)
                         await self.Send(
                             message: retryQuery,
                             append_user_message: false,
@@ -969,7 +975,7 @@ final class AIChatModel: ObservableObject {
         let availableTokens = max(160, totalTokens - usedTokens - reserveForReplyTokens)
         let avgCharsPerToken = 2.25
         let rawChars = Int(Double(availableTokens) * avgCharsPerToken)
-        return min(max(rawChars, 420), 4400)
+        return min(max(rawChars, 420), 2600)
     }
 
     private func updateTopicShiftAndResetCacheIfNeeded(for query: String) {
@@ -1069,7 +1075,7 @@ final class AIChatModel: ObservableObject {
 
         if self.predicting || self.activeGenerationID != nil {
             self.stop_predict()
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
 
         if append_user_message {
@@ -1151,12 +1157,9 @@ final class AIChatModel: ObservableObject {
         }
 
         let prevCategory = self.activeRouteResult?.category
-        if chatModel.nPast > 0 && prevCategory == .calculationCheck
-            && (preliminaryRoute.category == .detailedBreakdownYes || preliminaryRoute.category == .explanationConcept) {
-            chatModel.rewindContext(toPos: 0)
-            chatModel.nPast = 0
-            self.lastUserQueryNormalized = ""
-            self.nPastBeforeLastTurn = 0
+        if chatModel.nPast > 0 && prevCategory != nil && prevCategory != preliminaryRoute.category {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            self.safeRewindContextToZero(chatModel)
         }
 
         let normalizedCurrentQuery = preliminaryRoute.effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1548,7 +1551,7 @@ final class AIChatModel: ObservableObject {
         }
 
         if isColdStart && !isCasual {
-            let coldBudget = min(1400, max(300, maxChars / 4))
+            let coldBudget = min(1200, max(260, maxChars / 4))
             let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
                 for: self.chat_name,
                 excluding: query,
