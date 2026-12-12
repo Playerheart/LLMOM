@@ -1111,8 +1111,6 @@ final class AIChatModel: ObservableObject {
             )
             appendMessageSafe(userMsg)
             ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
-        } else {
-            ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
         }
 
         let prevUser = lastUserMessageBeforeCurrent()
@@ -1132,6 +1130,7 @@ final class AIChatModel: ObservableObject {
 
         if modelIsReady && preliminaryRoute.didResetTopicContext {
             self.semanticMap.notifyTopicShift()
+            ChatMemoryManager.shared.notifyTopicShift(for: self.chat_name)
         }
 
         if let immediateChoiceReply = preliminaryRoute.immediateReplyText {
@@ -1263,7 +1262,6 @@ final class AIChatModel: ObservableObject {
         }
         self.activeRouteResult = preliminaryRoute
 
-        // Нижняя планка 960 символов гарантирует сохранение правил допущений в системном промпте
         let prefixBundle = self.resolveCachedPrefix(
             rawSystemPrompt: preliminaryRoute.systemPrompt,
             includeWebSearchInstruction: enableAgenticProbe && chatModel.nPast == 0,
@@ -1277,7 +1275,8 @@ final class AIChatModel: ObservableObject {
         self.agenticProbeBuffer = ""
         self.pendingAgenticSearchQuery = nil
 
-        let finalSystemPrompt = prefixBundle.systemPrompt
+        // Системный промпт вшивается строго на холодном старте (nPast == 0)
+        let finalSystemPrompt: String? = (chatModel.nPast == 0) ? prefixBundle.systemPrompt : nil
         let groundedPrompt = finalUserPrompt
 
         var sourcesFooter = ""
@@ -1498,6 +1497,8 @@ final class AIChatModel: ObservableObject {
             sourcesFooter = "\n\n*🔎 «\(resolvedQuery)» • Источники: \(links.joined(separator: " · "))*"
         }
 
+        let followUpSystemPrompt: String? = (chatModel.nPast == 0) ? systemPrompt : nil
+
         let streamLock = NSLock()
         var bufferedRawText = ""
         var completionFinalString = ""
@@ -1557,7 +1558,7 @@ final class AIChatModel: ObservableObject {
                     )
                 }
             },
-            system_prompt: systemPrompt,
+            system_prompt: followUpSystemPrompt,
             img_path: imgPath
         )
     }
