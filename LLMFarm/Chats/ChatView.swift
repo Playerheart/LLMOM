@@ -30,6 +30,8 @@ struct ChatView: View {
     @State private var enableRAG = false
     @State private var enableWebSearch = false
     @State private var didAutoRenameCurrentChat = false
+    @State private var previousNonRagChatSelection: Dictionary<String, String>? = nil
+    @State private var isSyncingRAGToggle = false
 
     @FocusState var focusedField: Field?
 
@@ -138,21 +140,57 @@ struct ChatView: View {
 
     func reload() async {
         guard let selection = chatSelection else { return }
+        let currentChatName = selection["chat"] ?? ""
+        let isRagSession = currentChatName.hasPrefix("rag_")
+            || (selection["title"] ?? "").hasPrefix("RAG •")
+        if !isRagSession {
+            previousNonRagChatSelection = selection
+        }
+
         didAutoRenameCurrentChat = false
         autoScroll = true
         aiChatModel.reload_chat(selection)
         await aiChatModel.refreshRAGDocumentsState()
-        let isRagSession = (selection["chat"] ?? "").hasPrefix("rag_")
-            || (selection["title"] ?? "").hasPrefix("RAG •")
-            || !aiChatModel.ragDocuments.isEmpty
+
+        isSyncingRAGToggle = true
         if enableRAG != isRagSession {
             enableRAG = isRagSession
         }
+        isSyncingRAGToggle = false
+
         autoUpdateTitleIfNeeded(from: aiChatModel.messages)
     }
 
     func hard_reload_chat() {
         self.aiChatModel.hard_reload_chat()
+    }
+
+    private func handleDisableRAG() {
+        if !aiChatModel.chat_name.isEmpty, !aiChatModel.messages.isEmpty {
+            save_chat_history(aiChatModel.messages, aiChatModel.chat_name + ".json")
+        }
+
+        let allChats = get_chats_list() ?? []
+        if let savedPrev = previousNonRagChatSelection,
+           let prevName = savedPrev["chat"],
+           !prevName.hasPrefix("rag_"),
+           let refreshedPrev = allChats.first(where: { $0["chat"] == prevName }) {
+            chatSelection = refreshedPrev
+            if let t = refreshedPrev["title"] { title = t }
+            if let m = refreshedPrev["model"] { modelName = m }
+            AfterChatEdit()
+            return
+        }
+
+        if let fallbackNormalChat = allChats.first(where: { !($0["chat"] ?? "").hasPrefix("rag_") }) {
+            chatSelection = fallbackNormalChat
+            if let t = fallbackNormalChat["title"] { title = t }
+            if let m = fallbackNormalChat["model"] { modelName = m }
+            AfterChatEdit()
+            return
+        }
+
+        AfterChatEdit()
     }
 
     @ViewBuilder
@@ -279,12 +317,21 @@ struct ChatView: View {
                 .onAppear {
                     scrollProxy = scrollView
                     chatStyle = chatSelection?["chat_style"] ?? "DocC"
+                    if let sel = chatSelection, !(sel["chat"] ?? "").hasPrefix("rag_") {
+                        previousNonRagChatSelection = sel
+                    }
                     autoUpdateTitleIfNeeded(from: aiChatModel.messages)
                     scrollToBottom(with_animation: false)
                 }
             }
             .frame(maxHeight: .infinity)
             .disabled(aiChatModel.state == .loading)
+            .onChange(of: enableRAG) { newValue in
+                guard !isSyncingRAGToggle else { return }
+                if !newValue {
+                    handleDisableRAG()
+                }
+            }
             .onChange(of: chatSelection) { selection in
                 Task {
                     if selection == nil {
@@ -358,6 +405,11 @@ struct ChatView: View {
                 enableRAG: $enableRAG,
                 enableWebSearch: $enableWebSearch,
                 onActivateRAGNewChat: { newChat in
+                    if let current = chatSelection, !(current["chat"] ?? "").hasPrefix("rag_") {
+                        previousNonRagChatSelection = current
+                    } else if previousNonRagChatSelection == nil, !aiChatModel.chat_name.hasPrefix("rag_") {
+                        previousNonRagChatSelection = get_chats_list()?.first(where: { $0["chat"] == aiChatModel.chat_name })
+                    }
                     didAutoRenameCurrentChat = false
                     autoScroll = true
                     chatSelection = newChat
