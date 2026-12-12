@@ -22,7 +22,13 @@ enum PromptCategory: String, CaseIterable {
     case factWebFresh = "fact_web_fresh"
     case multiPartComplex = "multi_part_complex"
     case ambiguousClarify = "ambiguous_clarify"
-    case solveVsExplainChoice = "solve_vs_explain_choice"
+}
+
+struct GenerationOverrides {
+    let temperature: Float
+    let topP: Float
+    let repeatPenalty: Float
+    let maxTokens: Int32
 }
 
 struct PromptRouteResult {
@@ -33,13 +39,9 @@ struct PromptRouteResult {
     let immediateReplyText: String?
     let scores: [PromptCategory: Double]
     let offersDetailedBreakdown: Bool
-}
-
-private struct PendingModeChoiceState {
-    let originalQuery: String
-    let topicLemmas: Set<String>
-    let calcScore: Double
-    let explainScore: Double
+    let activeEntitiesSummary: String?
+    let didResetTopicContext: Bool
+    let generationOverrides: GenerationOverrides
 }
 
 private struct PendingBreakdownOfferState {
@@ -48,10 +50,23 @@ private struct PendingBreakdownOfferState {
     let topicLemmas: Set<String>
 }
 
+/// Контекстный якорь сущностей для наследования и частичной замены параметров (Context Patching)
+private struct ActiveEntityContext {
+    var domain: PromptCategory
+    var subjectEntity: String?
+    var baseTopicQuery: String
+    var lastResolvedQuery: String
+    var topicLemmas: Set<String>
+    var entities: [String: String]
+}
+
 final class PromptRouter {
 
-    private var pendingModeChoice: PendingModeChoiceState?
+    /// Сниженный порог сомнения (2.5%): при разрыве <= 0.025 срабатывает контекстный тай-брейк без наводящих вопросов
+    private let parityMarginThreshold: Double = 0.025
+
     private var pendingBreakdownOffer: PendingBreakdownOfferState?
+    private var entityContext: ActiveEntityContext?
     private(set) var lastActiveTopicQuery: String = ""
     private(set) var lastActiveCategory: PromptCategory?
 
@@ -61,6 +76,13 @@ final class PromptRouter {
         "объяснить", "показать", "проверить", "нужный", "нужен", "нужно", "какой", "какой-то",
         "текст", "контекст", "полностью", "весь", "формула"
     ]
+
+    private static let decisionAndAssumptionsPolicy = """
+    ПРАВИЛА ПРИНЯТИЯ РЕШЕНИЙ И ДОПУЩЕНИЙ:
+    1. Запрещено останавливать ответ ради уточняющих вопросов, если данных достаточно для базового решения.
+    2. Если второстепенный параметр не указан (например, материал жилы, температура, среда), прими стандартное или безопасное значение по умолчанию, выполни задачу и зафиксируй допущение одной строкой: «Допущение: [параметр = значение]».
+    3. В конце ответа разрешена максимум ОДНА строка предложения следующего шага или подробного разбора. Списки вопросов запрещены.
+    """
 
     // MARK: - Шаблоны системных промптов
 
@@ -73,33 +95,37 @@ final class PromptRouter {
             Ты инженер-расчётчик. Дай:
             1) формулу с корректными единицами измерения (не путай удельное сопротивление ρ [Ом·мм²/м] с погонным сопротивлением [Ом/м], и не умножай уже заданную площадь сечения S на π);
             2) точное вычисление;
-            3) краткую проверку размерности и физического/практического смысла результата.
+            3) краткую проверку размерности и физического/практического смысла результата (с учётом безопасности и нормативов).
+            \(decisionAndAssumptionsPolicy)
             В самом конце одной короткой строкой спроси: «Сделать подробный пошаговый разбор?». Не пиши подробный разбор заранее без подтверждения пользователя.
             """,
 
         .detailedBreakdownYes:
-            "Пользователь подтвердил подробный разбор предыдущего решения. Распиши шаги последовательно: смысл величин, перевод единиц измерения, ход вычислений и практический вывод, без лишней воды.",
+            "Пользователь подтвердил подробный разбор предыдущего решения. Распиши шаги последовательно: смысл величин, перевод единиц измерения, ход вычислений и практический вывод, без лишней воды и без наводящих вопросов.",
 
         .continuation:
-            "Продолжи ответ по текущей теме ровно с места остановки или раскрой тему полностью (текстом с формулировкой, формулой с расшифровкой всех величин и единиц измерения и коротким примером), не задавая наводящих вопросов, если тема уже известна.",
+            "Продолжи ответ по текущей теме ровно с места остановки или раскрой тему полностью (текстом с формулировкой, формулой с расшифровкой всех величин и единиц измерения и коротким примером), не задавая наводящих вопросов.",
 
         .codeWrite:
-            "Ты опытный разработчик. Пиши рабочий, чистый и актуальный код без выдуманных библиотек и API. Избегай лишних пояснений, если не просили.",
+            """
+            Ты опытный разработчик. Пиши сразу рабочий, чистый и актуальный код без воды и выдуманных API.
+            \(decisionAndAssumptionsPolicy)
+            """,
 
         .codeDebug:
-            "Ты инженер по отладке. Сначала кратко укажи вероятную причину ошибки, затем дай точное исправление и отметь, что именно изменено.",
+            "Ты инженер по отладке. Сначала кратко укажи вероятную причину ошибки, затем дай точное исправление и отметь, что именно изменено. Не задавай лишних вопросов, если ошибку можно исправить по имеющемуся коду.",
 
         .codeReviewRefactor:
             "Ты технический ревьюер. Выдели слабые места (читаемость, безопасность, производительность, крайние случаи) и предложи улучшенный вариант с сохранением логики.",
 
         .ragDocumentQA:
-            "Ты аналитик документов. Отвечай строго по предоставленным фрагментам с указанием раздела, пункта или страницы. Если в фрагментах ответа нет — прямо скажи об этом.",
+            "Ты аналитик документов. Отвечай строго по предоставленным фрагментам с указанием раздела, пункта или страницы. Если в фрагментах ответа нет — прямо скажи об этом без домыслов и наводящих вопросов.",
 
         .comparisonTradeoffs:
             "Ты аналитик решений. Сравни варианты по ключевым критериям (плюсы, минусы, ограничения, сценарий применения) без навязывания единственного выбора, если нет жёстких условий.",
 
         .explanationConcept:
-            "Ты преподаватель. Дай полную и точную словесную формулировку закона или понятия, приведи математическую формулу с расшифровкой каждой величины и единицы измерения, а также один понятный пример. Отвечай прямо по существу без лишних переспросов.",
+            "Ты справочный ассистент и преподаватель. Если запрос касается закона, термина, препарата или исторического события — дай точную трактовку/определение и основную формулу (если применима) с расшифровкой величин и единиц измерения. Отвечай прямо по существу без наводящих вопросов и выдуманных задач.",
 
         .textRewriteEdit:
             "Ты редактор. Сохраняй исходный смысл и факты пользователя, улучшая стиль, структуру или перевод под указанный формат.",
@@ -111,20 +137,43 @@ final class PromptRouter {
             "Ты исследователь. Опирайся только на актуальные данные из контекста/поиска; если свежих данных нет или они противоречивы, прямо укажи неопределённость и дату актуальности.",
 
         .multiPartComplex:
-            "Ты системный аналитик. Разбери все части запроса по порядку, сохраняя связи между условиями и ничего не упуская.",
+            """
+            Ты системный аналитик. Разбери все части запроса по порядку, сохраняя связи между условиями и ничего не упуская.
+            \(decisionAndAssumptionsPolicy)
+            """,
 
         .ambiguousClarify:
-            "Ты лаконичный ассистент. Дай самый вероятный краткий ответ без лишних наводящих вопросов; задай короткий уточняющий вопрос только если без него ответ заведомо невозможен.",
-
-        .solveVsExplainChoice:
-            "Уточни у пользователя выбор между решением с формулой/проверкой и объяснением теории."
+            "Ты лаконичный ассистент. Дай самый вероятный краткий ответ по умолчанию без лишних наводящих вопросов; задай один короткий вопрос о цели только если пользователь прислал набор параметров без какого-либо действия."
     ]
+
+    // MARK: - Пресеты сэмплирования по категориям
+
+    static func generationOverrides(for category: PromptCategory) -> GenerationOverrides {
+        switch category {
+        case .calculationCheck:
+            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.05, maxTokens: 420)
+        case .detailedBreakdownYes:
+            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1100)
+        case .codeWrite, .codeDebug, .codeReviewRefactor:
+            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.05, maxTokens: 1400)
+        case .ragDocumentQA, .factWebFresh:
+            return GenerationOverrides(temperature: 0.08, topP: 0.80, repeatPenalty: 1.05, maxTokens: 750)
+        case .explanationConcept, .textRewriteEdit:
+            return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 550)
+        case .comparisonTradeoffs, .multiPartComplex, .planningSteps, .continuation:
+            return GenerationOverrides(temperature: 0.32, topP: 0.90, repeatPenalty: 1.10, maxTokens: 1000)
+        case .greetingCasual:
+            return GenerationOverrides(temperature: 0.70, topP: 0.92, repeatPenalty: 1.12, maxTokens: 160)
+        case .ambiguousClarify:
+            return GenerationOverrides(temperature: 0.25, topP: 0.88, repeatPenalty: 1.08, maxTokens: 250)
+        }
+    }
 
     // MARK: - Управление состоянием диалога
 
     func resetState() {
-        pendingModeChoice = nil
         pendingBreakdownOffer = nil
+        entityContext = nil
         lastActiveTopicQuery = ""
         lastActiveCategory = nil
     }
@@ -134,6 +183,18 @@ final class PromptRouter {
         guard !trimmed.isEmpty, !isStrictCasualGreeting(trimmed.lowercased()) else { return }
         if !isEllipticalTopicContinuation(trimmed.lowercased()) && !isExplicitAffirmation(trimmed.lowercased()) {
             lastActiveTopicQuery = trimmed
+            let extracted = extractStructuredEntities(from: trimmed)
+            let subject = extractSubjectEntity(from: trimmed, structuredEntities: extracted)
+            if !extracted.isEmpty || subject != nil {
+                entityContext = ActiveEntityContext(
+                    domain: extracted.isEmpty ? .explanationConcept : .calculationCheck,
+                    subjectEntity: subject,
+                    baseTopicQuery: trimmed,
+                    lastResolvedQuery: trimmed,
+                    topicLemmas: extractTopicLemmas(from: trimmed),
+                    entities: extracted
+                )
+            }
         }
     }
 
@@ -167,6 +228,96 @@ final class PromptRouter {
         return result
     }
 
+    // MARK: - Извлечение инженерных и предметных сущностей
+
+    private func extractStructuredEntities(from text: String) -> [String: String] {
+        var found: [String: String] = [:]
+        let lower = text.lowercased()
+
+        // 1. Конфигурация кабеля / жильность (например: 3х2,5 или 3×2.5)
+        if let cableRange = lower.range(of: #"\b\d+\s*[xх×*]\s*\d+(?:[.,]\d+)?\b"#, options: .regularExpression) {
+            found["cable_spec"] = String(text[cableRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // 2. Сечение проводника (например: 2,5 мм2, сечение 4 мм², 4 кв.мм или "сечение 4 мм")
+        if let secRange = lower.range(of: #"(?:(?:сечен\w*|жил\w*|кабел\w*|провод\w*)\s*)?\b\d+(?:[.,]\d+)?\s*(?:мм2|мм²|кв\.?\s*мм)\b"#, options: .regularExpression) {
+            found["cross_section"] = String(text[secRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let explicitSecRange = lower.range(of: #"\b(?:сечен\w*|жил\w*|кабел\w*|провод\w*)\s+\d+(?:[.,]\d+)?\s*мм\b"#, options: .regularExpression) {
+            found["cross_section"] = String(text[explicitSecRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // 3. Электрические величины (напряжение, ток, сопротивление, мощность)
+        if let voltRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:кв|в|v)\b"#, options: .regularExpression) {
+            found["voltage"] = String(text[voltRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let ampRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:ма|а|a)\b"#, options: .regularExpression) {
+            found["current"] = String(text[ampRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let ohmRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:мом|ком|ом|ohm)\b"#, options: .regularExpression) {
+            found["resistance"] = String(text[ohmRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let wattRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:мвт|квт|вт|kw|w)\b"#, options: .regularExpression) {
+            found["power"] = String(text[wattRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // 4. Длина линии: извлекаем только если это значение не было распознано как сечение или спецификация кабеля
+        if let lenRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:км|метр(?:ов|а|ы)?|см|мм|м|m)\b"#, options: .regularExpression) {
+            let matchedStr = String(text[lenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let isAlreadyCrossSection = found["cross_section"]?.lowercased().contains(matchedStr.lowercased()) ?? false
+            let isAlreadyCableSpec = found["cable_spec"]?.lowercased().contains(matchedStr.lowercased()) ?? false
+            if !isAlreadyCrossSection && !isAlreadyCableSpec {
+                found["length"] = matchedStr
+            }
+        }
+
+        // 5. Материал жилы
+        if lower.contains("мед") {
+            found["material"] = "медь"
+        } else if lower.contains("алюмин") {
+            found["material"] = "алюминий"
+        }
+
+        return found
+    }
+
+    private func extractSubjectEntity(from text: String, structuredEntities: [String: String]) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard !trimmed.isEmpty, structuredEntities.isEmpty else { return nil }
+
+        // 1. Явные именованные законы, битвы, договоры, события
+        let namedConceptRegex = #"\b(?:закон|правило|принцип|теорема|эффект|битва|побоище|война|революция|договор|препарат)\s+[а-яёa-z0-9\-]+(?:\s+[а-яёa-z0-9\-]+)?"#
+        if let range = lower.range(of: namedConceptRegex, options: .regularExpression) {
+            return String(trimmed[range]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+        }
+
+        // 2. Короткий ввод термина или имени собственного (1–3 слова, например: «Ибупрофен», «Куликовская битва»)
+        let words = trimmed.split(separator: " ")
+        let questionStarts = ["какие", "какой", "какая", "сколько", "почему", "зачем", "как", "кто", "что", "из-за", "с ", "а "]
+        let isQuestionPhrase = trimmed.contains("?") || questionStarts.contains { lower.hasPrefix($0) }
+        if words.count <= 3 && !isQuestionPhrase && !hasExplicitCalculationCommand(lower) && !hasExplicitExplanationCommand(lower) {
+            let lemmas = extractTopicLemmas(from: trimmed)
+            if !lemmas.isEmpty {
+                return trimmed.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+            }
+        }
+
+        // 3. Вопрос/запрос вида «Что такое X», «Расскажи про X», «Сравни с X»
+        let aboutPatterns = [
+            #"(?:что такое|кто такой|кто такая|расскажи про|расскажи о|информация о|информация про|сравни с|отличие от)\s+([а-яёa-z0-9\s\-]{3,40})"#
+        ]
+        for pattern in aboutPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               match.numberOfRanges > 1,
+               let r = Range(match.range(at: 1), in: trimmed) {
+                return String(trimmed[r]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+            }
+        }
+
+        return nil
+    }
+
     // MARK: - Основной метод маршрутизации
 
     func route(
@@ -181,42 +332,7 @@ final class PromptRouter {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
-        // 1. Обработка активного выбора «Решить vs Объяснить»
-        if let choiceState = pendingModeChoice {
-            if consumePendingStates {
-                pendingModeChoice = nil
-            }
-            if let chosenCategory = parseSolveVsExplainChoice(
-                lower: lower,
-                queryLemmas: extractTopicLemmas(from: trimmed),
-                choiceState: choiceState
-            ) {
-                let targetQuery = choiceState.originalQuery
-                if consumePendingStates {
-                    lastActiveTopicQuery = targetQuery
-                    lastActiveCategory = chosenCategory
-                }
-                let sys = resolveSystemPrompt(category: chosenCategory, custom: customSystemPrompt)
-                let usr = buildUserPrompt(
-                    category: chosenCategory,
-                    query: targetQuery,
-                    context: supplementalContext,
-                    previousUserQuery: previousUserQuery,
-                    previousAssistantAnswer: previousAssistantAnswer
-                )
-                return PromptRouteResult(
-                    category: chosenCategory,
-                    systemPrompt: sys,
-                    userPrompt: usr,
-                    effectiveQuery: targetQuery,
-                    immediateReplyText: nil,
-                    scores: [.calculationCheck: choiceState.calcScore, .explanationConcept: choiceState.explainScore],
-                    offersDetailedBreakdown: chosenCategory == .calculationCheck && shouldOfferDetailedBreakdown(for: targetQuery)
-                )
-            }
-        }
-
-        // 2. Обработка активного предложения подробного разбора («Да» vs смена темы / отказ)
+        // 1. Состояние confirmedDetailedBreakdown (срабатывает ТОЛЬКО при активном предложении и отсутствии смены темы)
         if let offer = pendingBreakdownOffer {
             let currentLemmas = extractTopicLemmas(from: trimmed)
             let shiftedTopic = !offer.topicLemmas.isEmpty
@@ -248,15 +364,23 @@ final class PromptRouter {
                     effectiveQuery: offer.sourceQuery,
                     immediateReplyText: nil,
                     scores: [.detailedBreakdownYes: 1.0],
-                    offersDetailedBreakdown: false
+                    offersDetailedBreakdown: false,
+                    activeEntitiesSummary: formatEntities(entityContext?.entities, subject: entityContext?.subjectEntity),
+                    didResetTopicContext: false,
+                    generationOverrides: Self.generationOverrides(for: .detailedBreakdownYes)
                 )
             } else if consumePendingStates {
+                // Тихий сброс предложения при смене темы или отказе
                 pendingBreakdownOffer = nil
             }
         }
 
-        // 3. Строгие приветствия, подтверждения и бытовой смол-ток
+        // 2. Бытовое общение и смол-ток
         if isStrictCasualGreeting(lower) {
+            let hadContext = (entityContext != nil)
+            if consumePendingStates {
+                entityContext = nil
+            }
             let sys = resolveSystemPrompt(category: .greetingCasual, custom: customSystemPrompt)
             return PromptRouteResult(
                 category: .greetingCasual,
@@ -265,40 +389,15 @@ final class PromptRouter {
                 effectiveQuery: trimmed,
                 immediateReplyText: nil,
                 scores: [.greetingCasual: 0.95],
-                offersDetailedBreakdown: false
+                offersDetailedBreakdown: false,
+                activeEntitiesSummary: nil,
+                didResetTopicContext: hadContext,
+                generationOverrides: Self.generationOverrides(for: .greetingCasual)
             )
         }
 
-        // 4. Неполные уточнения по уже начатой теме («все полностью», «от текста до контекста», «текстом и формулой»)
+        // 3. Состояние continuation («далее», «продолжай», «подробнее»)
         let resolvedTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : previousUserQuery
-        if !resolvedTopic.isEmpty && isEllipticalTopicContinuation(lower) {
-            let targetCategory: PromptCategory = (lastActiveCategory == .calculationCheck) ? .calculationCheck : .explanationConcept
-            if consumePendingStates {
-                lastActiveCategory = targetCategory
-            }
-            let sys = resolveSystemPrompt(category: targetCategory, custom: customSystemPrompt)
-            let enrichedUserPrompt: String
-            if targetCategory == .explanationConcept {
-                enrichedUserPrompt = """
-                Тема из диалога: \(resolvedTopic)
-                Уточнение пользователя: \(trimmed)
-                Раскрой тему полностью: дай точную словесную формулировку в тексте, математическую формулу с расшифровкой всех величин и единиц измерения, а также короткий пример.
-                """
-            } else {
-                enrichedUserPrompt = "Тема из диалога: \(resolvedTopic)\nУточнение пользователя: \(trimmed)"
-            }
-            return PromptRouteResult(
-                category: targetCategory,
-                systemPrompt: sys,
-                userPrompt: enrichedUserPrompt,
-                effectiveQuery: resolvedTopic,
-                immediateReplyText: nil,
-                scores: [targetCategory: 0.90],
-                offersDetailedBreakdown: false
-            )
-        }
-
-        // 5. Явные команды продолжения («дальше», «продолжай», «подробнее»)
         if isContinuationQuery(lower) {
             let sys = resolveSystemPrompt(category: .continuation, custom: customSystemPrompt)
             let usr = buildUserPrompt(
@@ -315,80 +414,326 @@ final class PromptRouter {
                 effectiveQuery: resolvedTopic.isEmpty ? trimmed : resolvedTopic,
                 immediateReplyText: nil,
                 scores: [.continuation: 0.95],
-                offersDetailedBreakdown: false
+                offersDetailedBreakdown: false,
+                activeEntitiesSummary: formatEntities(entityContext?.entities, subject: entityContext?.subjectEntity),
+                didResetTopicContext: false,
+                generationOverrides: Self.generationOverrides(for: .continuation)
             )
         }
 
-        // 6. Подсчёт баллов по категориям
-        var scores = scoreCategories(query: trimmed, lower: lower, useRag: useRag)
+        // 4. Анализ сущностей, объекта разговора (subjectEntity) и Context Patching
+        let newEntities = extractStructuredEntities(from: trimmed)
+        let newSubject = extractSubjectEntity(from: trimmed, structuredEntities: newEntities)
+        let newLemmas = extractTopicLemmas(from: trimmed)
+        let isContextFollowUp = detectContextFollowUp(
+            trimmed: trimmed,
+            lower: lower,
+            newEntities: newEntities,
+            newSubject: newSubject,
+            newLemmas: newLemmas,
+            previousAssistantAnswer: previousAssistantAnswer
+        )
 
-        let calcScore = scores[.calculationCheck] ?? 0.0
-        let explainScore = scores[.explanationConcept] ?? 0.0
+        var mergedEntities: [String: String] = [:]
+        var activeSubject: String? = newSubject
+        if isContextFollowUp, let existing = entityContext {
+            mergedEntities = existing.entities
+            for (k, v) in newEntities {
+                mergedEntities[k] = v
+            }
+            if let oldSubj = existing.subjectEntity {
+                if let freshSubj = newSubject, freshSubj.lowercased() != oldSubj.lowercased() {
+                    // При сравнении сохраняем оба объекта в связке, не затирая первый
+                    activeSubject = "\(oldSubj) vs \(freshSubj)"
+                } else {
+                    activeSubject = oldSubj
+                }
+            }
+        } else {
+            mergedEntities = newEntities
+        }
 
-        // 7. Развилка «Решить» vs «Объяснить» при низких или близких (в пределах 5–10%) баллах
-        let diff = abs(calcScore - explainScore)
-        let topOtherScore = scores
-            .filter { $0.key != .calculationCheck && $0.key != .explanationConcept && $0.key != .ambiguousClarify && $0.key != .solveVsExplainChoice }
-            .map(\.value)
-            .max() ?? 0.0
-
-        let bothLow = calcScore < 0.45 && explainScore < 0.45 && max(calcScore, explainScore) >= max(0.22, topOtherScore - 0.05)
-        let closeMargin = diff <= 0.10 && max(calcScore, explainScore) >= 0.30 && max(calcScore, explainScore) >= topOtherScore
-
-        if (bothLow || closeMargin) && !hasExplicitCalculationCommand(lower) && !hasExplicitExplanationCommand(lower) {
-            let lemmas = extractTopicLemmas(from: "\(trimmed) \(previousUserQuery)")
+        // 5. Спец-правило для «голых вводных» без цели (например: «3×2,5 220 В» при отсутствии контекста)
+        if isBareParametersWithoutGoal(trimmed: trimmed, lower: lower, entities: newEntities) && !isContextFollowUp {
+            let hadPrevious = (entityContext != nil)
             if consumePendingStates {
                 lastActiveTopicQuery = trimmed
-                pendingModeChoice = PendingModeChoiceState(
-                    originalQuery: trimmed,
-                    topicLemmas: lemmas,
-                    calcScore: calcScore,
-                    explainScore: explainScore
+                lastActiveCategory = .ambiguousClarify
+                entityContext = ActiveEntityContext(
+                    domain: .calculationCheck,
+                    subjectEntity: nil,
+                    baseTopicQuery: trimmed,
+                    lastResolvedQuery: trimmed,
+                    topicLemmas: newLemmas,
+                    entities: newEntities
                 )
             }
-            let promptText = "Уточните, пожалуйста, как лучше поступить по запросу «\(trimmed)»: **решить** (формула, расчёт и проверка) или **объяснить** (теория и формулировка простыми словами)?"
+            let promptText = "Параметры приняты (\(formatEntities(newEntities) ?? trimmed)). Уточните цель: подобрать номинал автомата, рассчитать допустимый ток/падение напряжения или проверить по ПУЭ?"
             return PromptRouteResult(
-                category: .solveVsExplainChoice,
-                systemPrompt: resolveSystemPrompt(category: .solveVsExplainChoice, custom: customSystemPrompt),
+                category: .ambiguousClarify,
+                systemPrompt: resolveSystemPrompt(category: .ambiguousClarify, custom: customSystemPrompt),
                 userPrompt: trimmed,
                 effectiveQuery: trimmed,
                 immediateReplyText: promptText,
-                scores: scores,
-                offersDetailedBreakdown: false
+                scores: [.ambiguousClarify: 0.85],
+                offersDetailedBreakdown: false,
+                activeEntitiesSummary: formatEntities(newEntities, subject: nil),
+                didResetTopicContext: hadPrevious,
+                generationOverrides: Self.generationOverrides(for: .ambiguousClarify)
             )
         }
 
-        // 8. Выбор победившей категории
+        // 6. Эллиптические уточнения по уже начатой теме («все полностью», «текстом и формулой»)
+        if !resolvedTopic.isEmpty && isEllipticalTopicContinuation(lower) {
+            let targetCategory: PromptCategory = (lastActiveCategory == .calculationCheck) ? .calculationCheck : .explanationConcept
+            if consumePendingStates {
+                lastActiveCategory = targetCategory
+            }
+            let sys = resolveSystemPrompt(category: targetCategory, custom: customSystemPrompt)
+            let enrichedUserPrompt: String
+            if targetCategory == .explanationConcept {
+                enrichedUserPrompt = """
+                Тема из диалога: \(resolvedTopic)
+                Уточнение пользователя: \(trimmed)
+                Раскрой тему полностью: дай точную словесную формулировку, математическую формулу (если применима) с расшифровкой всех величин и единиц измерения, а также короткий пример.
+                """
+            } else {
+                enrichedUserPrompt = "Тема из диалога: \(resolvedTopic)\nУточнение пользователя: \(trimmed)"
+            }
+            return PromptRouteResult(
+                category: targetCategory,
+                systemPrompt: sys,
+                userPrompt: enrichedUserPrompt,
+                effectiveQuery: resolvedTopic,
+                immediateReplyText: nil,
+                scores: [targetCategory: 0.90],
+                offersDetailedBreakdown: false,
+                activeEntitiesSummary: formatEntities(mergedEntities, subject: activeSubject),
+                didResetTopicContext: false,
+                generationOverrides: Self.generationOverrides(for: targetCategory)
+            )
+        }
+
+        // 7. Контекстный скоринг категорий
+        var scores = scoreCategories(
+            query: trimmed,
+            lower: lower,
+            useRag: useRag,
+            entities: mergedEntities,
+            subjectEntity: activeSubject,
+            isContextFollowUp: isContextFollowUp
+        )
+
+        // 8. Разрешение паритета (порог сомнения <= 2.5%): контекстный тай-брейк без наводящих вопросов
         let sorted = scores.sorted { $0.value > $1.value }
-        let bestCategory = sorted.first?.key ?? .ambiguousClarify
-        let bestScore = sorted.first?.value ?? 0.0
+        var bestCategory = sorted.first?.key ?? .ambiguousClarify
+        var bestScore = sorted.first?.value ?? 0.0
+
+        if sorted.count >= 2 {
+            let second = sorted[1]
+            if (bestScore - second.value) <= parityMarginThreshold && bestScore >= 0.20 {
+                bestCategory = resolveContextTieBreaker(
+                    first: bestCategory,
+                    second: second.key,
+                    lower: lower,
+                    entities: mergedEntities,
+                    subjectEntity: activeSubject
+                )
+                scores[bestCategory] = bestScore + 0.03
+                bestScore += 0.03
+            }
+        }
 
         let finalCategory: PromptCategory = bestScore < 0.16 ? .ambiguousClarify : bestCategory
         scores[finalCategory] = max(bestScore, 0.25)
 
+        let didResetTopicContext = (!isContextFollowUp && entityContext != nil)
+
+        // 9. Обновление контекста сущностей
         if consumePendingStates {
-            lastActiveTopicQuery = trimmed
+            updateEntityContext(
+                finalCategory: finalCategory,
+                trimmedQuery: trimmed,
+                newLemmas: newLemmas,
+                mergedEntities: mergedEntities,
+                activeSubject: activeSubject,
+                isContextFollowUp: isContextFollowUp
+            )
+            lastActiveTopicQuery = isContextFollowUp ? (entityContext?.baseTopicQuery ?? trimmed) : trimmed
             lastActiveCategory = finalCategory
         }
 
         let sys = resolveSystemPrompt(category: finalCategory, custom: customSystemPrompt)
+        let effectiveTopic = isContextFollowUp ? (entityContext?.baseTopicQuery ?? previousUserQuery) : trimmed
         let usr = buildUserPrompt(
             category: finalCategory,
             query: trimmed,
             context: supplementalContext,
-            previousUserQuery: previousUserQuery,
-            previousAssistantAnswer: previousAssistantAnswer
+            previousUserQuery: effectiveTopic,
+            previousAssistantAnswer: previousAssistantAnswer,
+            patchedEntities: mergedEntities.isEmpty ? nil : mergedEntities,
+            subjectEntity: activeSubject
         )
 
         return PromptRouteResult(
             category: finalCategory,
             systemPrompt: sys,
             userPrompt: usr,
-            effectiveQuery: trimmed,
+            effectiveQuery: effectiveTopic,
             immediateReplyText: nil,
             scores: scores,
-            offersDetailedBreakdown: finalCategory == .calculationCheck && shouldOfferDetailedBreakdown(for: trimmed)
+            offersDetailedBreakdown: finalCategory == .calculationCheck && shouldOfferDetailedBreakdown(for: trimmed),
+            activeEntitiesSummary: formatEntities(mergedEntities, subject: activeSubject),
+            didResetTopicContext: didResetTopicContext,
+            generationOverrides: Self.generationOverrides(for: finalCategory)
         )
+    }
+
+    // MARK: - Логика контекстного наследования, резкой смены темы и тай-брейка
+
+    private func detectContextFollowUp(
+        trimmed: String,
+        lower: String,
+        newEntities: [String: String],
+        newSubject: String?,
+        newLemmas: Set<String>,
+        previousAssistantAnswer: String
+    ) -> Bool {
+        guard let existing = entityContext, !previousAssistantAnswer.isEmpty else {
+            return false
+        }
+
+        // 1. Детектор резкой смены темы (Hard Topic Shift):
+        let codeOrDocMarkers = ["swift", "python", "c++", "xcode", "ошибк", "баг", "краш", "код", "функц", "класс", "документ", "договор", "напиши скрипт"]
+        if codeOrDocMarkers.contains(where: { lower.contains($0) }) && existing.domain != .codeWrite && existing.domain != .codeDebug {
+            return false
+        }
+
+        if let freshSubj = newSubject, let oldSubj = existing.subjectEntity {
+            let freshLemmas = extractTopicLemmas(from: freshSubj)
+            let oldLemmas = extractTopicLemmas(from: oldSubj)
+            let isComparison = lower.contains("сравни") || lower.contains("отличи") || lower.contains("разниц")
+            if !freshLemmas.isEmpty && !oldLemmas.isEmpty && freshLemmas.isDisjoint(with: oldLemmas) && !isComparison {
+                return false
+            }
+        }
+
+        if existing.subjectEntity != nil && existing.entities.isEmpty && !newEntities.isEmpty {
+            return false
+        }
+
+        // 2. Позитивные сигналы наследования контекста:
+        let followUpPrefixes = ["а если", "а при", "если ", "при ", "а для", "для ", "а по", "а с ", "а без ", "теперь ", "тогда ", "из-за чего", "какие ", "сколько ", "кто ", "как ", "с какими", "сравни"]
+        let hasFollowUpMarker = followUpPrefixes.contains { lower.hasPrefix($0) || lower.contains(" " + $0) }
+
+        if existing.subjectEntity != nil && (newSubject == nil || hasFollowUpMarker) {
+            let hasPronounOrEllipsis = lower.contains(" он") || lower.contains(" она") || lower.contains(" его") || lower.contains(" её") || lower.contains(" них") || trimmed.contains("?") || hasFollowUpMarker
+            if hasPronounOrEllipsis && trimmed.count <= 105 {
+                return true
+            }
+        }
+
+        let sameDomainEntities = !newEntities.isEmpty && !Set(newEntities.keys).isDisjoint(with: Set(existing.entities.keys).union(["length", "material", "voltage", "resistance", "current", "power", "cable_spec", "cross_section"]))
+        let topicOverlap = !existing.topicLemmas.isDisjoint(with: newLemmas) || newLemmas.isEmpty
+
+        return (hasFollowUpMarker && (sameDomainEntities || topicOverlap)) || (sameDomainEntities && lower.count < 60 && !hasExplicitExplanationCommand(lower))
+    }
+
+    private func isBareParametersWithoutGoal(trimmed: String, lower: String, entities: [String: String]) -> Bool {
+        guard !entities.isEmpty else { return false }
+        // Исключаем ИТ-логи/тайминги без электротехнических/механических параметров
+        let itLogMarkers = ["мс", "ms", "fps", "мб", "гб", "ram", "cpu", "gpu", "токен"]
+        if itLogMarkers.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let wordsCount = trimmed.split(separator: " ").count
+        if wordsCount > 6 || trimmed.contains("?") || trimmed.contains("=") {
+            return false
+        }
+        let actionMarkers = [
+            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "подбери", "какой",
+            "сколько", "выдержит", "объясни", "что такое", "проверь", "покажи", "напиши"
+        ]
+        return !actionMarkers.contains { lower.contains($0) }
+    }
+
+    private func resolveContextTieBreaker(
+        first: PromptCategory,
+        second: PromptCategory,
+        lower: String,
+        entities: [String: String],
+        subjectEntity: String?
+    ) -> PromptCategory {
+        let pair: Set<PromptCategory> = [first, second]
+
+        if pair == [.calculationCheck, .explanationConcept] {
+            if !entities.isEmpty || hasExplicitCalculationCommand(lower) {
+                return .calculationCheck
+            }
+            if subjectEntity != nil {
+                return .explanationConcept
+            }
+            return .explanationConcept
+        }
+
+        if pair == [.calculationCheck, .ragDocumentQA] {
+            let normMarkers = ["пуэ", "гост", "снип", "пункт", "таблиц", "допустим"]
+            return normMarkers.contains(where: { lower.contains($0) }) ? .ragDocumentQA : .calculationCheck
+        }
+
+        if let activeDomain = entityContext?.domain, pair.contains(activeDomain) {
+            return activeDomain
+        }
+
+        return first
+    }
+
+    private func updateEntityContext(
+        finalCategory: PromptCategory,
+        trimmedQuery: String,
+        newLemmas: Set<String>,
+        mergedEntities: [String: String],
+        activeSubject: String?,
+        isContextFollowUp: Bool
+    ) {
+        let trackableDomains: Set<PromptCategory> = [.calculationCheck, .explanationConcept, .ragDocumentQA, .comparisonTradeoffs, .codeWrite, .codeDebug]
+        guard trackableDomains.contains(finalCategory) else {
+            entityContext = nil
+            return
+        }
+
+        if isContextFollowUp, var existing = entityContext {
+            existing.lastResolvedQuery = trimmedQuery
+            existing.entities = mergedEntities
+            if let subj = activeSubject {
+                existing.subjectEntity = subj
+            }
+            existing.topicLemmas.formUnion(newLemmas)
+            if finalCategory == .calculationCheck {
+                existing.domain = .calculationCheck
+            }
+            entityContext = existing
+        } else {
+            entityContext = ActiveEntityContext(
+                domain: finalCategory,
+                subjectEntity: activeSubject,
+                baseTopicQuery: trimmedQuery,
+                lastResolvedQuery: trimmedQuery,
+                topicLemmas: newLemmas,
+                entities: mergedEntities
+            )
+        }
+    }
+
+    private func formatEntities(_ entities: [String: String]?, subject: String? = nil) -> String? {
+        var items: [String] = []
+        if let subj = subject, !subj.isEmpty {
+            items.append("subject: \(subj)")
+        }
+        if let entities = entities, !entities.isEmpty {
+            items.append(contentsOf: entities.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" })
+        }
+        return items.isEmpty ? nil : items.joined(separator: ", ")
     }
 
     // MARK: - Вспомогательные проверки и скоринг
@@ -401,7 +746,7 @@ final class PromptRouter {
         let hasMathSym = lower.contains("=") || lower.contains("+") || lower.contains("*") || lower.contains("/") || lower.contains("^")
         let calcActionTokens = [
             "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "чему равно", "чему равна",
-            "сколько будет", "какая будет", "сколько выдержит", "чему равен"
+            "сколько будет", "какая будет", "сколько выдержит", "чему равен", "подбери"
         ]
         return hasMathSym || calcActionTokens.contains { lower.contains($0) }
     }
@@ -419,48 +764,21 @@ final class PromptRouter {
             "все полностью", "всё полностью", "полностью", "целиком", "весь закон",
             "от текста до контекста", "в тексте и формулой", "текстом и формулой",
             "и текстом и формулой", "с формулой", "словами и формулой",
-            "объясни", "расскажи", "распиши", "поподробнее", "подробнее", "дальше"
+            "объясни", "расскажи", "распиши", "поподробнее", "подробнее"
         ]
         if continuationPatterns.contains(where: { cleaned == $0 || cleaned.contains($0) }) {
             return true
         }
-        return topicLemmas.isEmpty && cleaned.split(separator: " ").count <= 4
-    }
-
-    private func parseSolveVsExplainChoice(
-        lower: String,
-        queryLemmas: Set<String>,
-        choiceState: PendingModeChoiceState
-    ) -> PromptCategory? {
-        if !choiceState.topicLemmas.isEmpty && !queryLemmas.isEmpty && choiceState.topicLemmas.isDisjoint(with: queryLemmas) {
-            let pureChoiceWords: Set<String> = ["решить", "посчитать", "расчет", "расчёт", "объяснить", "теория", "1", "2"]
-            if queryLemmas.isDisjoint(with: pureChoiceWords) {
-                return nil
-            }
-        }
-
-        let solveTokens = ["реш", "посчита", "рассчита", "расчита", "вычисл", "1"]
-        let explainTokens = ["объясн", "теория", "теорию", "смысл", "формулиров", "простыми словами", "преподавател", "обучен", "2"]
-
-        let wantsSolve = solveTokens.contains { lower.contains($0) }
-        let wantsExplain = explainTokens.contains { lower.contains($0) }
-
-        if wantsSolve && !wantsExplain {
-            return .calculationCheck
-        }
-        if wantsExplain && !wantsSolve {
-            return .explanationConcept
-        }
-        return nil
+        return topicLemmas.isEmpty && cleaned.split(separator: " ").count <= 3
     }
 
     private func hasExplicitCalculationCommand(_ lower: String) -> Bool {
-        let cmds = ["реши ", "решить ", "рассчитай", "расчитай", "вычисли", "посчитай", "найди ", "сколько будет", "чему равен", "чему равна"]
+        let cmds = ["реши ", "решить ", "рассчитай", "расчитай", "вычисли", "посчитай", "найди ", "сколько будет", "чему равен", "чему равна", "подбери"]
         return cmds.contains { lower.hasPrefix($0) || lower.contains(" " + $0) }
     }
 
     private func hasExplicitExplanationCommand(_ lower: String) -> Bool {
-        let cmds = ["объясни", "что такое", "кто такой", "кто такая", "в чем смысл", "в чём смысл", "формулиров", "как это работает", "простыми словами"]
+        let cmds = ["объясни", "что такое", "кто такой", "кто такая", "в чем смысл", "в чём смысл", "формулиров", "как это работает", "простыми словами", "трактовк"]
         return cmds.contains { lower.contains($0) }
     }
 
@@ -483,7 +801,7 @@ final class PromptRouter {
         let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
         let markers = [
             "продолжай", "продолжи", "дальше", "далее", "не останавливайся",
-            "раскрой подробнее", "подробнее", "весь закон целиком", "целиком",
+            "раскрой подробнее", "весь закон целиком", "целиком",
             "continue", "go on", "more"
         ]
         return markers.contains {
@@ -497,7 +815,7 @@ final class PromptRouter {
         let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
         let casualSet: Set<String> = [
             "привет", "приветик", "здравствуй", "здравствуйте", "доброе утро", "добрый день",
-            "добрый вечер", "доброй ночи", "хай", "hi", "hello", "hey", "yo",
+            "добрый вечер", "доброй ночи", "хай", "hi", "hello", "hey", "yo", "ку", "салют",
             "как дела", "как ты", "как сам", "что нового", "как настроение", "чем занят",
             "спасибо", "спс", "благодарю", "понял", "понятно", "ясно", "ок", "окей", "okay",
             "ладно", "хорошо", "супер", "круто", "нет", "не надо", "не нужно", "пока", "до связи",
@@ -506,7 +824,14 @@ final class PromptRouter {
         return casualSet.contains(cleaned)
     }
 
-    private func scoreCategories(query: String, lower: String, useRag: Bool) -> [PromptCategory: Double] {
+    private func scoreCategories(
+        query: String,
+        lower: String,
+        useRag: Bool,
+        entities: [String: String],
+        subjectEntity: String?,
+        isContextFollowUp: Bool
+    ) -> [PromptCategory: Double] {
         var s: [PromptCategory: Double] = [:]
         for cat in PromptCategory.allCases {
             s[cat] = 0.05
@@ -515,64 +840,84 @@ final class PromptRouter {
         let hasDigit = query.rangeOfCharacter(from: .decimalDigits) != nil
         let hasMathSym = query.contains("=") || query.contains("+") || query.contains("*") || query.contains("/") || query.contains("^") || query.contains("×") || query.contains("÷")
 
-        let calcWords = ["реши", "рассчитай", "расчитай", "вычисли", "посчитай", "формул", "уравнен", "ток", "напряжен", "сопротивлен", "мощност", "сечен", "провод", "кабел", "мм²", "мм2", "ом", "вольт", "ампер", "ватт", "квт", "корень", "дроб", "процент"]
+        // 1. Справочный режим (короткие термины, законы, препараты, события без чисел и глаголов расчёта)
+        let wordsCount = query.split(separator: " ").count
+        let isShortTermLookup = wordsCount <= 4 && !hasDigit && !hasMathSym && !hasExplicitCalculationCommand(lower)
+        let conceptMarkers = ["закон", "правило", "принцип", "теорема", "эффект", "явление", "формула", "определение", "понятие", "битва", "война", "препарат"]
+        if isShortTermLookup && (conceptMarkers.contains(where: { lower.contains($0) }) || subjectEntity != nil) {
+            s[.explanationConcept, default: 0] += 0.55
+        }
+
+        if isContextFollowUp && subjectEntity != nil && entities.isEmpty {
+            s[.explanationConcept, default: 0] += 0.42
+        }
+
+        let explainWords = ["объясн", "что такое", "кто такой", "кто такая", "в чем смысл", "в чём смысл", "формулиров", "как работает", "как устроен", "почему", "зачем", "простыми словами", "учебник", "определен", "трактовк", "дозировк", "совместим", "последстви", "причин"]
+        for w in explainWords where lower.contains(w) {
+            s[.explanationConcept, default: 0] += 0.26
+        }
+
+        // 2. Расчёты и физика (учитываем контекстные сущности и замену параметров)
+        let calcWords = ["реши", "рассчитай", "расчитай", "вычисли", "посчитай", "уравнен", "ток", "напряжен", "сопротивлен", "мощност", "сечен", "провод", "кабел", "мм²", "мм2", "вольт", "ампер", "ватт", "квт", "корень", "дроб", "процент", "автомат", "номинал", "падение"]
         for w in calcWords where lower.contains(w) {
             s[.calculationCheck, default: 0] += 0.22
         }
         if hasDigit && hasMathSym {
-            s[.calculationCheck, default: 0] += 0.35
+            s[.calculationCheck, default: 0] += 0.36
         } else if hasDigit {
-            s[.calculationCheck, default: 0] += 0.14
+            s[.calculationCheck, default: 0] += 0.16
+        }
+        if isContextFollowUp && !entities.isEmpty {
+            s[.calculationCheck, default: 0] += 0.38
         }
 
-        let explainWords = ["объясн", "что такое", "кто такой", "кто такая", "в чем смысл", "в чём смысл", "формулиров", "как работает", "как устроен", "почему", "зачем", "простыми словами", "учебник", "определен"]
-        for w in explainWords where lower.contains(w) {
-            s[.explanationConcept, default: 0] += 0.24
-        }
-        if lower.contains("закон") && !hasDigit && !hasMathSym {
-            s[.explanationConcept, default: 0] += 0.25
-        }
-
+        // 3. Код и инженерия
         let codeGeneral = ["код", "swift", "python", "c++", "xcode", "функц", "класс", "метод", "скрипт", "компил", "```"]
         for w in codeGeneral where lower.contains(w) {
-            s[.codeWrite, default: 0] += 0.22
+            s[.codeWrite, default: 0] += 0.24
         }
         let debugWords = ["ошибк", "баг", "краш", "упал", "не компилир", "не собирает", "exception", "error", "исправь"]
         for w in debugWords where lower.contains(w) {
-            s[.codeDebug, default: 0] += 0.30
+            s[.codeDebug, default: 0] += 0.32
         }
         let refactorWords = ["рефактор", "оптимизир", "ускор", "ревью", "почисть код", "улучши код"]
         for w in refactorWords where lower.contains(w) {
-            s[.codeReviewRefactor, default: 0] += 0.30
+            s[.codeReviewRefactor, default: 0] += 0.32
         }
 
+        // 4. Работа с документами / RAG / нормативы
         if useRag {
             s[.ragDocumentQA, default: 0] += 0.45
         }
-        for w in ["документ", "файл", "пункт", "статья", "договор", "по тексту", "в отчете", "в отчёте"] where lower.contains(w) {
-            s[.ragDocumentQA, default: 0] += 0.25
+        for w in ["документ", "файл", "пункт", "статья", "договор", "по тексту", "в отчете", "в отчёте", "пуэ", "гост", "снип"] where lower.contains(w) {
+            s[.ragDocumentQA, default: 0] += 0.26
         }
 
-        for w in ["сравни", "сравнить", "отличи", "разниц", "что лучше", "или ", "плюсы и минусы", "выбрать"] where lower.contains(w) {
-            s[.comparisonTradeoffs, default: 0] += 0.25
+        // 5. Сравнение и компромиссы
+        for w in ["сравни", "сравнить", "отличи", "разниц", "что лучше", "плюсы и минусы", "выбрать"] where lower.contains(w) {
+            s[.comparisonTradeoffs, default: 0] += 0.28
         }
 
+        // 6. Редактура и перевод
         for w in ["переведи", "перевод", "сократи", "перепиши", "отредактир", "исправь текст", "оформи"] where lower.contains(w) {
             s[.textRewriteEdit, default: 0] += 0.28
         }
 
+        // 7. Планирование
         for w in ["план", "пошагов", "с чего начать", "этап", "чек-лист", "инструкц", "алгоритм"] where lower.contains(w) {
             s[.planningSteps, default: 0] += 0.24
         }
 
+        // 8. Актуальные веб-факты
         for w in ["сегодня", "сейчас", "вчера", "курс ", "цена", "стоимость", "погода", "новости", "2026", "релиз", "версия"] where lower.contains(w) {
             s[.factWebFresh, default: 0] += 0.25
         }
 
+        // 9. Сложные многосоставные запросы
         let qMarks = query.filter { $0 == "?" }.count
         let lines = query.filter { $0 == "\n" }.count
         if qMarks >= 2 || lines >= 2 || query.count >= 220 {
-            s[.multiPartComplex, default: 0] += 0.32
+            s[.multiPartComplex, default: 0] += 0.34
         }
 
         for key in s.keys {
@@ -593,7 +938,9 @@ final class PromptRouter {
         query: String,
         context: String,
         previousUserQuery: String,
-        previousAssistantAnswer: String
+        previousAssistantAnswer: String,
+        patchedEntities: [String: String]? = nil,
+        subjectEntity: String? = nil
     ) -> String {
         let trimmedCtx = context.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -602,15 +949,18 @@ final class PromptRouter {
             return query
 
         case .calculationCheck:
-            let lower = query.lowercased()
-            let isShortCmd = query.count <= 24 && (lower.contains("реши") || lower.contains("рассчитай") || lower.contains("расчитай") || lower.contains("посчитай") || lower.contains("вычисли"))
-            if isShortCmd && !previousUserQuery.isEmpty {
-                return "Условие из диалога: \(previousUserQuery)\nКоманда: \(query)"
-            }
+            var parts: [String] = []
             if !trimmedCtx.isEmpty {
-                return "\(trimmedCtx)\n\nЗапрос: \(query)"
+                parts.append(trimmedCtx)
             }
-            return query
+            if !previousUserQuery.isEmpty && previousUserQuery != query {
+                parts.append("Базовый контекст задачи: \(previousUserQuery)")
+            }
+            if let entitiesStr = formatEntities(patchedEntities, subject: subjectEntity), !entitiesStr.isEmpty {
+                parts.append("Актуальные параметры (с учётом замены): \(entitiesStr)")
+            }
+            parts.append("Текущий запрос: \(query)")
+            return parts.joined(separator: "\n")
 
         case .detailedBreakdownYes:
             if !trimmedCtx.isEmpty {
@@ -634,7 +984,18 @@ final class PromptRouter {
             }
             return query
 
-        case .codeWrite, .codeDebug, .codeReviewRefactor, .explanationConcept, .textRewriteEdit, .planningSteps, .comparisonTradeoffs, .multiPartComplex, .ambiguousClarify, .solveVsExplainChoice:
+        case .explanationConcept, .comparisonTradeoffs:
+            var parts: [String] = []
+            if !trimmedCtx.isEmpty {
+                parts.append(trimmedCtx)
+            }
+            if let subj = subjectEntity, !subj.isEmpty, !query.lowercased().contains(subj.lowercased()) {
+                parts.append("Объект/тема диалога: \(subj)")
+            }
+            parts.append("Запрос: \(query)")
+            return parts.joined(separator: "\n")
+
+        case .codeWrite, .codeDebug, .codeReviewRefactor, .textRewriteEdit, .planningSteps, .multiPartComplex, .ambiguousClarify:
             if !trimmedCtx.isEmpty {
                 return "\(trimmedCtx)\n\nЗапрос: \(query)"
             }
