@@ -137,7 +137,6 @@ final class AIChatModel: ObservableObject {
         updated.top_p = overrides.topP
         updated.repeat_penalty = overrides.repeatPenalty
         chatModel.sampleParams = updated
-        chatModel.contextParams.n_predict = overrides.maxTokens
     }
 
     private func restoreBaseSampleParamsIfNeeded() {
@@ -1201,7 +1200,7 @@ final class AIChatModel: ObservableObject {
 
         self.updateTopicShiftAndResetCacheIfNeeded(for: preliminaryRoute.effectiveQuery)
 
-        // Применяем динамические параметры сэмплирования и лимит токенов под категорию
+        // Применяем динамические параметры сэмплирования под выбранную категорию
         self.applyGenerationOverrides(preliminaryRoute.generationOverrides)
 
         let generationID = UUID()
