@@ -51,6 +51,7 @@ final class AIChatModel: ObservableObject {
     // Интеллектуальный маршрутизатор категорий и состояний
     private let promptRouter = PromptRouter()
     private var activeRouteResult: PromptRouteResult? = nil
+    private var baseSampleParams: ModelSampleParams? = nil
 
     // Семантическая карта диалога и документов
     private let semanticMap = SemanticContextMapManager()
@@ -59,7 +60,6 @@ final class AIChatModel: ObservableObject {
 
     // Кэш стабильного префикса (системный промпт + паспорт активных RAG-документов)
     private var cachedPrefix: CachedPrefixPayload? = nil
-    // Учёт уже использованных фрагментов и смены темы по ходам для ротации старых чанков
     private var lastTurnSnippetSignatures: Set<String> = []
     private var turnsSinceLastHeavyContext: Int = 0
     private var previousTurnTopicLemmas: Set<String> = []
@@ -125,6 +125,24 @@ final class AIChatModel: ObservableObject {
         previousTurnTopicLemmas.removeAll()
         promptRouter.resetState()
         activeRouteResult = nil
+    }
+
+    private func applyGenerationOverrides(_ overrides: GenerationOverrides, to chatModel: Model) {
+        if baseSampleParams == nil {
+            baseSampleParams = chatModel.sampleParams
+        }
+        var updated = baseSampleParams ?? chatModel.sampleParams
+        updated.temp = overrides.temperature
+        updated.top_p = overrides.topP
+        updated.repeat_penalty = overrides.repeatPenalty
+        chatModel.sampleParams = updated
+        chatModel.contextParams.n_predict = overrides.maxTokens
+    }
+
+    private func restoreBaseSampleParamsIfNeeded() {
+        if let base = baseSampleParams, let chatModel = self.chat?.model {
+            chatModel.sampleParams = base
+        }
     }
 
     private func lastAssistantMessageText() -> String {
@@ -225,6 +243,7 @@ final class AIChatModel: ObservableObject {
             self.chat = existingChat
         } else {
             self.chat = nil
+            self.baseSampleParams = nil
         }
 
         self.ResetRAGUrl()
@@ -325,6 +344,7 @@ final class AIChatModel: ObservableObject {
             return
         }
 
+        self.baseSampleParams = chatModel.sampleParams
         self.finish_load()
         var system_prompt: String? = nil
         if chatModel.nPast == 0 {
@@ -363,6 +383,7 @@ final class AIChatModel: ObservableObject {
         self.semanticMap.reset()
         self.chat?.model?.contextParams.save_load_state = false
         self.chat = nil
+        self.baseSampleParams = nil
     }
 
     public func remove_dump_state() {
@@ -376,6 +397,7 @@ final class AIChatModel: ObservableObject {
         let nextChatName = chat_selection["chat"] ?? "Not selected"
         if self.chat?.chatName != nextChatName {
             self.chat = nil
+            self.baseSampleParams = nil
             self.invalidatePrefixCache()
             self.semanticMap.reset()
         }
@@ -488,6 +510,7 @@ final class AIChatModel: ObservableObject {
         applyMinP(chat_config, sampleParams: &sampleParams)
         self.chat?.model?.contextParams = contextParams
         self.chat?.model?.sampleParams = sampleParams
+        self.baseSampleParams = sampleParams
         self.cachedPrefix = nil
     }
 
@@ -504,6 +527,7 @@ final class AIChatModel: ObservableObject {
         }
 
         self.chat = nil
+        self.baseSampleParams = nil
         self.cachedPrefix = nil
         self.lastTurnSnippetSignatures.removeAll()
         self.turnsSinceLastHeavyContext = 0
@@ -552,6 +576,7 @@ final class AIChatModel: ObservableObject {
         guard let chatModel = chat.model else { return nil }
         chatModel.sampleParams = model_sample_param
         chatModel.contextParams = model_context_param
+        self.baseSampleParams = model_sample_param
 
         return true
     }
@@ -605,6 +630,7 @@ final class AIChatModel: ObservableObject {
 
     public func save_chat_history_and_state() {
         save_chat_history(self.messages, self.chat_name + ".json")
+        self.chat?.model?.save_state()
     }
 
     private func resetThinkingState() {
@@ -615,13 +641,6 @@ final class AIChatModel: ObservableObject {
         self.agenticProbeActive = false
         self.agenticProbeBuffer = ""
         self.pendingAgenticSearchQuery = nil
-    }
-
-    private func safeRewindContextToZero(_ chatModel: Model) {
-        chatModel.rewindContext(toPos: 0)
-        chatModel.nPast = 0
-        self.lastUserQueryNormalized = ""
-        self.nPastBeforeLastTurn = 0
     }
 
     private func finalizeGeneration(
@@ -636,6 +655,7 @@ final class AIChatModel: ObservableObject {
         self.activeGenerationID = nil
         let wasUserAborted = self.abortRequestedForCurrentGeneration
         self.abortRequestedForCurrentGeneration = false
+        self.restoreBaseSampleParamsIfNeeded()
 
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
         self.total_sec = max(elapsed, 0.001)
@@ -697,13 +717,12 @@ final class AIChatModel: ObservableObject {
             )
             if allowRetryOnEmpty && self.emptyGenerationRetryCount < 1, let chatModel = self.chat?.model {
                 self.emptyGenerationRetryCount += 1
+                chatModel.rewindContext(toPos: 0)
+                chatModel.nPast = 0
                 let retryQuery = self.activeTurnUserQuery
                 let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && currentRoute?.category != .greetingCasual
                 if !retryQuery.isEmpty {
                     Task {
-                        try? await Task.sleep(nanoseconds: 100_000_000)
-                        guard let currentModel = self.chat?.model else { return }
-                        self.safeRewindContextToZero(currentModel)
                         await self.Send(
                             message: retryQuery,
                             append_user_message: false,
@@ -748,6 +767,7 @@ final class AIChatModel: ObservableObject {
 
         if isError {
             self.chat = nil
+            self.baseSampleParams = nil
             self.invalidatePrefixCache()
         }
     }
@@ -767,6 +787,7 @@ final class AIChatModel: ObservableObject {
             return
         }
 
+        self.restoreBaseSampleParamsIfNeeded()
         self.predicting = false
         self.numberOfTokens = 0
         self.action_button_icon = "paperplane"
@@ -774,6 +795,7 @@ final class AIChatModel: ObservableObject {
         self.resetThinkingState()
         if is_error {
             self.chat = nil
+            self.baseSampleParams = nil
             self.invalidatePrefixCache()
         }
     }
@@ -975,7 +997,7 @@ final class AIChatModel: ObservableObject {
         let availableTokens = max(160, totalTokens - usedTokens - reserveForReplyTokens)
         let avgCharsPerToken = 2.25
         let rawChars = Int(Double(availableTokens) * avgCharsPerToken)
-        return min(max(rawChars, 420), 2600)
+        return min(max(rawChars, 420), 4400)
     }
 
     private func updateTopicShiftAndResetCacheIfNeeded(for query: String) {
@@ -1075,7 +1097,7 @@ final class AIChatModel: ObservableObject {
 
         if self.predicting || self.activeGenerationID != nil {
             self.stop_predict()
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
         if append_user_message {
@@ -1107,6 +1129,10 @@ final class AIChatModel: ObservableObject {
         )
 
         self.activeTurnUserQuery = preliminaryRoute.effectiveQuery
+
+        if modelIsReady && preliminaryRoute.didResetTopicContext {
+            self.semanticMap.notifyTopicShift()
+        }
 
         if let immediateChoiceReply = preliminaryRoute.immediateReplyText {
             self.activeRouteResult = preliminaryRoute
@@ -1157,9 +1183,12 @@ final class AIChatModel: ObservableObject {
         }
 
         let prevCategory = self.activeRouteResult?.category
-        if chatModel.nPast > 0 && prevCategory != nil && prevCategory != preliminaryRoute.category {
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            self.safeRewindContextToZero(chatModel)
+        if chatModel.nPast > 0 && prevCategory == .calculationCheck
+            && (preliminaryRoute.category == .detailedBreakdownYes || preliminaryRoute.category == .explanationConcept) {
+            chatModel.rewindContext(toPos: 0)
+            chatModel.nPast = 0
+            self.lastUserQueryNormalized = ""
+            self.nPastBeforeLastTurn = 0
         }
 
         let normalizedCurrentQuery = preliminaryRoute.effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1170,6 +1199,9 @@ final class AIChatModel: ObservableObject {
         self.nPastBeforeLastTurn = chatModel.nPast
 
         self.updateTopicShiftAndResetCacheIfNeeded(for: preliminaryRoute.effectiveQuery)
+
+        // Применяем динамические параметры сэмплирования и лимит токенов под категорию
+        self.applyGenerationOverrides(preliminaryRoute.generationOverrides, to: chatModel)
 
         let generationID = UUID()
         self.activeGenerationID = generationID
@@ -1188,7 +1220,7 @@ final class AIChatModel: ObservableObject {
         let dynamicBudgetChars = self.computeRemainingContextBudgetChars(
             contextTotal: chatModel.contextParams.context,
             nPast: chatModel.nPast,
-            reserveForReplyTokens: 512
+            reserveForReplyTokens: Int(preliminaryRoute.generationOverrides.maxTokens)
         )
 
         let activeDocs = effectiveUseRag ? self.ragDocuments.filter { $0.isSelected } : []
@@ -1201,7 +1233,7 @@ final class AIChatModel: ObservableObject {
             : nil
         let semanticHint: String? = semanticResolution.flatMap { self.semanticMap.formatContextHint(for: $0) }
         var preferredPageHint: String? = nil
-        if let res = semanticResolution, case .resolved(_, let branch, _) = res {
+        if let res = semanticResolution, case .resolved(_, let branch, _, _) = res {
             preferredPageHint = branch?.pageHint
         }
 
@@ -1231,10 +1263,11 @@ final class AIChatModel: ObservableObject {
         }
         self.activeRouteResult = preliminaryRoute
 
+        // Нижняя планка 960 символов гарантирует сохранение правил допущений в системном промпте
         let prefixBundle = self.resolveCachedPrefix(
             rawSystemPrompt: preliminaryRoute.systemPrompt,
             includeWebSearchInstruction: enableAgenticProbe && chatModel.nPast == 0,
-            maxSystemChars: max(680, dynamicBudgetChars / 3),
+            maxSystemChars: max(960, dynamicBudgetChars / 3),
             activeDocs: activeDocs,
             passportBudgetChars: passportBudget
         )
@@ -1551,7 +1584,7 @@ final class AIChatModel: ObservableObject {
         }
 
         if isColdStart && !isCasual {
-            let coldBudget = min(1200, max(260, maxChars / 4))
+            let coldBudget = min(1400, max(300, maxChars / 4))
             let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
                 for: self.chat_name,
                 excluding: query,
