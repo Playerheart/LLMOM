@@ -2,13 +2,6 @@
 //  SemanticContextMap.swift
 //  LLMFarm
 //
-//  Семантическая карта диалога и документов:
-//  - Строит иерархическое дерево тем из ответов модели
-//  - Строит структурную карту документа при индексации (Глава / Пункт / Страница)
-//  - Поддерживает частичную персистентную запись карты на диск
-//  - Связывает уточняющие вопросы с актуальной веткой и задаёт уточнение
-//    только при реальной конкуренции близких по теме вариантов
-//
 
 import Foundation
 import NaturalLanguage
@@ -99,7 +92,6 @@ public final class SemanticContextMapManager {
 
     public init() {}
 
-    /// Подключает частичное сохранение карты на диск в папку чата
     public func bindStorageDirectory(_ dirURL: URL) {
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         let target = dirURL.appendingPathComponent("semantic_map.json")
@@ -114,7 +106,6 @@ public final class SemanticContextMapManager {
 
     private func persistIfPossible() {
         guard let url = storageURL else { return }
-        // На диск сохраняем компактные узлы без раздувания памяти
         let compactRoots = roots.map { root -> SemanticRootNode in
             var copy = root
             if copy.branches.count > 48 {
@@ -134,8 +125,6 @@ public final class SemanticContextMapManager {
             try? FileManager.default.removeItem(at: url)
         }
     }
-
-    // MARK: 1. Индексация ответа ассистента в карту диалога
 
     public func indexAssistantResponse(userQuery: String, assistantResponse: String) {
         currentTurn += 1
@@ -190,8 +179,6 @@ public final class SemanticContextMapManager {
         persistIfPossible()
     }
 
-    // MARK: 2. Построение структурной карты документа из точных пунктов
-
     public func indexDocumentClauses(fileName: String, clauses: [ParsedDocumentClause]) {
         let docLemmas = extractAllLemmas(from: fileName)
         var branches: [SemanticBranch] = []
@@ -231,14 +218,15 @@ public final class SemanticContextMapManager {
         persistIfPossible()
     }
 
-    // MARK: 3. Разрешение нового запроса по семантической карте
-
     public func resolveQuery(_ query: String, activeDocumentNames: [String] = []) -> SemanticResolutionResult {
         guard !roots.isEmpty else { return .independentTopic }
 
-        let queryLemmas = expandedLemmas(for: query)
-        let queryNouns = extractNounsAndLemmas(from: query)
-        let isElliptical = isFollowUpOrEllipticalQuery(query, nouns: queryNouns)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .independentTopic }
+
+        let queryLemmas = expandedLemmas(for: trimmed)
+        let queryNouns = extractNounsAndLemmas(from: trimmed)
+        let isElliptical = isFollowUpOrEllipticalQuery(trimmed, nouns: queryNouns)
 
         let candidateRoots = roots.filter { !$0.isDocument || activeDocumentNames.contains($0.entityName) }
         guard !candidateRoots.isEmpty else { return .independentTopic }
@@ -247,11 +235,11 @@ public final class SemanticContextMapManager {
 
         for root in candidateRoots {
             let rootOverlap = jaccardScore(queryLemmas, root.entityLemmas)
-            let recencyBonus = (!root.isDocument && root.lastActivatedTurn == currentTurn) ? 0.18 : 0.0
+            let recencyBonus = (!root.isDocument && root.lastActivatedTurn == currentTurn) ? 0.14 : 0.0
 
             if root.branches.isEmpty {
                 let total = rootOverlap + (isElliptical ? recencyBonus : 0.0)
-                if total > 0.2 {
+                if total > 0.25 {
                     scoredPaths.append((root, nil, total))
                 }
                 continue
@@ -259,16 +247,16 @@ public final class SemanticContextMapManager {
 
             for branch in root.branches {
                 let branchOverlap = jaccardScore(queryLemmas, branch.keywords)
-                let contextLinkBonus = (isElliptical && !root.isDocument && root.lastActivatedTurn == currentTurn) ? 0.24 : 0.0
+                let contextLinkBonus = (isElliptical && !root.isDocument && root.lastActivatedTurn == currentTurn) ? 0.18 : 0.0
                 let clauseNumberBonus: Double
-                if let cNum = branch.clauseNumber, query.contains(cNum) {
+                if let cNum = branch.clauseNumber, trimmed.contains(cNum) {
                     clauseNumberBonus = 0.45
                 } else {
                     clauseNumberBonus = 0.0
                 }
 
                 let score = (branchOverlap * 1.4) + (rootOverlap * 0.75) + contextLinkBonus + recencyBonus + clauseNumberBonus
-                if score >= 0.30 {
+                if score >= 0.35 {
                     scoredPaths.append((root, branch, min(1.0, score)))
                 }
             }
@@ -279,15 +267,15 @@ public final class SemanticContextMapManager {
             return .independentTopic
         }
 
-        // Уточнение запрашиваем только при реальной смысловой близости обоих кандидатов
-        // и пересечении хотя бы одной общей леммы с запросом, чтобы не подсовывать левые темы
-        if scoredPaths.count >= 2 {
+        // Уточнение запрашиваем только при явной местоимённой/неполной отсылке
+        // и реальном конкурентном совпадении с двумя разными ветками.
+        if scoredPaths.count >= 2 && isElliptical {
             let second = scoredPaths[1]
             let isDifferentBranch = best.branch?.id != second.branch?.id
-            let isCloseScore = abs(best.score - second.score) < 0.08
+            let isCloseScore = abs(best.score - second.score) < 0.04
             let secondHasDirectMatch = !(second.branch?.keywords.isDisjoint(with: queryLemmas) ?? true)
 
-            if isElliptical && isDifferentBranch && isCloseScore && secondHasDirectMatch && best.score < 0.58 {
+            if isDifferentBranch && isCloseScore && secondHasDirectMatch && best.score < 0.50 {
                 let clarification = buildClarificationQuestion(first: best, second: second)
                 return .needsClarification(
                     question: clarification,
@@ -310,13 +298,11 @@ public final class SemanticContextMapManager {
                 return "[КАРТА КОНТЕКСТА: \(root.entityName)]"
             }
         case .needsClarification(let question, _):
-            return "[ИНСТРУКЦИЯ УТОЧНЕНИЯ: Запрос пользователя неоднозначен. Задай короткий наводящий вопрос: «\(question)» и дождись ответа.]"
+            return "[ПОДСКАЗКА УТОЧНЕНИЯ: Если контекст неоднозначен, кратко уточни: «\(question)»]"
         case .independentTopic:
             return nil
         }
     }
-
-    // MARK: - NLP-утилиты
 
     private func buildClarificationQuestion(
         first: (root: SemanticRootNode, branch: SemanticBranch?, score: Double),
@@ -330,9 +316,17 @@ public final class SemanticContextMapManager {
     private func isFollowUpOrEllipticalQuery(_ query: String, nouns: Set<String>) -> Bool {
         let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let words = lower.split(separator: " ")
-        let pronouns = ["он", "она", "оно", "они", "его", "её", "их", "это", "этого", "том", "там", "ещё", "еще", "подробнее", "какие", "сколько", "дай"]
-        if words.count <= 4 { return true }
-        if words.contains(where: { pronouns.contains(String($0)) }) && nouns.count <= 1 { return true }
+        let pronouns: Set<String> = [
+            "он", "она", "оно", "они", "его", "её", "ее", "их",
+            "это", "этого", "этому", "этим", "этом", "том", "там",
+            "ещё", "еще", "подробнее"
+        ]
+        if words.count <= 2 && nouns.isEmpty {
+            return true
+        }
+        if words.contains(where: { pronouns.contains(String($0)) }) && nouns.count <= 1 {
+            return true
+        }
         return false
     }
 
