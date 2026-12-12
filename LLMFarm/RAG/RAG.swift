@@ -854,11 +854,11 @@ public func hybridSearchDocuments(
     }
 
     let sorted = scoredHits.sorted { $0.score > $1.score }
-    let targetLimit = max(top, 4)
+    let targetLimit = max(1, min(top, sorted.count))
 
     if activeFileNames.count >= 2 {
         var balanced: [RAGHybridSearchHit] = []
-        let perDocQuota = max(2, targetLimit / activeFileNames.count)
+        let perDocQuota = max(1, targetLimit / activeFileNames.count)
         for fileName in activeFileNames.sorted() {
             let docHits = sorted.filter { $0.source == fileName }.prefix(perDocQuota)
             balanced.append(contentsOf: docHits)
