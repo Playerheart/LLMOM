@@ -114,7 +114,6 @@ enum MessageContentParser {
                 flushProse()
                 let afterFence = input.index(index, offsetBy: 3)
 
-                // Извлекаем язык на первой строке блока, если он есть
                 var lang: String? = nil
                 var contentStart = afterFence
                 if let newlineIdx = input[afterFence...].firstIndex(of: "\n") {
@@ -157,7 +156,6 @@ enum MessageContentParser {
                     }
                     continue
                 } else {
-                    // Незакрытый блок кода во время стриминга
                     let codeBody = String(input[contentStart..<input.endIndex])
                     segmentCounter += 1
                     segments.append(.codeBlock(
@@ -171,7 +169,11 @@ enum MessageContentParser {
             }
 
             // 2. Блочная формула $$...$$
-            if input[index...].hasPrefix("$$") { flushProse() let afterOpen = input.index(index, offsetBy: 2)                  if let closeRange = input.range(of: "$$", range: afterOpen..<input.endIndex) {
+            if input[index...].hasPrefix("$$") {
+                flushProse()
+                let afterOpen = input.index(index, offsetBy: 2)
+
+                if let closeRange = input.range(of: "$$", range: afterOpen..<input.endIndex) {
                     let latex = String(input[afterOpen..<closeRange.lowerBound])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     segmentCounter += 1
@@ -202,27 +204,22 @@ enum MessageContentParser {
 // MARK: - Нормализатор LaTeX / TeX-формул (задел под будущий Math/KaTeX движок)
 
 enum MathFormulaFormatter {
-    /// Преобразует формулу в читаемый вид для нативного рендера (строчного и блочного).
-    /// В будущем сюда или в отдельный MathBlockView можно подключить KaTeX / MathJax.
     static func formatToReadableMath(_ rawLatex: String) -> String {
         var text = rawLatex.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "" }
 
-        // Убираем внешние $ или $$ если случайно попали внутрь
         if text.hasPrefix("$$") && text.hasSuffix("$$") && text.count >= 4 {
             text = String(text.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
         } else if text.hasPrefix("$") && text.hasSuffix("$") && text.count >= 2 {
             text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // Раскрываем \boxed{...} и \text{...} / \mathrm{...} / \operatorname{...}
         text = unwrapCommand(text, command: "\\boxed", keepWrapper: false)
         text = unwrapCommand(text, command: "\\text", keepWrapper: false)
         text = unwrapCommand(text, command: "\\mathrm", keepWrapper: false)
         text = unwrapCommand(text, command: "\\mathbf", keepWrapper: false)
         text = unwrapCommand(text, command: "\\operatorname", keepWrapper: false)
 
-        // Убираем декоративные пробелы и выравнивание
         text = text.replacingOccurrences(of: "\\qquad", with: "   ")
         text = text.replacingOccurrences(of: "\\quad", with: "  ")
         text = text.replacingOccurrences(of: "\\,", with: " ")
@@ -231,7 +228,6 @@ enum MathFormulaFormatter {
         text = text.replacingOccurrences(of: "\\left", with: "")
         text = text.replacingOccurrences(of: "\\right", with: "")
 
-        // Частые математические символы и операторы
         let replacements: [(String, String)] = [
             ("\\pi", "π"),
             ("\\rho", "ρ"),
@@ -280,14 +276,11 @@ enum MathFormulaFormatter {
             text = text.replacingOccurrences(of: cmd, with: symbol)
         }
 
-        // Простые степени в фигурных скобках: ^{2} -> ², ^{n} -> ^n
         text = replaceBracedSuperscripts(in: text)
 
-        // Убираем лишние фигурные скобки вокруг одиночных выражений
         text = text.replacingOccurrences(of: "{", with: "")
         text = text.replacingOccurrences(of: "}", with: "")
 
-        // Схлопываем лишние пробелы, сохраняя переносы строк
         text = text
             .replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,7 +288,6 @@ enum MathFormulaFormatter {
         return text
     }
 
-    /// Преобразует inline-формулы `$...$` внутри обычного текста в читаемый вид.
     static func normalizeInlineMathInProse(_ prose: String) -> String {
         guard prose.contains("$") else { return prose }
 
@@ -315,7 +307,6 @@ enum MathFormulaFormatter {
 
             if prose[index] == "$" {
                 let searchStart = prose.index(after: index)
-                // Ищем закрывающий одиночный $ на той же строке
                 var cursor = searchStart
                 var foundClose: String.Index? = nil
                 while cursor < prose.endIndex {
@@ -324,7 +315,6 @@ enum MathFormulaFormatter {
                         break
                     }
                     if ch == "$" {
-                        // Проверяем, не экранирован ли он
                         let prevIdx = prose.index(before: cursor)
                         if prose[prevIdx] != "\\" {
                             foundClose = cursor
@@ -482,7 +472,6 @@ private struct ProseBlockView: View {
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-            // Заголовки # ... ###### -> выделяем в зависимости от стиля
             if let hashRange = trimmed.range(of: "^#{1,6}\\s+", options: .regularExpression) {
                 let hashesCount = trimmed[hashRange].filter { $0 == "#" }.count
                 let headingTitle = String(trimmed[hashRange.upperBound...]).trimmingCharacters(in: .whitespaces)
@@ -497,7 +486,6 @@ private struct ProseBlockView: View {
                 continue
             }
 
-            // Маркированные списки -, * -> аккуратный маркер
             if let bulletRange = trimmed.range(of: "^[-*]\\s+", options: .regularExpression) {
                 let itemText = String(trimmed[bulletRange.upperBound...])
                 let bulletChar = style == .docC ? "▪" : "•"
@@ -505,7 +493,6 @@ private struct ProseBlockView: View {
                 continue
             }
 
-            // Цитаты > ...
             if trimmed.hasPrefix("> ") {
                 let quoteText = String(trimmed.dropFirst(2))
                 processedLines.append("│ *\(quoteText)*")
