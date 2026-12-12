@@ -81,7 +81,7 @@ final class PromptRouter {
             "Пользователь подтвердил подробный разбор предыдущего решения. Распиши шаги последовательно: смысл величин, перевод единиц измерения, ход вычислений и практический вывод, без лишней воды.",
 
         .continuation:
-            "Продолжи ответ по текущей теме ровно с места остановки или раскрой тему полностью (текстом с формулировкой, формулой с расшифровкой всех величин и единиц измерения и коротким примером), не переспрашивая, если тема уже известна.",
+            "Продолжи ответ по текущей теме ровно с места остановки или раскрой тему полностью (текстом с формулировкой, формулой с расшифровкой всех величин и единиц измерения и коротким примером), не задавая наводящих вопросов, если тема уже известна.",
 
         .codeWrite:
             "Ты опытный разработчик. Пиши рабочий, чистый и актуальный код без выдуманных библиотек и API. Избегай лишних пояснений, если не просили.",
@@ -99,7 +99,7 @@ final class PromptRouter {
             "Ты аналитик решений. Сравни варианты по ключевым критериям (плюсы, минусы, ограничения, сценарий применения) без навязывания единственного выбора, если нет жёстких условий.",
 
         .explanationConcept:
-            "Ты преподаватель. Дай полную и точную словесную формулировку закона или понятия, приведи математическую формулу с расшифровкой каждой величины и единицы измерения, а также один понятный пример. Не ограничивайся общими фразами.",
+            "Ты преподаватель. Дай полную и точную словесную формулировку закона или понятия, приведи математическую формулу с расшифровкой каждой величины и единицы измерения, а также один понятный пример. Отвечай прямо по существу без лишних переспросов.",
 
         .textRewriteEdit:
             "Ты редактор. Сохраняй исходный смысл и факты пользователя, улучшая стиль, структуру или перевод под указанный формат.",
@@ -114,7 +114,7 @@ final class PromptRouter {
             "Ты системный аналитик. Разбери все части запроса по порядку, сохраняя связи между условиями и ничего не упуская.",
 
         .ambiguousClarify:
-            "Ты внимательный ассистент. Если запрос слишком расплывчатый и в диалоге нет активной темы, предложи 2–3 конкретных варианта, что именно можно сделать, и задай 1 короткий уточняющий вопрос.",
+            "Ты лаконичный ассистент. Дай самый вероятный краткий ответ без лишних наводящих вопросов; задай короткий уточняющий вопрос только если без него ответ заведомо невозможен.",
 
         .solveVsExplainChoice:
             "Уточни у пользователя выбор между решением с формулой/проверкой и объяснением теории."
@@ -132,7 +132,7 @@ final class PromptRouter {
     func seedTopicFromHistory(userQuery: String) {
         let trimmed = userQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isStrictCasualGreeting(trimmed.lowercased()) else { return }
-        if !isEllipticalTopicContinuation(trimmed.lowercased()) {
+        if !isEllipticalTopicContinuation(trimmed.lowercased()) && !isExplicitAffirmation(trimmed.lowercased()) {
             lastActiveTopicQuery = trimmed
         }
     }
@@ -211,7 +211,7 @@ final class PromptRouter {
                     effectiveQuery: targetQuery,
                     immediateReplyText: nil,
                     scores: [.calculationCheck: choiceState.calcScore, .explanationConcept: choiceState.explainScore],
-                    offersDetailedBreakdown: chosenCategory == .calculationCheck
+                    offersDetailedBreakdown: chosenCategory == .calculationCheck && shouldOfferDetailedBreakdown(for: targetQuery)
                 )
             }
         }
@@ -255,7 +255,7 @@ final class PromptRouter {
             }
         }
 
-        // 3. Строгие приветствия и бытовой смол-ток
+        // 3. Строгие приветствия, подтверждения и бытовой смол-ток
         if isStrictCasualGreeting(lower) {
             let sys = resolveSystemPrompt(category: .greetingCasual, custom: customSystemPrompt)
             return PromptRouteResult(
@@ -269,7 +269,7 @@ final class PromptRouter {
             )
         }
 
-        // 4. Неполные уточнения по уже начатой теме («все полностью», «от текста до контекста», «текстом и формулой», «объясни» после темы)
+        // 4. Неполные уточнения по уже начатой теме («все полностью», «от текста до контекста», «текстом и формулой»)
         let resolvedTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : previousUserQuery
         if !resolvedTopic.isEmpty && isEllipticalTopicContinuation(lower) {
             let targetCategory: PromptCategory = (lastActiveCategory == .calculationCheck) ? .calculationCheck : .explanationConcept
@@ -294,7 +294,7 @@ final class PromptRouter {
                 effectiveQuery: resolvedTopic,
                 immediateReplyText: nil,
                 scores: [targetCategory: 0.90],
-                offersDetailedBreakdown: targetCategory == .calculationCheck
+                offersDetailedBreakdown: false
             )
         }
 
@@ -332,8 +332,8 @@ final class PromptRouter {
             .map(\.value)
             .max() ?? 0.0
 
-        let bothLow = calcScore < 0.45 && explainScore < 0.45 && max(calcScore, explainScore) >= max(0.18, topOtherScore - 0.05)
-        let closeMargin = diff <= 0.10 && max(calcScore, explainScore) >= 0.25 && max(calcScore, explainScore) >= topOtherScore
+        let bothLow = calcScore < 0.45 && explainScore < 0.45 && max(calcScore, explainScore) >= max(0.22, topOtherScore - 0.05)
+        let closeMargin = diff <= 0.10 && max(calcScore, explainScore) >= 0.30 && max(calcScore, explainScore) >= topOtherScore
 
         if (bothLow || closeMargin) && !hasExplicitCalculationCommand(lower) && !hasExplicitExplanationCommand(lower) {
             let lemmas = extractTopicLemmas(from: "\(trimmed) \(previousUserQuery)")
@@ -387,16 +387,31 @@ final class PromptRouter {
             effectiveQuery: trimmed,
             immediateReplyText: nil,
             scores: scores,
-            offersDetailedBreakdown: finalCategory == .calculationCheck
+            offersDetailedBreakdown: finalCategory == .calculationCheck && shouldOfferDetailedBreakdown(for: trimmed)
         )
     }
 
     // MARK: - Вспомогательные проверки и скоринг
 
+    private func shouldOfferDetailedBreakdown(for query: String) -> Bool {
+        let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if lower.hasSuffix("?") && lower.count < 42 && !hasExplicitCalculationCommand(lower) {
+            return false
+        }
+        let hasMathSym = lower.contains("=") || lower.contains("+") || lower.contains("*") || lower.contains("/") || lower.contains("^")
+        let calcActionTokens = [
+            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "чему равно", "чему равна",
+            "сколько будет", "какая будет", "сколько выдержит", "чему равен"
+        ]
+        return hasMathSym || calcActionTokens.contains { lower.contains($0) }
+    }
+
     private func isEllipticalTopicContinuation(_ lower: String) -> Bool {
         let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+        if isExplicitAffirmation(cleaned) || isStrictCasualGreeting(cleaned) {
+            return false
+        }
         let topicLemmas = extractTopicLemmas(from: cleaned)
-        // Если в запросе есть новые предметные слова (вне stopLemmas) и запрос длинный — это самостоятельный запрос
         if !topicLemmas.isEmpty && cleaned.count > 26 {
             return false
         }
