@@ -692,7 +692,8 @@ final class AIChatModel: ObservableObject {
             )
             if allowRetryOnEmpty && self.emptyGenerationRetryCount < 1, let chatModel = self.chat?.model {
                 self.emptyGenerationRetryCount += 1
-                chatModel.rewindContext(toPos: self.nPastBeforeLastTurn)
+                chatModel.rewindContext(toPos: 0)
+                chatModel.nPast = 0
                 let retryQuery = self.activeTurnUserQuery
                 let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && currentRoute?.category != .greetingCasual
                 if !retryQuery.isEmpty {
@@ -1147,6 +1148,15 @@ final class AIChatModel: ObservableObject {
         guard let chatObj = self.chat, let chatModel = chatObj.model else {
             self.finish_load(append_err_msg: true, msg_text: "Model context is unavailable.")
             return
+        }
+
+        let prevCategory = self.activeRouteResult?.category
+        if chatModel.nPast > 0 && prevCategory == .calculationCheck
+            && (preliminaryRoute.category == .detailedBreakdownYes || preliminaryRoute.category == .explanationConcept) {
+            chatModel.rewindContext(toPos: 0)
+            chatModel.nPast = 0
+            self.lastUserQueryNormalized = ""
+            self.nPastBeforeLastTurn = 0
         }
 
         let normalizedCurrentQuery = preliminaryRoute.effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
