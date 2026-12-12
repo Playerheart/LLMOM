@@ -156,14 +156,12 @@ final class AIChatModel: ObservableObject {
             return .casualGreetingOrChat
         }
 
-        // Короткие бытовые фразы без вопросов/кода/документов
         let wordCount = lower.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).count
         let hasQuestionOrTechnicalMarker = lower.contains("?") || lower.contains("```") || lower.contains("формул") || lower.contains("код") || lower.contains("договор") || lower.contains("пункт") || lower.contains("почему") || lower.contains("как ") || lower.contains("что ")
         if wordCount <= 3 && !hasQuestionOrTechnicalMarker && lower.count <= 28 {
             return .casualGreetingOrChat
         }
 
-        // Сложные многосоставные обращения: несколько предложений/вопросов, условия, перечисления
         let questionMarks = trimmed.filter { $0 == "?" }.count
         let newlineCount = trimmed.filter { $0 == "\n" }.count
         let complexConjunctions = [
@@ -272,7 +270,6 @@ final class AIChatModel: ObservableObject {
             "mmodal": self.is_mmodal ? "1" : "0"
         ]
 
-        // Сохраняем активную модель в памяти, если загружена та же модель и генерация остановлена
         let keepLoadedModel = (!self.predicting && self.activeGenerationID == nil && self.chat?.model != nil && self.chat?.model?.context != nil && self.model_name == modelName)
         let existingChat = keepLoadedModel ? self.chat : nil
 
@@ -1126,7 +1123,6 @@ final class AIChatModel: ObservableObject {
         let trimmedInput = in_text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty || attachment != nil else { return }
 
-        // Если предыдущая генерация ещё не завершила остановку — сначала гасим её
         if self.predicting || self.activeGenerationID != nil {
             self.stop_predict()
             try? await Task.sleep(nanoseconds: 50_000_000)
@@ -1219,7 +1215,7 @@ final class AIChatModel: ObservableObject {
         let activeDocs = effectiveUseRag ? self.ragDocuments.filter { $0.isSelected } : []
         let activeDocNames = activeDocs.map { $0.fileName }
 
-        let semanticResolution: SemanticResolution? = (intent == .casualGreetingOrChat)
+        let semanticResolution: SemanticResolutionResult? = (intent == .casualGreetingOrChat)
             ? nil
             : self.semanticMap.resolveQuery(in_text, activeDocumentNames: activeDocNames)
         let semanticHint: String? = (intent == .casualGreetingOrChat)
