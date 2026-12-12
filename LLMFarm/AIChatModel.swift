@@ -160,8 +160,6 @@ final class AIChatModel: ObservableObject {
         return ""
     }
 
-    /// Создаёт новый чат на базе текущих параметров/модели (сохраняя загруженную модель в памяти при совпадении модели)
-    /// и возвращает словарь чата для перехода в него.
     public func createNewChatSession(
         titlePrefix: String = "RAG",
         icon: String = "doc.text.magnifyingglass"
@@ -339,7 +337,8 @@ final class AIChatModel: ObservableObject {
                 previousAssistantAnswer: lastAssistantMessageText(),
                 supplementalContext: "",
                 customSystemPrompt: customPrompt,
-                useRag: useRag
+                useRag: useRag,
+                consumePendingStates: false
             )
             system_prompt = route.systemPrompt + "\n"
         }
@@ -392,6 +391,9 @@ final class AIChatModel: ObservableObject {
             replaceMessagesSafe(load_chat_history(chatFile + ".json") ?? [])
         } else {
             replaceMessagesSafe([])
+        }
+        for msg in self.messages where msg.sender == .user {
+            self.promptRouter.seedTopicFromHistory(userQuery: msg.text)
         }
         ChatMemoryManager.shared.syncFromMessagesIfNeeded(chatName: self.chat_name, messages: self.messages)
         self.rebuildSemanticMapFromHistory()
@@ -502,7 +504,11 @@ final class AIChatModel: ObservableObject {
         }
 
         self.chat = nil
-        self.invalidatePrefixCache()
+        // Сохраняем состояние роутера при первичной загрузке модели
+        self.cachedPrefix = nil
+        self.lastTurnSnippetSignatures.removeAll()
+        self.turnsSinceLastHeavyContext = 0
+        self.previousTurnTopicLemmas.removeAll()
         self.model_name = model
 
         guard let m_url = get_path_by_short_name(self.model_name) else {
@@ -1065,8 +1071,6 @@ final class AIChatModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        self.activeTurnUserQuery = in_text
-
         if append_user_message {
             let userMsg = Message(
                 sender: .user,
@@ -1084,16 +1088,19 @@ final class AIChatModel: ObservableObject {
 
         let prevUser = lastUserMessageBeforeCurrent()
         let prevAssistant = lastAssistantMessageText()
+        let modelIsReady = (self.chat != nil)
         let preliminaryRoute = promptRouter.route(
             query: in_text,
             previousUserQuery: prevUser,
             previousAssistantAnswer: prevAssistant,
             supplementalContext: "",
             customSystemPrompt: system_prompt,
-            useRag: useRag
+            useRag: useRag,
+            consumePendingStates: modelIsReady
         )
 
-        // Если роутер предлагает выбрать между «Решить» и «Объяснить» — выводим выбор сразу без загрузки/прогона модели
+        self.activeTurnUserQuery = preliminaryRoute.effectiveQuery
+
         if let immediateChoiceReply = preliminaryRoute.immediateReplyText {
             self.activeRouteResult = preliminaryRoute
             let choiceMsg = Message(sender: .system, state: .predicted(totalSecond: 0), text: immediateChoiceReply, tok_sec: 0)
@@ -1142,14 +1149,14 @@ final class AIChatModel: ObservableObject {
             return
         }
 
-        let normalizedCurrentQuery = in_text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedCurrentQuery = preliminaryRoute.effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !normalizedCurrentQuery.isEmpty && normalizedCurrentQuery == self.lastUserQueryNormalized && self.nPastBeforeLastTurn < chatModel.nPast {
             chatModel.rewindContext(toPos: self.nPastBeforeLastTurn)
         }
         self.lastUserQueryNormalized = normalizedCurrentQuery
         self.nPastBeforeLastTurn = chatModel.nPast
 
-        self.updateTopicShiftAndResetCacheIfNeeded(for: in_text)
+        self.updateTopicShiftAndResetCacheIfNeeded(for: preliminaryRoute.effectiveQuery)
 
         let generationID = UUID()
         self.activeGenerationID = generationID
@@ -1174,9 +1181,10 @@ final class AIChatModel: ObservableObject {
         let activeDocs = effectiveUseRag ? self.ragDocuments.filter { $0.isSelected } : []
         let activeDocNames = activeDocs.map { $0.fileName }
 
-        let shouldUseSemanticMap = (preliminaryRoute.category != .greetingCasual && preliminaryRoute.category != .detailedBreakdownYes)
+        let skipSemanticMapCategories: Set<PromptCategory> = [.greetingCasual, .detailedBreakdownYes, .calculationCheck, .explanationConcept]
+        let shouldUseSemanticMap = effectiveUseRag || !skipSemanticMapCategories.contains(preliminaryRoute.category)
         let semanticResolution: SemanticResolutionResult? = shouldUseSemanticMap
-            ? self.semanticMap.resolveQuery(in_text, activeDocumentNames: activeDocNames)
+            ? self.semanticMap.resolveQuery(preliminaryRoute.effectiveQuery, activeDocumentNames: activeDocNames)
             : nil
         let semanticHint: String? = semanticResolution.flatMap { self.semanticMap.formatContextHint(for: $0) }
         var preferredPageHint: String? = nil
@@ -1184,13 +1192,13 @@ final class AIChatModel: ObservableObject {
             preferredPageHint = branch?.pageHint
         }
 
-        let requiresImmediateWeb = effectiveUseWebSearch && self.queryRequiresImmediateFreshness(in_text)
-        let enableAgenticProbe = effectiveUseWebSearch && !requiresImmediateWeb && self.shouldOfferAgenticWebSearch(for: in_text)
+        let requiresImmediateWeb = effectiveUseWebSearch && self.queryRequiresImmediateFreshness(preliminaryRoute.effectiveQuery)
+        let enableAgenticProbe = effectiveUseWebSearch && !requiresImmediateWeb && self.shouldOfferAgenticWebSearch(for: preliminaryRoute.effectiveQuery)
 
         let passportBudget = activeDocs.isEmpty ? 0 : min(700, dynamicBudgetChars / 5)
         let remainingForTurnContext = max(320, dynamicBudgetChars - passportBudget)
         let dynamicCtx = await self.prepareDynamicContext(
-            query: in_text,
+            query: preliminaryRoute.effectiveQuery,
             isCasual: preliminaryRoute.category == .greetingCasual,
             isBreakdownYes: preliminaryRoute.category == .detailedBreakdownYes,
             useRag: effectiveUseRag,
@@ -1202,18 +1210,16 @@ final class AIChatModel: ObservableObject {
             maxChars: remainingForTurnContext
         )
 
-        let routedResult = promptRouter.route(
-            query: in_text,
-            previousUserQuery: prevUser,
-            previousAssistantAnswer: prevAssistant,
-            supplementalContext: dynamicCtx.supplementalContext,
-            customSystemPrompt: system_prompt,
-            useRag: effectiveUseRag
-        )
-        self.activeRouteResult = routedResult
+        let finalUserPrompt: String
+        if !dynamicCtx.supplementalContext.isEmpty && !preliminaryRoute.userPrompt.contains(dynamicCtx.supplementalContext) {
+            finalUserPrompt = "\(dynamicCtx.supplementalContext)\n\n\(preliminaryRoute.userPrompt)"
+        } else {
+            finalUserPrompt = preliminaryRoute.userPrompt
+        }
+        self.activeRouteResult = preliminaryRoute
 
         let prefixBundle = self.resolveCachedPrefix(
-            rawSystemPrompt: routedResult.systemPrompt,
+            rawSystemPrompt: preliminaryRoute.systemPrompt,
             includeWebSearchInstruction: enableAgenticProbe && chatModel.nPast == 0,
             maxSystemChars: max(680, dynamicBudgetChars / 3),
             activeDocs: activeDocs,
@@ -1226,7 +1232,7 @@ final class AIChatModel: ObservableObject {
         self.pendingAgenticSearchQuery = nil
 
         let finalSystemPrompt = prefixBundle.systemPrompt
-        let groundedPrompt = routedResult.userPrompt
+        let groundedPrompt = finalUserPrompt
 
         var sourcesFooter = ""
         if !dynamicCtx.webSnippets.isEmpty {
@@ -1323,7 +1329,7 @@ final class AIChatModel: ObservableObject {
                             await self.continueWithAgenticWebSearch(
                                 generationID: generationID,
                                 assistantMsg: assistantMsg,
-                                originalUserQuery: in_text,
+                                originalUserQuery: preliminaryRoute.effectiveQuery,
                                 searchQuery: requestedSearchQuery,
                                 existingRagContext: dynamicCtx.supplementalContext,
                                 systemPrompt: finalSystemPrompt,
