@@ -433,6 +433,11 @@ public final class SemanticContextMapManager {
     }
 
     private func extractOrderedNouns(from text: String) -> [String] {
+        let genericStopNouns: Set<String> = [
+            "процесс", "процес", "вопрос", "тема", "вещь", "дело", "случай",
+            "момент", "этап", "часть", "вид", "тип", "способ", "метод",
+            "пример", "ответ", "слово", "год", "время", "день", "раз"
+        ]
         var result: [String] = []
         let lowerText = text.lowercased()
         let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
@@ -443,7 +448,9 @@ public final class SemanticContextMapManager {
             if tag == .noun {
                 let (lemmaTag, _) = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
                 let val = (lemmaTag?.rawValue ?? String(lowerText[range])).lowercased()
-                if val.count >= 3 && !result.contains(val) { result.append(val) }
+                if val.count >= 3 && !genericStopNouns.contains(val) && !result.contains(val) {
+                    result.append(val)
+                }
             }
             return true
         }
