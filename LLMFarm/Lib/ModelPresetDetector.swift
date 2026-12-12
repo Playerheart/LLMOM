@@ -48,21 +48,6 @@ enum ModelPresetDetector {
         }
     }
 
-    static func isShortGreetingOrCasualPrompt(_ text: String) -> Bool {
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet.punctuationCharacters)
-        guard !cleaned.isEmpty else { return false }
-        let casualSet: Set<String> = [
-            "привет", "приветик", "здравствуй", "здравствуйте", "добрый день",
-            "доброе утро", "добрый вечер", "хай", "hi", "hello", "hey",
-            "ку", "салют", "как дела", "как ты", "спасибо", "ок", "okay"
-        ]
-        if casualSet.contains(cleaned) { return true }
-        let words = cleaned.split(separator: " ")
-        return words.count <= 2 && cleaned.count <= 18
-    }
-
     static func hasMTPSupport(fileName: String, filePath: String? = nil) -> Bool {
         let lower = fileName.lowercased()
         if lower.contains("-mtp") || lower.contains("_mtp") || lower.contains(".mtp") {
