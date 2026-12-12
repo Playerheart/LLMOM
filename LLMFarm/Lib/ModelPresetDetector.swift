@@ -35,9 +35,6 @@ struct DetectedModelPreset {
 
 enum ModelPresetDetector {
 
-    /// Определяет длину контекста строго по физической RAM устройства:
-    /// 12 ГБ и выше (с учётом погрешности отчёта ядра > 10.5 ГБ) -> 8192,
-    /// 8 ГБ и ниже -> 4096.
     static func deviceContextLength() -> Int32 {
         let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
         return physicalGB >= 10.5 ? 8192 : 4096
@@ -51,7 +48,21 @@ enum ModelPresetDetector {
         }
     }
 
-    /// Проверяет поддержку MTP / Speculative Decoding по имени файла и начальному заголовку GGUF.
+    static func isShortGreetingOrCasualPrompt(_ text: String) -> Bool {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        guard !cleaned.isEmpty else { return false }
+        let casualSet: Set<String> = [
+            "привет", "приветик", "здравствуй", "здравствуйте", "добрый день",
+            "доброе утро", "добрый вечер", "хай", "hi", "hello", "hey",
+            "ку", "салют", "как дела", "как ты", "спасибо", "ок", "okay"
+        ]
+        if casualSet.contains(cleaned) { return true }
+        let words = cleaned.split(separator: " ")
+        return words.count <= 2 && cleaned.count <= 18
+    }
+
     static func hasMTPSupport(fileName: String, filePath: String? = nil) -> Bool {
         let lower = fileName.lowercased()
         if lower.contains("-mtp") || lower.contains("_mtp") || lower.contains(".mtp") {
@@ -71,13 +82,11 @@ enum ModelPresetDetector {
         return false
     }
 
-    /// Определяет, является ли модель STEM / DeepThought reasoning-моделью.
     static func isSTEMReasoningModel(fileName: String) -> Bool {
         let lower = fileName.lowercased()
         return lower.contains("deepthought") || lower.contains("-stem") || lower.contains("_stem") || lower.contains("stem-")
     }
 
-    /// Автоматически определяет оптимальные параметры для выбранного файла модели.
     static func detect(
         from fileName: String,
         filePath: String? = nil,
@@ -90,7 +99,7 @@ enum ModelPresetDetector {
         let isSTEM = isSTEMReasoningModel(fileName: fileName)
 
         if isSTEM {
-            let resolvedThinking = enableThinking ?? true
+            let resolvedThinking = enableThinking ?? false
             return DetectedModelPreset(
                 familyName: isMTP ? "STEM (draft-mtp)" : "STEM Reasoning",
                 templateName: "ChatML",
@@ -101,17 +110,17 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.60,
+                temp: 0.35,
                 topK: 20,
-                topP: 0.95,
-                minP: 0.00,
-                repeatPenalty: 1.08,
+                topP: 0.90,
+                minP: 0.02,
+                repeatPenalty: 1.12,
                 repeatLastN: 128,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: true,
-                autoEnableThinking: true,
+                autoEnableThinking: false,
                 supportsDraftMTP: isMTP,
                 draftNMax: isMTP ? 4 : 0,
                 draftPMin: 0.75,
@@ -120,7 +129,7 @@ enum ModelPresetDetector {
         }
 
         if lower.contains("qwen3") || lower.contains("qwen-3") {
-            let resolvedThinking = enableThinking ?? isMTP
+            let resolvedThinking = enableThinking ?? false
             return DetectedModelPreset(
                 familyName: isVL ? "Qwen 3.5 VL" : (isMTP ? "Qwen 3.5 (MTP)" : "Qwen 3.5"),
                 templateName: "ChatML",
@@ -131,17 +140,17 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.60,
+                temp: 0.35,
                 topK: 25,
-                topP: 0.92,
-                minP: isMTP ? 0.00 : 0.04,
-                repeatPenalty: 1.10,
+                topP: 0.90,
+                minP: isMTP ? 0.02 : 0.04,
+                repeatPenalty: 1.12,
                 repeatLastN: 128,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: true,
-                autoEnableThinking: isMTP,
+                autoEnableThinking: false,
                 supportsDraftMTP: isMTP,
                 draftNMax: isMTP ? 4 : 0,
                 draftPMin: 0.75,
@@ -160,7 +169,7 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.65,
+                temp: 0.55,
                 topK: 40,
                 topP: 0.9,
                 minP: 0.05,
@@ -179,7 +188,7 @@ enum ModelPresetDetector {
         }
 
         if lower.contains("deepseek") {
-            let resolvedThinking = enableThinking ?? true
+            let resolvedThinking = enableThinking ?? false
             return DetectedModelPreset(
                 familyName: "DeepSeek R1",
                 templateName: "ChatML",
@@ -192,17 +201,17 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.60,
+                temp: 0.45,
                 topK: 30,
-                topP: 0.92,
-                minP: 0.00,
-                repeatPenalty: 1.10,
+                topP: 0.90,
+                minP: 0.02,
+                repeatPenalty: 1.12,
                 repeatLastN: 128,
                 mirostat: 0,
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: true,
-                autoEnableThinking: true,
+                autoEnableThinking: false,
                 supportsDraftMTP: isMTP,
                 draftNMax: isMTP ? 4 : 0,
                 draftPMin: 0.75,
@@ -221,7 +230,7 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.65,
+                temp: 0.60,
                 topK: 40,
                 topP: 0.9,
                 minP: 0.05,
@@ -252,7 +261,7 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.65,
+                temp: 0.60,
                 topK: 40,
                 topP: 0.9,
                 minP: 0.05,
@@ -281,7 +290,7 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.60,
+                temp: 0.55,
                 topK: 40,
                 topP: 0.9,
                 minP: 0.05,
@@ -310,7 +319,7 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.60,
+                temp: 0.55,
                 topK: 40,
                 topP: 0.9,
                 minP: 0.05,
@@ -342,7 +351,7 @@ enum ModelPresetDetector {
                 addEosToken: false,
                 parseSpecialTokens: true,
                 autoChatTemplate: false,
-                temp: 0.65,
+                temp: 0.60,
                 topK: 40,
                 topP: 0.9,
                 minP: 0.05,
@@ -370,7 +379,7 @@ enum ModelPresetDetector {
             addEosToken: false,
             parseSpecialTokens: true,
             autoChatTemplate: true,
-            temp: 0.65,
+            temp: 0.60,
             topK: 40,
             topP: 0.9,
             minP: 0.05,
