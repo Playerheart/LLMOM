@@ -1,6 +1,6 @@
 //
-// AIChatModel.swift
-// LLMFarm
+//  AIChatModel.swift
+//  LLMFarm
 //
 
 import Foundation
@@ -22,6 +22,13 @@ final class AIChatModel: ObservableObject {
         case ragSearch
         case webSearch
         case completed
+    }
+
+    private enum TurnIntent {
+        case casualGreetingOrChat
+        case continuation
+        case complexMultiPart
+        case standard
     }
 
     private struct CachedPrefixPayload {
@@ -46,6 +53,7 @@ final class AIChatModel: ObservableObject {
     private var title_backup = ""
     private var messages_lock = NSLock()
     private var activeGenerationID: UUID? = nil
+    private var abortRequestedForCurrentGeneration: Bool = false
 
     // Семантическая карта диалога и документов
     private let semanticMap = SemanticContextMapManager()
@@ -97,6 +105,9 @@ final class AIChatModel: ObservableObject {
     private static let defaultAssistantSystemPrompt =
         "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, оформляя ответ в аккуратный Markdown (заголовки, списки, таблицы при необходимости). Строго опирайся на проверенные факты и приведённые документы."
 
+    private static let casualChatSystemPrompt =
+        "Ты дружелюбный и живой собеседник. На приветствия и бытовые реплики отвечай естественно, тепло и коротко (1–3 предложения), без лекций, справочных статей, заголовков и списков, если тебя о них не просили."
+
     private static let agenticWebSearchSystemInstruction =
         "\n[ПРАВИЛО ВЕБ-ПОИСКА: Если для точного ответа тебе не хватает актуальных событий, свежих курсов/цен или точных дат — не выдумывай, а выведи в самом начале строго одну команду: [SEARCH: точный запрос]. Если твоих знаний достаточно — отвечай сразу по существу без команды.]"
 
@@ -118,6 +129,101 @@ final class AIChatModel: ObservableObject {
         lastTurnSnippetSignatures.removeAll()
         turnsSinceLastHeavyContext = 0
         previousTurnTopicLemmas.removeAll()
+    }
+
+    // MARK: - Классификация бытовых, продолжений и сложных обращений
+
+    private func classifyTurnIntent(_ query: String) -> TurnIntent {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        let continuationExactOrPrefix = [
+            "продолжай", "продолжи", "дальше", "далее", "не останавливайся",
+            "раскрой подробнее", "подробнее", "continue", "go on", "more"
+        ]
+        if continuationExactOrPrefix.contains(where: { lower == $0 || lower.hasPrefix($0 + " ") || lower.hasPrefix($0 + ",") || lower.hasPrefix($0 + ".") || lower.hasPrefix($0 + "!") }) {
+            return .continuation
+        }
+
+        let greetingsAndCasual = [
+            "привет", "приветик", "здравствуй", "здравствуйте", "доброе утро", "добрый день",
+            "добрый вечер", "доброй ночи", "хай", "hi", "hello", "hey", "yo",
+            "как дела", "как ты", "как сам", "что нового", "как настроение", "чем занят",
+            "спасибо", "спс", "благодарю", "понял", "понятно", "ясно", "ок", "окей", "okay", "ладно", "хорошо", "супер", "круто", "пока", "до связи"
+        ]
+        let normalizedCasual = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+        if greetingsAndCasual.contains(normalizedCasual) {
+            return .casualGreetingOrChat
+        }
+
+        // Короткие бытовые фразы без вопросов/кода/документов
+        let wordCount = lower.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).count
+        let hasQuestionOrTechnicalMarker = lower.contains("?") || lower.contains("```") || lower.contains("формул") || lower.contains("код") || lower.contains("договор") || lower.contains("пункт") || lower.contains("почему") || lower.contains("как ") || lower.contains("что ")
+        if wordCount <= 3 && !hasQuestionOrTechnicalMarker && lower.count <= 28 {
+            return .casualGreetingOrChat
+        }
+
+        // Сложные многосоставные обращения: несколько предложений/вопросов, условия, перечисления
+        let questionMarks = trimmed.filter { $0 == "?" }.count
+        let newlineCount = trimmed.filter { $0 == "\n" }.count
+        let complexConjunctions = [
+            " с учетом ", " с учётом ", " при условии ", " если ", " но при этом ",
+            " а также ", " во-первых", " во вторых", " раздели ", " сравни ", " пошагово",
+            " с одной стороны", " с другой стороны", " сперва ", " сначала ", " затем "
+        ]
+        let hasComplexStructure = questionMarks >= 2
+            || newlineCount >= 2
+            || trimmed.count >= 220
+            || complexConjunctions.contains(where: { lower.contains($0) })
+
+        if hasComplexStructure {
+            return .complexMultiPart
+        }
+
+        return .standard
+    }
+
+    private func lastAssistantMessageText() -> String {
+        messages_lock.lock()
+        defer { messages_lock.unlock() }
+        for msg in messages.reversed() {
+            if msg.sender == .system {
+                let clean = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    return clean
+                }
+            }
+        }
+        return ""
+    }
+
+    private func prepareUserQueryForModel(rawQuery: String, intent: TurnIntent) -> String {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch intent {
+        case .casualGreetingOrChat:
+            return trimmed
+
+        case .continuation:
+            let prev = lastAssistantMessageText()
+            if !prev.isEmpty {
+                let tail = String(prev.suffix(360)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return """
+                Продолжи свой предыдущий ответ ровно с места остановки, без повтора уже сказанного и без обрыва на полуслове.
+                Опора на концовку прошлого ответа: «\(tail)»
+                Запрос: \(trimmed)
+                """
+            }
+            return "Продолжи развёрнутый и связный ответ по теме диалога, не повторяя предыдущие тезисы."
+
+        case .complexMultiPart:
+            return """
+            Ответь внимательно на все части запроса по порядку, ничего не упуская и сохраняя логику связей между условиями:
+            \(trimmed)
+            """
+
+        case .standard:
+            return trimmed
+        }
     }
 
     /// Создаёт новый чат на базе текущих параметров/модели (сохраняя загруженную модель в памяти при совпадении модели)
@@ -166,8 +272,8 @@ final class AIChatModel: ObservableObject {
             "mmodal": self.is_mmodal ? "1" : "0"
         ]
 
-        // Сохраняем активную модель в памяти, если загружена та же модель
-        let keepLoadedModel = (self.chat?.model != nil && self.chat?.model?.context != nil && self.model_name == modelName)
+        // Сохраняем активную модель в памяти, если загружена та же модель и генерация остановлена
+        let keepLoadedModel = (!self.predicting && self.activeGenerationID == nil && self.chat?.model != nil && self.chat?.model?.context != nil && self.model_name == modelName)
         let existingChat = keepLoadedModel ? self.chat : nil
 
         self.chat_name = newChatFileName
@@ -177,6 +283,9 @@ final class AIChatModel: ObservableObject {
         self.semanticMap.reset()
         self.state_dump_path = get_state_path_by_chat_name(newChatFileName) ?? ""
         self.ragIndexLoaded = false
+        self.emptyGenerationRetryCount = 0
+        self.lastUserQueryNormalized = ""
+        self.nPastBeforeLastTurn = 0
 
         if let existingChat, let existingModel = existingChat.model {
             existingChat.chatName = newChatFileName
@@ -260,6 +369,9 @@ final class AIChatModel: ObservableObject {
     }
 
     private func eval_callback(_ t: Int) -> Bool {
+        if self.abortRequestedForCurrentGeneration || self.chat?.flagExit == true {
+            return true
+        }
         if t == 0 {
             DispatchQueue.main.async {
                 self.cur_eval_token_num += 1
@@ -285,10 +397,15 @@ final class AIChatModel: ObservableObject {
         self.finish_load()
         var system_prompt: String? = nil
         if chatModel.nPast == 0 {
-            let effectiveSystemPrompt = chatModel.contextParams.system_prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? Self.defaultAssistantSystemPrompt
-                : chatModel.contextParams.system_prompt
-            system_prompt = effectiveSystemPrompt + "\n"
+            let intent = classifyTurnIntent(in_text)
+            if intent == .casualGreetingOrChat {
+                system_prompt = Self.casualChatSystemPrompt + "\n"
+            } else {
+                let effectiveSystemPrompt = chatModel.contextParams.system_prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? Self.defaultAssistantSystemPrompt
+                    : chatModel.contextParams.system_prompt
+                system_prompt = effectiveSystemPrompt + "\n"
+            }
         }
         chatModel.parse_skip_tokens()
         Task {
@@ -330,6 +447,9 @@ final class AIChatModel: ObservableObject {
         self.chat_name = nextChatName
         self.Title = chat_selection["title"] ?? ""
         self.is_mmodal = chat_selection["mmodal"] == "1"
+        self.emptyGenerationRetryCount = 0
+        self.lastUserQueryNormalized = ""
+        self.nPastBeforeLastTurn = 0
         if let chatFile = chat_selection["chat"] {
             replaceMessagesSafe(load_chat_history(chatFile + ".json") ?? [])
         } else {
@@ -560,10 +680,13 @@ final class AIChatModel: ObservableObject {
         completionText: String = "",
         sourcesFooter: String = "",
         reason: String = "Completed",
-        isError: Bool = false
+        isError: Bool = false,
+        allowRetryOnEmpty: Bool = true
     ) {
         guard self.activeGenerationID == generationID else { return }
         self.activeGenerationID = nil
+        let wasUserAborted = self.abortRequestedForCurrentGeneration
+        self.abortRequestedForCurrentGeneration = false
 
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
         self.total_sec = max(elapsed, 0.001)
@@ -582,7 +705,7 @@ final class AIChatModel: ObservableObject {
                 : streamedBase
             var cleanedText = self.sanitizeAssistantResponse(rawBase)
 
-            if cleanedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && generatedCount == 0 && !isError {
+            if cleanedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && generatedCount == 0 && !isError && !wasUserAborted {
                 isEmptyOutput = true
                 messages.removeLast()
             } else {
@@ -615,17 +738,18 @@ final class AIChatModel: ObservableObject {
                 reason: finalReason,
                 durationSec: self.total_sec
             )
-            if self.emptyGenerationRetryCount < 1, let chatModel = self.chat?.model {
+            if allowRetryOnEmpty && self.emptyGenerationRetryCount < 1, let chatModel = self.chat?.model {
                 self.emptyGenerationRetryCount += 1
                 chatModel.rewindContext(toPos: self.nPastBeforeLastTurn)
                 let retryQuery = self.activeTurnUserQuery
+                let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && classifyTurnIntent(retryQuery) != .casualGreetingOrChat
                 if !retryQuery.isEmpty {
                     Task {
                         await self.Send(
                             message: retryQuery,
                             append_user_message: false,
                             system_prompt: nil,
-                            useRag: !self.ragDocuments.filter({ $0.isSelected }).isEmpty,
+                            useRag: shouldUseRagRetry,
                             useWebSearch: false
                         )
                     }
@@ -649,7 +773,7 @@ final class AIChatModel: ObservableObject {
         }
 
         InferenceDiagnosticsManager.shared.finishSession(
-            reason: reason,
+            reason: wasUserAborted ? "Stopped (user)" : reason,
             durationSec: self.total_sec
         )
         self.save_chat_history_and_state()
@@ -661,12 +785,16 @@ final class AIChatModel: ObservableObject {
     }
 
     public func stop_predict(is_error: Bool = false) {
+        self.abortRequestedForCurrentGeneration = true
         self.chat?.flagExit = true
+        VoiceAssistantManager.shared.stopSpeaking()
+
         if let genID = self.activeGenerationID {
             self.finalizeGeneration(
                 generationID: genID,
                 reason: is_error ? "Error / Aborted" : "Stopped (stop_word or user)",
-                isError: is_error
+                isError: is_error,
+                allowRetryOnEmpty: false
             )
             return
         }
@@ -747,7 +875,7 @@ final class AIChatModel: ObservableObject {
     }
 
     public func process_predicted_str(_ str: String, _ time: Double, _ message: inout Message, generationID: UUID) -> Bool {
-        guard self.activeGenerationID == generationID else {
+        guard self.activeGenerationID == generationID, !self.abortRequestedForCurrentGeneration else {
             return false
         }
 
@@ -998,6 +1126,16 @@ final class AIChatModel: ObservableObject {
         let trimmedInput = in_text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty || attachment != nil else { return }
 
+        // Если предыдущая генерация ещё не завершила остановку — сначала гасим её
+        if self.predicting || self.activeGenerationID != nil {
+            self.stop_predict()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let intent = self.classifyTurnIntent(in_text)
+        let effectiveUseRag = (intent == .casualGreetingOrChat) ? false : useRag
+        let effectiveUseWebSearch = (intent == .casualGreetingOrChat) ? false : useWebSearch
+
         self.activeTurnUserQuery = in_text
 
         if append_user_message {
@@ -1038,8 +1176,8 @@ final class AIChatModel: ObservableObject {
                 in_text: in_text,
                 attachment: attachment,
                 attachment_type: attachment_type,
-                useRag: useRag,
-                useWebSearch: useWebSearch
+                useRag: effectiveUseRag,
+                useWebSearch: effectiveUseWebSearch
             )
             return
         }
@@ -1060,6 +1198,7 @@ final class AIChatModel: ObservableObject {
 
         let generationID = UUID()
         self.activeGenerationID = generationID
+        self.abortRequestedForCurrentGeneration = false
         chatObj.flagExit = false
         self.predicting = true
         self.numberOfTokens = 0
@@ -1077,22 +1216,33 @@ final class AIChatModel: ObservableObject {
             reserveForReplyTokens: 512
         )
 
-        let activeDocs = useRag ? self.ragDocuments.filter { $0.isSelected } : []
+        let activeDocs = effectiveUseRag ? self.ragDocuments.filter { $0.isSelected } : []
         let activeDocNames = activeDocs.map { $0.fileName }
 
-        let semanticResolution = self.semanticMap.resolveQuery(in_text, activeDocumentNames: activeDocNames)
-        let semanticHint = self.semanticMap.formatContextHint(for: semanticResolution)
+        let semanticResolution: SemanticResolution? = (intent == .casualGreetingOrChat)
+            ? nil
+            : self.semanticMap.resolveQuery(in_text, activeDocumentNames: activeDocNames)
+        let semanticHint: String? = (intent == .casualGreetingOrChat)
+            ? nil
+            : semanticResolution.flatMap { self.semanticMap.formatContextHint(for: $0) }
         var preferredPageHint: String? = nil
-        if case .resolved(_, let branch, _) = semanticResolution {
+        if let res = semanticResolution, case .resolved(_, let branch, _) = res {
             preferredPageHint = branch?.pageHint
         }
 
-        let requiresImmediateWeb = useWebSearch && self.queryRequiresImmediateFreshness(in_text)
-        let enableAgenticProbe = useWebSearch && !requiresImmediateWeb && self.shouldOfferAgenticWebSearch(for: in_text)
+        let requiresImmediateWeb = effectiveUseWebSearch && self.queryRequiresImmediateFreshness(in_text)
+        let enableAgenticProbe = effectiveUseWebSearch && !requiresImmediateWeb && self.shouldOfferAgenticWebSearch(for: in_text)
+
+        let effectiveRawSystemPrompt: String?
+        if intent == .casualGreetingOrChat {
+            effectiveRawSystemPrompt = Self.casualChatSystemPrompt
+        } else {
+            effectiveRawSystemPrompt = system_prompt
+        }
 
         let passportBudget = activeDocs.isEmpty ? 0 : min(700, dynamicBudgetChars / 5)
         let prefixBundle = self.resolveCachedPrefix(
-            rawSystemPrompt: system_prompt,
+            rawSystemPrompt: effectiveRawSystemPrompt,
             includeWebSearchInstruction: enableAgenticProbe && chatModel.nPast == 0,
             maxSystemChars: max(520, dynamicBudgetChars / 4),
             activeDocs: activeDocs,
@@ -1102,7 +1252,8 @@ final class AIChatModel: ObservableObject {
         let remainingForTurnContext = max(320, dynamicBudgetChars - prefixBundle.passportBlock.count)
         let dynamicCtx = await self.prepareDynamicContext(
             query: in_text,
-            useRag: useRag,
+            intent: intent,
+            useRag: effectiveUseRag,
             useWebSearch: requiresImmediateWeb,
             isColdStart: chatModel.nPast == 0,
             prefixPassportBlock: prefixBundle.passportBlock,
@@ -1117,8 +1268,9 @@ final class AIChatModel: ObservableObject {
         self.pendingAgenticSearchQuery = nil
 
         let finalSystemPrompt = prefixBundle.systemPrompt
+        let preparedUserPrompt = self.prepareUserQueryForModel(rawQuery: in_text, intent: intent)
         let groundedPrompt = self.buildGroundedPrompt(
-            userQuery: in_text,
+            userQuery: preparedUserPrompt,
             supplementalContext: dynamicCtx.supplementalContext
         )
 
@@ -1153,7 +1305,8 @@ final class AIChatModel: ObservableObject {
 
         chatObj.conversation(
             groundedPrompt,
-            { str, time in
+            { [weak self] str, time in
+                guard let self = self else { return }
                 let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
                 streamLock.lock()
                 bufferedRawText += str
@@ -1164,6 +1317,9 @@ final class AIChatModel: ObservableObject {
                 }
 
                 DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID, !self.abortRequestedForCurrentGeneration else {
+                        return
+                    }
                     if shouldBreakLoop {
                         self.stop_predict()
                         return
@@ -1179,7 +1335,8 @@ final class AIChatModel: ObservableObject {
                 }
             },
             nil,
-            { finalStr in
+            { [weak self] finalStr in
+                guard let self = self else { return }
                 streamLock.lock()
                 completionFinalString = finalStr
                 let fallbackAccumulated = bufferedRawText
@@ -1190,6 +1347,20 @@ final class AIChatModel: ObservableObject {
                     : completionFinalString
 
                 DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID else { return }
+
+                    if self.abortRequestedForCurrentGeneration {
+                        self.finalizeGeneration(
+                            generationID: generationID,
+                            completionText: resolvedText,
+                            sourcesFooter: "",
+                            reason: "Stopped (user)",
+                            isError: false,
+                            allowRetryOnEmpty: false
+                        )
+                        return
+                    }
+
                     if let requestedSearchQuery = self.pendingAgenticSearchQuery ?? self.extractAgenticSearchCommand(from: resolvedText) {
                         self.pendingAgenticSearchQuery = nil
                         self.agenticProbeActive = false
@@ -1256,6 +1427,7 @@ final class AIChatModel: ObservableObject {
         imgPath: String?
     ) async {
         guard self.activeGenerationID == generationID,
+              !self.abortRequestedForCurrentGeneration,
               let chatObj = self.chat,
               let chatModel = chatObj.model else {
             return
@@ -1326,7 +1498,8 @@ final class AIChatModel: ObservableObject {
 
         chatObj.conversation(
             followUpPrompt,
-            { str, time in
+            { [weak self] str, time in
+                guard let self = self else { return }
                 let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
                 streamLock.lock()
                 bufferedRawText += str
@@ -1337,6 +1510,9 @@ final class AIChatModel: ObservableObject {
                 }
 
                 DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID, !self.abortRequestedForCurrentGeneration else {
+                        return
+                    }
                     if shouldBreakLoop {
                         self.stop_predict()
                         return
@@ -1352,7 +1528,8 @@ final class AIChatModel: ObservableObject {
                 }
             },
             nil,
-            { finalStr in
+            { [weak self] finalStr in
+                guard let self = self else { return }
                 streamLock.lock()
                 completionFinalString = finalStr
                 let fallbackAccumulated = bufferedRawText
@@ -1363,12 +1540,14 @@ final class AIChatModel: ObservableObject {
                     : completionFinalString
 
                 DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID else { return }
                     self.finalizeGeneration(
                         generationID: generationID,
                         completionText: resolvedText,
-                        sourcesFooter: sourcesFooter,
-                        reason: "Completed (WebSearch)",
-                        isError: false
+                        sourcesFooter: self.abortRequestedForCurrentGeneration ? "" : sourcesFooter,
+                        reason: self.abortRequestedForCurrentGeneration ? "Stopped (user)" : "Completed (WebSearch)",
+                        isError: false,
+                        allowRetryOnEmpty: !self.abortRequestedForCurrentGeneration
                     )
                 }
             },
@@ -1379,6 +1558,7 @@ final class AIChatModel: ObservableObject {
 
     private func prepareDynamicContext(
         query: String,
+        intent: TurnIntent,
         useRag: Bool,
         useWebSearch: Bool,
         isColdStart: Bool,
@@ -1391,11 +1571,11 @@ final class AIChatModel: ObservableObject {
         var webSnippets: [WebSearchSnippet] = []
         var resolvedQuery = query
 
-        if let hint = semanticHint, !hint.isEmpty {
+        if intent != .casualGreetingOrChat, let hint = semanticHint, !hint.isEmpty {
             supplementalBlocks.append(hint)
         }
 
-        if isColdStart {
+        if isColdStart && intent != .casualGreetingOrChat {
             let coldBudget = min(1400, max(300, maxChars / 4))
             let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
                 for: self.chat_name,
