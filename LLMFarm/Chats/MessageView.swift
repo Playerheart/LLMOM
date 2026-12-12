@@ -1,10 +1,9 @@
 //
-// MessageView.swift
-// LLMFarm
+//  MessageView.swift
+//  LLMFarm
 //
 
 import SwiftUI
-import MarkdownUI
 
 struct MessageView: View {
     var message: Message
@@ -43,40 +42,8 @@ struct MessageView: View {
         @Binding var chatStyle: String
         @Binding var status: String?
         var sender: Message.Sender
+        var onCopySingleCode: ((String) -> Void)? = nil
         @State var showRag = false
-
-        @ViewBuilder
-        private func styledMarkdownView(_ text: String) -> some View {
-            switch chatStyle {
-            case "DocC":
-                Markdown(text).markdownTheme(.docC).textSelection(.enabled)
-            case "Basic":
-                Markdown(text).markdownTheme(.basic).textSelection(.enabled)
-            case "GitHub":
-                Markdown(text).markdownTheme(.gitHub).textSelection(.enabled)
-            default:
-                Text(verbatim: text).textSelection(.enabled)
-            }
-        }
-
-        /// Лёгкий рендеринг inline-форматирования (**жирный**, *курсив*, `код`) во время стриминга
-        /// без тяжёлой перестройки блочного дерева MarkdownUI и без «прыжков» высоты.
-        private func streamingFormattedText(_ raw: String) -> Text {
-            guard chatStyle != "None" else {
-                return Text(verbatim: raw)
-            }
-            let normalized = raw
-                .replacingOccurrences(of: "(?m)^\\s*[-*]\\s+", with: "• ", options: .regularExpression)
-                .replacingOccurrences(of: "(?m)^#{1,6}\\s+(.+)$", with: "**$1**", options: .regularExpression)
-
-            let options = AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-            if let attr = try? AttributedString(markdown: normalized, options: options) {
-                return Text(attr)
-            }
-            return Text(verbatim: raw)
-        }
 
         var body: some View {
             switch message.state {
@@ -103,7 +70,7 @@ struct MessageView: View {
                 }
 
             case .typed:
-                VStack(alignment: .leading) {
+                VStack(alignment: .leading, spacing: 6) {
                     if !message.header.isEmpty {
                         Text(verbatim: message.header)
                             .font(.footnote)
@@ -112,7 +79,7 @@ struct MessageView: View {
                     }
                     MessageImage(message: message)
                     if sender == .user_rag {
-                        VStack(alignment: .leading) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Button {
                                 showRag.toggle()
                             } label: {
@@ -135,10 +102,12 @@ struct MessageView: View {
             case .predicting:
                 VStack(alignment: .leading, spacing: 6) {
                     if !message.text.isEmpty {
-                        streamingFormattedText(message.text)
-                            .font(.body)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                        MessageRendererView(
+                            text: message.text,
+                            styleName: chatStyle,
+                            isStreaming: true,
+                            onCopyCodeBlock: onCopySingleCode
+                        )
                     }
                     HStack(spacing: 6) {
                         ProgressView()
@@ -152,7 +121,12 @@ struct MessageView: View {
 
             case .predicted(totalSecond: let totalSecond):
                 VStack(alignment: .leading, spacing: 6) {
-                    styledMarkdownView(message.text)
+                    MessageRendererView(
+                        text: message.text,
+                        styleName: chatStyle,
+                        isStreaming: false,
+                        onCopyCodeBlock: onCopySingleCode
+                    )
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.caption2)
@@ -214,7 +188,10 @@ struct MessageView: View {
                     message: message,
                     chatStyle: $chatStyle,
                     status: $status,
-                    sender: message.sender
+                    sender: message.sender,
+                    onCopySingleCode: { snippet in
+                        copyToClipboard(snippet)
+                    }
                 )
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
