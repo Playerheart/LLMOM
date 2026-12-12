@@ -127,7 +127,8 @@ final class AIChatModel: ObservableObject {
         activeRouteResult = nil
     }
 
-    private func applyGenerationOverrides(_ overrides: GenerationOverrides, to chatModel: Model) {
+    private func applyGenerationOverrides(_ overrides: GenerationOverrides) {
+        guard let chatModel = self.chat?.model else { return }
         if baseSampleParams == nil {
             baseSampleParams = chatModel.sampleParams
         }
@@ -1201,7 +1202,7 @@ final class AIChatModel: ObservableObject {
         self.updateTopicShiftAndResetCacheIfNeeded(for: preliminaryRoute.effectiveQuery)
 
         // Применяем динамические параметры сэмплирования и лимит токенов под категорию
-        self.applyGenerationOverrides(preliminaryRoute.generationOverrides, to: chatModel)
+        self.applyGenerationOverrides(preliminaryRoute.generationOverrides)
 
         let generationID = UUID()
         self.activeGenerationID = generationID
