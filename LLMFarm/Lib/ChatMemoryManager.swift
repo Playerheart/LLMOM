@@ -213,6 +213,19 @@ final class ChatMemoryManager {
         saveMemoryUnlocked(record)
     }
 
+    /// Очищает накопленные сущности старой темы при резкой смене домена в PromptRouter
+    func notifyTopicShift(for chatName: String) {
+        guard !chatName.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var record = loadMemoryUnlocked(for: chatName)
+        if !record.activeTopicEntities.isEmpty {
+            record.activeTopicEntities.removeAll()
+            record.updatedAt = Date()
+            saveMemoryUnlocked(record)
+        }
+    }
+
     func clearMemory(for chatName: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -226,8 +239,7 @@ final class ChatMemoryManager {
         let currentLower = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         var turns = record.recentTurns
-        if let last = turns.last, last.role == "user",
-           last.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == currentLower {
+        while let last = turns.last, last.role == "user" {
             turns.removeLast()
         }
 
@@ -254,6 +266,7 @@ final class ChatMemoryManager {
     }
 
     /// Формирует компактную историю диалога + сохранённую на диске краткую память ранних ходов.
+    /// Убирает незавершённые пользовательские реплики в хвосте и схлопывает дубликаты ролей.
     func buildColdStartDialogueBlock(
         for chatName: String,
         excluding currentQuery: String,
@@ -261,12 +274,27 @@ final class ChatMemoryManager {
     ) -> String {
         let record = loadMemory(for: chatName)
         var turns = record.recentTurns
-        let normalizedQuery = cleanForMemory(currentQuery)
-        if let last = turns.last, last.role == "user",
-           last.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedQuery {
+        let normalizedQuery = cleanForMemory(currentQuery).lowercased()
+
+        while let last = turns.last, last.role == "user" {
             turns.removeLast()
         }
-        let recent = Array(turns.suffix(6))
+        if let last = turns.last,
+           last.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedQuery {
+            turns.removeLast()
+        }
+
+        // Схлопываем подряд идущие реплики одинаковой роли, чтобы не ломать ChatML-шаблон
+        var alternatingTurns: [ChatMemoryTurn] = []
+        for turn in turns {
+            if let prev = alternatingTurns.last, prev.role == turn.role {
+                alternatingTurns[alternatingTurns.count - 1] = turn
+            } else {
+                alternatingTurns.append(turn)
+            }
+        }
+
+        let recent = Array(alternatingTurns.suffix(6))
         guard !recent.isEmpty || !record.rollingSummary.isEmpty else { return "" }
 
         var parts: [String] = []
