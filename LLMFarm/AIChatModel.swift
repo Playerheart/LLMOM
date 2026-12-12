@@ -24,17 +24,6 @@ final class AIChatModel: ObservableObject {
         case completed
     }
 
-    private enum TurnIntent {
-        case casualGreetingOrChat
-        case confirmedDetailedBreakdown
-        case continuation
-        case calculationAndPhysics
-        case codeAndEngineering
-        case documentOrFactGrounded
-        case complexMultiPart
-        case standard
-    }
-
     private struct CachedPrefixPayload {
         let signature: String
         let systemPrompt: String
@@ -59,17 +48,14 @@ final class AIChatModel: ObservableObject {
     private var activeGenerationID: UUID? = nil
     private var abortRequestedForCurrentGeneration: Bool = false
 
+    // Интеллектуальный маршрутизатор категорий и состояний
+    private let promptRouter = PromptRouter()
+    private var activeRouteResult: PromptRouteResult? = nil
+
     // Семантическая карта диалога и документов
     private let semanticMap = SemanticContextMapManager()
     private var activeTurnUserQuery: String = ""
     private var emptyGenerationRetryCount: Int = 0
-
-    // Состояние предложения подробного разбора (сбрасывается при смене темы или отказе)
-    private var pendingDetailedBreakdownOffer: Bool = false
-    private var offeredBreakdownTopicLemmas: Set<String> = []
-    private var offeredBreakdownSourceQuery: String = ""
-    private var offeredBreakdownLastAnswer: String = ""
-    private var activeTurnIntentForCurrentGeneration: TurnIntent = .standard
 
     // Кэш стабильного префикса (системный промпт + паспорт активных RAG-документов)
     private var cachedPrefix: CachedPrefixPayload? = nil
@@ -113,34 +99,8 @@ final class AIChatModel: ObservableObject {
     @Published var query_tokens_count: Int = 0
     @Published var ragDocuments: [RAGDocumentRecord] = []
 
-    // MARK: - Категориальные системные промпты
-
     private static let defaultAssistantSystemPrompt =
         "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, оформляя ответ в аккуратный Markdown. Опирайся только на проверенные факты и не выдумывай данные."
-
-    private static let casualChatSystemPrompt =
-        "Ты дружелюбный и живой собеседник. На приветствия и бытовые реплики отвечай естественно, тепло и коротко (1–3 предложения), без лекций, справочных статей, заголовков и списков, если тебя о них не просили."
-
-    private static let calculationAndPhysicsSystemPrompt =
-        """
-        Ты точный инженер-расчётчик. При решении расчётных и физических задач строго соблюдай формат:
-        1. **Формула и единицы:** запиши рабочую формулу с корректными единицами измерения (не путай удельное сопротивление ρ [Ом·мм²/м] с погонным сопротивлением [Ом/м], и не умножай уже заданную площадь сечения S на π).
-        2. **Расчёт:** подставь числа и вычисли результат.
-        3. **Проверка:** кратко проверь размерность и физический/практический смысл результата (например, допустимый ток/нагрев для провода или реалистичность величины).
-        4. **Предложение разбора:** в самом конце одной короткой строкой спроси: «Сделать подробный пошаговый разбор?». НЕ пиши подробный разбор заранее без подтверждения пользователя.
-        """
-
-    private static let confirmedBreakdownSystemPrompt =
-        "Пользователь подтвердил запрос на подробный разбор. Дай чёткий, последовательный и понятный разбор по шагам для предыдущей задачи: объясни физический смысл каждой величины, промежуточные преобразования единиц, ход вычислений и практический вывод."
-
-    private static let codeAndEngineeringSystemPrompt =
-        "Ты опытный инженер-разработчик. Пиши чистый, рабочий и оптимизированный код без лишней воды и несуществующих API. При исправлении ошибок кратко укажи суть изменения."
-
-    private static let documentGroundedSystemPrompt =
-        "Ты аналитик документов и фактов. Отвечай строго по приведённым фрагментам и проверенным источникам с указанием пунктов/страниц. Если данных недостаточно — прямо сообщи об этом без домыслов."
-
-    private static let complexMultiPartSystemPrompt =
-        "Ты системный аналитик. Разбери многосоставной запрос по порядку: выдели все условия и подвопросы, ответь на каждый структурированно и связно, ничего не упуская."
 
     private static let agenticWebSearchSystemInstruction =
         "\n[ПРАВИЛО ВЕБ-ПОИСКА: Если для точного ответа тебе не хватает актуальных событий, свежих курсов/цен или точных дат — не выдумывай, а выведи в самом начале строго одну команду: [SEARCH: точный запрос]. Если твоих знаний достаточно — отвечай сразу по существу без команды.]"
@@ -163,164 +123,8 @@ final class AIChatModel: ObservableObject {
         lastTurnSnippetSignatures.removeAll()
         turnsSinceLastHeavyContext = 0
         previousTurnTopicLemmas.removeAll()
-        clearPendingBreakdownOffer()
-    }
-
-    private func clearPendingBreakdownOffer() {
-        pendingDetailedBreakdownOffer = false
-        offeredBreakdownTopicLemmas.removeAll()
-        offeredBreakdownSourceQuery = ""
-        offeredBreakdownLastAnswer = ""
-    }
-
-    // MARK: - Классификация намерений и контроль состояния предложения разбора
-
-    private func isExplicitAffirmation(_ query: String) -> Bool {
-        let normalized = query
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
-
-        let exactAffirmations: Set<String> = [
-            "да", "давай", "ага", "угу", "конечно", "разумеется", "хочу", "нужно", "надо",
-            "сделай", "распиши", "разбери", "покажи", "объясни", "да сделай", "давай подробно",
-            "подробный разбор", "сделай подробный разбор", "распиши подробно", "разбери подробно",
-            "yes", "yeah", "sure", "please", "do it"
-        ]
-        if exactAffirmations.contains(normalized) {
-            return true
-        }
-
-        let affirmationPrefixes = [
-            "да,", "да ", "давай,", "давай ", "конечно,", "конечно ", "сделай ", "распиши ", "разбери "
-        ]
-        if affirmationPrefixes.contains(where: { normalized.hasPrefix($0) }) && normalized.count <= 48 {
-            return true
-        }
-
-        return false
-    }
-
-    private func isTopicShiftedFromOfferedBreakdown(_ query: String) -> Bool {
-        guard !offeredBreakdownTopicLemmas.isEmpty else { return false }
-        let currentLemmas = extractTopicLemmas(from: query)
-        // Если в новом запросе появились новые содержательные слова и нет пересечения с темой задачи — это смена темы (= отказ)
-        if currentLemmas.isEmpty {
-            return false
-        }
-        return offeredBreakdownTopicLemmas.isDisjoint(with: currentLemmas)
-    }
-
-    private func classifyTurnIntent(_ query: String, useRag: Bool) -> TurnIntent {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-
-        // 1. Проверка активного предложения подробного разбора
-        if pendingDetailedBreakdownOffer {
-            if isExplicitAffirmation(trimmed) && !isTopicShiftedFromOfferedBreakdown(trimmed) {
-                return .confirmedDetailedBreakdown
-            } else {
-                // Пользователь сказал «нет», задал новый вопрос или перешёл на другую тему -> считаем отказом
-                clearPendingBreakdownOffer()
-            }
-        }
-
-        // 2. Явные команды продолжения
-        let continuationExactOrPrefix = [
-            "продолжай", "продолжи", "дальше", "далее", "не останавливайся",
-            "раскрой подробнее", "подробнее", "весь закон целиком", "целиком",
-            "continue", "go on", "more"
-        ]
-        if continuationExactOrPrefix.contains(where: {
-            lower == $0
-            || lower.hasPrefix($0 + " ")
-            || lower.hasPrefix($0 + ",")
-            || lower.hasPrefix($0 + ".")
-            || lower.hasPrefix($0 + "!")
-        }) {
-            return .continuation
-        }
-
-        // 3. Код и разработка
-        let codeMarkers = [
-            "```", "swift", "python", "c++", "xcode", "ошибк", "компил", "баг",
-            "код", "функц", "класс", "метод", "скрипт", "рефактор", "исправь код"
-        ]
-        if codeMarkers.contains(where: { lower.contains($0) }) {
-            return .codeAndEngineering
-        }
-
-        // 4. Расчёты, физика, электротехника, математика (включая короткие команды «реши», «рассчитай»)
-        let calculationKeywords = [
-            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "найди ", "определи ",
-            "формул", "уравнен", "закон ома", "сопротивлен", "напряжен", "сила тока", "силу тока",
-            "мощност", "сечен", "провод", "кабел", "мм²", "мм2", "вольт", "ампер", "ом", "ватт", "квт",
-            "корень", "дроб", "процент", "площад", "объем", "объём", "скорост", "ускорен", "масс"
-        ]
-        let hasDigit = trimmed.rangeOfCharacter(from: .decimalDigits) != nil
-        let hasMathOperator = trimmed.contains("+") || trimmed.contains("=") || trimmed.contains("*") || trimmed.contains("/") || trimmed.contains("^")
-        if calculationKeywords.contains(where: { lower.contains($0) }) || (hasDigit && (hasMathOperator || trimmed.count <= 80)) {
-            return .calculationAndPhysics
-        }
-
-        // 5. Документы / RAG / нормативные акты
-        if useRag || lower.contains("договор") || lower.contains("пункт ") || lower.contains("статья ") || lower.contains("по документу") {
-            return .documentOrFactGrounded
-        }
-
-        // 6. Приветствия и чисто бытовые реплики (строгий белый список, без захвата коротких команд)
-        let greetingsAndCasual: Set<String> = [
-            "привет", "приветик", "здравствуй", "здравствуйте", "доброе утро", "добрый день",
-            "добрый вечер", "доброй ночи", "хай", "hi", "hello", "hey", "yo",
-            "как дела", "как ты", "как сам", "что нового", "как настроение", "чем занят",
-            "спасибо", "спс", "благодарю", "понял", "понятно", "ясно", "ок", "окей", "okay",
-            "ладно", "хорошо", "супер", "круто", "нет", "не надо", "не нужно", "пока", "до связи",
-            "отлично, помоги мне", "помоги мне"
-        ]
-        let normalizedCasual = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        if greetingsAndCasual.contains(normalizedCasual) {
-            return .casualGreetingOrChat
-        }
-
-        // 7. Сложные многосоставные запросы
-        let questionMarks = trimmed.filter { $0 == "?" }.count
-        let newlineCount = trimmed.filter { $0 == "\n" }.count
-        let complexConjunctions = [
-            " с учетом ", " с учётом ", " при условии ", " если ", " но при этом ",
-            " а также ", " во-первых", " во вторых", " раздели ", " сравни ",
-            " с одной стороны", " с другой стороны", " сперва ", " сначала ", " затем "
-        ]
-        let hasComplexStructure = questionMarks >= 2
-            || newlineCount >= 2
-            || trimmed.count >= 220
-            || complexConjunctions.contains(where: { lower.contains($0) })
-
-        if hasComplexStructure {
-            return .complexMultiPart
-        }
-
-        return .standard
-    }
-
-    private func systemPromptForIntent(_ intent: TurnIntent, customSystemPrompt: String?) -> String? {
-        if let custom = customSystemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-            return custom
-        }
-        switch intent {
-        case .casualGreetingOrChat:
-            return Self.casualChatSystemPrompt
-        case .calculationAndPhysics:
-            return Self.calculationAndPhysicsSystemPrompt
-        case .confirmedDetailedBreakdown:
-            return Self.confirmedBreakdownSystemPrompt
-        case .codeAndEngineering:
-            return Self.codeAndEngineeringSystemPrompt
-        case .documentOrFactGrounded:
-            return Self.documentGroundedSystemPrompt
-        case .complexMultiPart:
-            return Self.complexMultiPartSystemPrompt
-        case .continuation, .standard:
-            return Self.defaultAssistantSystemPrompt
-        }
+        promptRouter.resetState()
+        activeRouteResult = nil
     }
 
     private func lastAssistantMessageText() -> String {
@@ -354,63 +158,6 @@ final class AIChatModel: ObservableObject {
             }
         }
         return ""
-    }
-
-    private func prepareUserQueryForModel(rawQuery: String, intent: TurnIntent) -> String {
-        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch intent {
-        case .casualGreetingOrChat:
-            return trimmed
-
-        case .confirmedDetailedBreakdown:
-            let prevTask = offeredBreakdownSourceQuery.isEmpty ? lastUserMessageBeforeCurrent() : offeredBreakdownSourceQuery
-            let prevAns = offeredBreakdownLastAnswer.isEmpty ? lastAssistantMessageText() : offeredBreakdownLastAnswer
-            return """
-            Пользователь ответил «Да» и просит подробный пошаговый разбор предыдущего решения.
-            Исходная задача/контекст: «\(prevTask)»
-            Краткий ответ, который нужно подробно разобрать: «\(prevAns)»
-            Распиши решение по шагам с объяснением формул, единиц измерения и проверки результата.
-            """
-
-        case .calculationAndPhysics:
-            let lower = trimmed.lowercased()
-            let isShortCommand = lower.count <= 24 && (lower.contains("реши") || lower.contains("рассчитай") || lower.contains("расчитай") || lower.contains("посчитай") || lower.contains("вычисли"))
-            if isShortCommand {
-                let prevContext = lastUserMessageBeforeCurrent()
-                if !prevContext.isEmpty {
-                    return """
-                    Выполни расчёт по условиям из диалога: «\(prevContext)».
-                    Дай: 1) формулу с единицами измерения, 2) вычисление, 3) краткую проверку физического смысла, и в конце предложи сделать подробный пошаговый разбор (без самого разбора).
-                    """
-                }
-            }
-            return """
-            \(trimmed)
-
-            Требование к ответу: приведи формулу с единицами измерения, расчёт и краткую проверку результата. В конце предложи сделать подробный пошаговый разбор, но сам подробный разбор не пиши до подтверждения.
-            """
-
-        case .continuation:
-            let prev = lastAssistantMessageText()
-            if !prev.isEmpty {
-                let tail = String(prev.suffix(360)).trimmingCharacters(in: .whitespacesAndNewlines)
-                return """
-                Продолжи ответ дальше без повтора уже написанных фраз. Развей мысль следующими шагами, примерами или важными деталями.
-                Конец предыдущего фрагмента: «\(tail)»
-                Запрос: \(trimmed)
-                """
-            }
-            return "Продолжи развёрнутый и связный ответ по теме диалога, не повторяя предыдущие тезисы."
-
-        case .complexMultiPart:
-            return """
-            Ответь внимательно на все части запроса по порядку, ничего не упуская и сохраняя логику связей между условиями:
-            \(trimmed)
-            """
-
-        case .codeAndEngineering, .documentOrFactGrounded, .standard:
-            return trimmed
-        }
     }
 
     /// Создаёт новый чат на базе текущих параметров/модели (сохраняя загруженную модель в памяти при совпадении модели)
@@ -583,13 +330,18 @@ final class AIChatModel: ObservableObject {
         self.finish_load()
         var system_prompt: String? = nil
         if chatModel.nPast == 0 {
-            let intent = classifyTurnIntent(in_text, useRag: useRag)
             let customPrompt = chatModel.contextParams.system_prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? nil
                 : chatModel.contextParams.system_prompt
-            if let resolved = systemPromptForIntent(intent, customSystemPrompt: customPrompt) {
-                system_prompt = resolved + "\n"
-            }
+            let route = promptRouter.route(
+                query: in_text,
+                previousUserQuery: lastUserMessageBeforeCurrent(),
+                previousAssistantAnswer: lastAssistantMessageText(),
+                supplementalContext: "",
+                customSystemPrompt: customPrompt,
+                useRag: useRag
+            )
+            system_prompt = route.systemPrompt + "\n"
         }
         chatModel.parse_skip_tokens()
         Task {
@@ -634,7 +386,8 @@ final class AIChatModel: ObservableObject {
         self.emptyGenerationRetryCount = 0
         self.lastUserQueryNormalized = ""
         self.nPastBeforeLastTurn = 0
-        self.clearPendingBreakdownOffer()
+        self.promptRouter.resetState()
+        self.activeRouteResult = nil
         if let chatFile = chat_selection["chat"] {
             replaceMessagesSafe(load_chat_history(chatFile + ".json") ?? [])
         } else {
@@ -878,6 +631,7 @@ final class AIChatModel: ObservableObject {
         let generatedCount = self.numberOfTokens
         let speed = Double(generatedCount) / self.total_sec
 
+        let currentRoute = self.activeRouteResult
         var finalizedMessage: Message?
         var isEmptyOutput = false
 
@@ -894,8 +648,7 @@ final class AIChatModel: ObservableObject {
                 isEmptyOutput = true
                 messages.removeLast()
             } else {
-                // Если это был расчётный ответ и модель сама не добавила предложение разбора — аккуратно добавляем его
-                if !isError && !wasUserAborted && self.activeTurnIntentForCurrentGeneration == .calculationAndPhysics {
+                if !isError && !wasUserAborted && currentRoute?.offersDetailedBreakdown == true {
                     let lowerClean = cleanedText.lowercased()
                     if !lowerClean.contains("подробн") && !lowerClean.contains("пошагов") {
                         cleanedText += "\n\nСделать подробный пошаговый разбор?"
@@ -935,8 +688,7 @@ final class AIChatModel: ObservableObject {
                 self.emptyGenerationRetryCount += 1
                 chatModel.rewindContext(toPos: self.nPastBeforeLastTurn)
                 let retryQuery = self.activeTurnUserQuery
-                let intent = classifyTurnIntent(retryQuery, useRag: !self.ragDocuments.filter({ $0.isSelected }).isEmpty)
-                let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && intent != .casualGreetingOrChat
+                let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && currentRoute?.category != .greetingCasual
                 if !retryQuery.isEmpty {
                     Task {
                         await self.Send(
@@ -961,19 +713,15 @@ final class AIChatModel: ObservableObject {
             let cleanFinal = last_message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanFinal.isEmpty {
                 ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: cleanFinal)
-                if self.activeTurnIntentForCurrentGeneration != .casualGreetingOrChat
-                    && self.activeTurnIntentForCurrentGeneration != .confirmedDetailedBreakdown {
+                if currentRoute?.category != .greetingCasual && currentRoute?.category != .detailedBreakdownYes {
                     self.semanticMap.indexAssistantResponse(userQuery: self.activeTurnUserQuery, assistantResponse: cleanFinal)
                 }
 
-                // Обновляем состояние ожидания подтверждения подробного разбора
-                if !isError && !wasUserAborted && self.activeTurnIntentForCurrentGeneration == .calculationAndPhysics {
-                    self.pendingDetailedBreakdownOffer = true
-                    self.offeredBreakdownSourceQuery = self.activeTurnUserQuery
-                    self.offeredBreakdownLastAnswer = cleanFinal
-                    self.offeredBreakdownTopicLemmas = self.extractTopicLemmas(from: "\(self.activeTurnUserQuery) \(cleanFinal)")
-                } else {
-                    self.clearPendingBreakdownOffer()
+                if !isError && !wasUserAborted && currentRoute?.offersDetailedBreakdown == true {
+                    let sourceQ = currentRoute?.effectiveQuery ?? self.activeTurnUserQuery
+                    self.promptRouter.recordCalculationOffer(sourceQuery: sourceQ, answerText: cleanFinal)
+                } else if !isError && !wasUserAborted {
+                    self.promptRouter.clearBreakdownOffer()
                 }
             }
             VoiceAssistantManager.shared.appendStreamingText(last_message.text, messageID: last_message.id, isFinal: true)
@@ -1204,8 +952,6 @@ final class AIChatModel: ObservableObject {
         return text
     }
 
-    // MARK: - Динамический бюджет контекста (context - nPast)
-
     private func computeRemainingContextBudgetChars(
         contextTotal: Int32,
         nPast: Int32,
@@ -1219,29 +965,8 @@ final class AIChatModel: ObservableObject {
         return min(max(rawChars, 420), 4400)
     }
 
-    // MARK: - Детектор смены темы для мгновенного сброса ротации
-
-    private func extractTopicLemmas(from text: String) -> Set<String> {
-        let stopLemmas: Set<String> = [
-            "расчет", "расчёт", "задача", "цифра", "число", "вопрос", "пример", "ответ",
-            "написать", "решить", "рассчитать", "сделать", "подробный", "разбор", "давай"
-        ]
-        let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text.lowercased()
-        var lemmas: Set<String> = []
-        let options: NLTagger.Options = [.omitWhitespace, .omitPunctuation]
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
-            let token = (tag?.rawValue ?? String(text[range])).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            if token.count >= 4 && !stopLemmas.contains(token) {
-                lemmas.insert(token)
-            }
-            return true
-        }
-        return lemmas
-    }
-
     private func updateTopicShiftAndResetCacheIfNeeded(for query: String) {
-        let currentLemmas = extractTopicLemmas(from: query)
+        let currentLemmas = promptRouter.extractTopicLemmas(from: query)
         defer {
             if !currentLemmas.isEmpty {
                 previousTurnTopicLemmas = currentLemmas
@@ -1256,8 +981,6 @@ final class AIChatModel: ObservableObject {
             self.turnsSinceLastHeavyContext = 0
         }
     }
-
-    // MARK: - Кэш префикса (системный промпт + паспорт документов)
 
     private func resolveCachedPrefix(
         rawSystemPrompt: String?,
@@ -1342,12 +1065,6 @@ final class AIChatModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        let intent = self.classifyTurnIntent(in_text, useRag: useRag)
-        self.activeTurnIntentForCurrentGeneration = intent
-
-        let effectiveUseRag = (intent == .casualGreetingOrChat) ? false : useRag
-        let effectiveUseWebSearch = (intent == .casualGreetingOrChat) ? false : useWebSearch
-
         self.activeTurnUserQuery = in_text
 
         if append_user_message {
@@ -1364,6 +1081,32 @@ final class AIChatModel: ObservableObject {
         } else {
             ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
         }
+
+        let prevUser = lastUserMessageBeforeCurrent()
+        let prevAssistant = lastAssistantMessageText()
+        let preliminaryRoute = promptRouter.route(
+            query: in_text,
+            previousUserQuery: prevUser,
+            previousAssistantAnswer: prevAssistant,
+            supplementalContext: "",
+            customSystemPrompt: system_prompt,
+            useRag: useRag
+        )
+
+        // Если роутер предлагает выбрать между «Решить» и «Объяснить» — выводим выбор сразу без загрузки/прогона модели
+        if let immediateChoiceReply = preliminaryRoute.immediateReplyText {
+            self.activeRouteResult = preliminaryRoute
+            let choiceMsg = Message(sender: .system, state: .predicted(totalSecond: 0), text: immediateChoiceReply, tok_sec: 0)
+            appendMessageSafe(choiceMsg)
+            ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: immediateChoiceReply)
+            self.state = .completed
+            self.AI_typing += 1
+            self.save_chat_history_and_state()
+            return
+        }
+
+        let effectiveUseRag = (preliminaryRoute.category == .greetingCasual) ? false : useRag
+        let effectiveUseWebSearch = (preliminaryRoute.category == .greetingCasual) ? false : useWebSearch
 
         if self.chat == nil {
             self.load_progress = 0.0
@@ -1431,7 +1174,7 @@ final class AIChatModel: ObservableObject {
         let activeDocs = effectiveUseRag ? self.ragDocuments.filter { $0.isSelected } : []
         let activeDocNames = activeDocs.map { $0.fileName }
 
-        let shouldUseSemanticMap = (intent != .casualGreetingOrChat && intent != .confirmedDetailedBreakdown)
+        let shouldUseSemanticMap = (preliminaryRoute.category != .greetingCasual && preliminaryRoute.category != .detailedBreakdownYes)
         let semanticResolution: SemanticResolutionResult? = shouldUseSemanticMap
             ? self.semanticMap.resolveQuery(in_text, activeDocumentNames: activeDocNames)
             : nil
@@ -1444,28 +1187,37 @@ final class AIChatModel: ObservableObject {
         let requiresImmediateWeb = effectiveUseWebSearch && self.queryRequiresImmediateFreshness(in_text)
         let enableAgenticProbe = effectiveUseWebSearch && !requiresImmediateWeb && self.shouldOfferAgenticWebSearch(for: in_text)
 
-        let effectiveRawSystemPrompt = self.systemPromptForIntent(intent, customSystemPrompt: system_prompt)
-
         let passportBudget = activeDocs.isEmpty ? 0 : min(700, dynamicBudgetChars / 5)
+        let remainingForTurnContext = max(320, dynamicBudgetChars - passportBudget)
+        let dynamicCtx = await self.prepareDynamicContext(
+            query: in_text,
+            isCasual: preliminaryRoute.category == .greetingCasual,
+            isBreakdownYes: preliminaryRoute.category == .detailedBreakdownYes,
+            useRag: effectiveUseRag,
+            useWebSearch: requiresImmediateWeb,
+            isColdStart: chatModel.nPast == 0,
+            prefixPassportBlock: "",
+            preferredPageHint: preferredPageHint,
+            semanticHint: semanticHint,
+            maxChars: remainingForTurnContext
+        )
+
+        let routedResult = promptRouter.route(
+            query: in_text,
+            previousUserQuery: prevUser,
+            previousAssistantAnswer: prevAssistant,
+            supplementalContext: dynamicCtx.supplementalContext,
+            customSystemPrompt: system_prompt,
+            useRag: effectiveUseRag
+        )
+        self.activeRouteResult = routedResult
+
         let prefixBundle = self.resolveCachedPrefix(
-            rawSystemPrompt: effectiveRawSystemPrompt,
+            rawSystemPrompt: routedResult.systemPrompt,
             includeWebSearchInstruction: enableAgenticProbe && chatModel.nPast == 0,
             maxSystemChars: max(680, dynamicBudgetChars / 3),
             activeDocs: activeDocs,
             passportBudgetChars: passportBudget
-        )
-
-        let remainingForTurnContext = max(320, dynamicBudgetChars - prefixBundle.passportBlock.count)
-        let dynamicCtx = await self.prepareDynamicContext(
-            query: in_text,
-            intent: intent,
-            useRag: effectiveUseRag,
-            useWebSearch: requiresImmediateWeb,
-            isColdStart: chatModel.nPast == 0,
-            prefixPassportBlock: prefixBundle.passportBlock,
-            preferredPageHint: preferredPageHint,
-            semanticHint: semanticHint,
-            maxChars: remainingForTurnContext
         )
 
         self.state = .none
@@ -1474,11 +1226,7 @@ final class AIChatModel: ObservableObject {
         self.pendingAgenticSearchQuery = nil
 
         let finalSystemPrompt = prefixBundle.systemPrompt
-        let preparedUserPrompt = self.prepareUserQueryForModel(rawQuery: in_text, intent: intent)
-        let groundedPrompt = self.buildGroundedPrompt(
-            userQuery: preparedUserPrompt,
-            supplementalContext: dynamicCtx.supplementalContext
-        )
+        let groundedPrompt = routedResult.userPrompt
 
         var sourcesFooter = ""
         if !dynamicCtx.webSnippets.isEmpty {
@@ -1764,7 +1512,8 @@ final class AIChatModel: ObservableObject {
 
     private func prepareDynamicContext(
         query: String,
-        intent: TurnIntent,
+        isCasual: Bool,
+        isBreakdownYes: Bool,
         useRag: Bool,
         useWebSearch: Bool,
         isColdStart: Bool,
@@ -1777,12 +1526,12 @@ final class AIChatModel: ObservableObject {
         var webSnippets: [WebSearchSnippet] = []
         var resolvedQuery = query
 
-        if intent != .casualGreetingOrChat && intent != .confirmedDetailedBreakdown,
+        if !isCasual && !isBreakdownYes,
            let hint = semanticHint, !hint.isEmpty {
             supplementalBlocks.append(hint)
         }
 
-        if isColdStart && intent != .casualGreetingOrChat {
+        if isColdStart && !isCasual {
             let coldBudget = min(1400, max(300, maxChars / 4))
             let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
                 for: self.chat_name,
