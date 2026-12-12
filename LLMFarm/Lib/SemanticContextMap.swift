@@ -64,8 +64,7 @@ public struct SemanticRootNode: Codable, Identifiable, Equatable {
 }
 
 public enum SemanticResolutionResult {
-    case resolved(root: SemanticRootNode, branch: SemanticBranch?, confidence: Double)
-    case needsClarification(question: String, candidates: [(root: SemanticRootNode, branch: SemanticBranch?)])
+    case resolved(root: SemanticRootNode, branch: SemanticBranch?, alternativeBranch: SemanticBranch?, confidence: Double)
     case independentTopic
 }
 
@@ -124,6 +123,11 @@ public final class SemanticContextMapManager {
         if let url = storageURL {
             try? FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// Сбрасывает бонус свежести у предыдущих диалоговых узлов при резкой смене темы в PromptRouter
+    public func notifyTopicShift() {
+        currentTurn += 2
     }
 
     public func indexAssistantResponse(userQuery: String, assistantResponse: String) {
@@ -267,50 +271,37 @@ public final class SemanticContextMapManager {
             return .independentTopic
         }
 
-        // Уточнение запрашиваем только при явной местоимённой/неполной отсылке
-        // и реальном конкурентном совпадении с двумя разными ветками.
+        // Синхронизировано с PromptRouter: порог паритета 2.5% (0.025).
+        // Вместо провоцирования наводящего вопроса передаём лучшую ветку как основную, а вторую — как альтернативу.
+        var altBranch: SemanticBranch? = nil
         if scoredPaths.count >= 2 && isElliptical {
             let second = scoredPaths[1]
             let isDifferentBranch = best.branch?.id != second.branch?.id
-            let isCloseScore = abs(best.score - second.score) < 0.04
+            let isCloseScore = abs(best.score - second.score) <= 0.025
             let secondHasDirectMatch = !(second.branch?.keywords.isDisjoint(with: queryLemmas) ?? true)
 
-            if isDifferentBranch && isCloseScore && secondHasDirectMatch && best.score < 0.50 {
-                let clarification = buildClarificationQuestion(first: best, second: second)
-                return .needsClarification(
-                    question: clarification,
-                    candidates: [(best.root, best.branch), (second.root, second.branch)]
-                )
+            if isDifferentBranch && isCloseScore && secondHasDirectMatch {
+                altBranch = second.branch
             }
         }
 
-        return .resolved(root: best.root, branch: best.branch, confidence: best.score)
+        return .resolved(root: best.root, branch: best.branch, alternativeBranch: altBranch, confidence: best.score)
     }
 
     public func formatContextHint(for resolution: SemanticResolutionResult) -> String? {
         switch resolution {
-        case .resolved(let root, let branch, _):
+        case .resolved(let root, let branch, let altBranch, _):
             if let branch {
                 let page = branch.pageHint.map { " [\($0)]" } ?? ""
                 let chapter = branch.chapterTitle.map { " | \($0)" } ?? ""
-                return "[КАРТА КОНТЕКСТА: \(root.entityName)\(chapter) → \(branch.title)\(page)]"
+                let altInfo = altBranch.map { " | АЛЬТЕРНАТИВА: \($0.title)" } ?? ""
+                return "[КАРТА КОНТЕКСТА: \(root.entityName)\(chapter) → \(branch.title)\(page)\(altInfo)]"
             } else {
                 return "[КАРТА КОНТЕКСТА: \(root.entityName)]"
             }
-        case .needsClarification(let question, _):
-            return "[ПОДСКАЗКА УТОЧНЕНИЯ: Если контекст неоднозначен, кратко уточни: «\(question)»]"
         case .independentTopic:
             return nil
         }
-    }
-
-    private func buildClarificationQuestion(
-        first: (root: SemanticRootNode, branch: SemanticBranch?, score: Double),
-        second: (root: SemanticRootNode, branch: SemanticBranch?, score: Double)
-    ) -> String {
-        let opt1 = first.branch != nil ? "\(first.root.entityName) — \(first.branch!.title)" : first.root.entityName
-        let opt2 = second.branch != nil ? "\(second.root.entityName) — \(second.branch!.title)" : second.root.entityName
-        return "Уточните, пожалуйста, о чём именно идёт речь: **\(opt1)** или **\(opt2)**?"
     }
 
     private func isFollowUpOrEllipticalQuery(_ query: String, nouns: Set<String>) -> Bool {
