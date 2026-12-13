@@ -32,6 +32,19 @@ struct PromptSettingsView: View {
                             )
                         }
                     }
+                    .onChange(of: auto_chat_template) { enabled in
+                        if enabled {
+                            // Сбрасываем ручной шаблон, чтобы sanitizeChatConfig не откатывал auto_chat_template обратно в false
+                            prompt_format = "{{prompt}}"
+                            withAnimation {
+                                showManualFormat = false
+                            }
+                        } else {
+                            withAnimation {
+                                showManualFormat = true
+                            }
+                        }
+                    }
                     .padding(6)
                 }
 
@@ -56,8 +69,15 @@ struct PromptSettingsView: View {
                                     RoundedRectangle(cornerRadius: 8)
                                         .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
                                 )
+                                .onChange(of: prompt_format) { newValue in
+                                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !trimmed.isEmpty && trimmed != "{{prompt}}" && auto_chat_template {
+                                        auto_chat_template = false
+                                    }
+                                }
                         } else {
                             Button {
+                                auto_chat_template = false
                                 withAnimation {
                                     showManualFormat = true
                                 }
@@ -132,5 +152,11 @@ struct PromptSettingsView: View {
             .padding(.bottom, 12)
         }
         .scrollDismissesKeyboard(.interactively)
+        .onAppear {
+            let trimmed = prompt_format.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != "{{prompt}}" {
+                showManualFormat = true
+            }
+        }
     }
 }
