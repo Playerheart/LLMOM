@@ -2,8 +2,8 @@
 """
 Скрипт автоматической синхронизации Xcode проекта (LLMFarm.xcodeproj/project.pbxproj):
 1. Проверяет синтаксис файлов локализации (.strings) и конвертирует их в UTF-8.
-2. Удаляет ссылки на отсутствующие шаблоны из удалённой папки model_setting_templates/
-   и дубликаты ресурсов в PBXResourcesBuildPhase.
+2. Удаляет из PBXResourcesBuildPhase ссылки на любые отсутствующие .json файлы
+   (включая все шаблоны из удалённой папки model_setting_templates/) и дубликаты ресурсов.
 3. Регистрирует все новые .swift файлы из LLMFarm/ и локализации Localizable.strings.
 """
 
@@ -26,7 +26,6 @@ def sanitize_and_validate_strings() -> None:
         with open(path, "rb") as f:
             raw = f.read()
 
-        # Определяем кодировку (UTF-16 или UTF-8) и приводим к чистому UTF-8 без BOM
         if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
             text = raw.decode("utf-16")
         elif raw.startswith(b"\xef\xbb\xbf"):
@@ -41,45 +40,48 @@ def sanitize_and_validate_strings() -> None:
         print(f"[Localization] Проверен синтаксис: {path}")
 
 
+def json_resource_exists_on_disk(fref_obj: dict, disk_json_names: set) -> bool:
+    """Проверяет, существует ли .json ресурс где-либо в проекте на диске."""
+    raw_path = fref_obj.get("path", "")
+    raw_name = fref_obj.get("name") or os.path.basename(raw_path)
+
+    if raw_path and os.path.exists(raw_path):
+        return True
+    if raw_path and os.path.exists(os.path.join("LLMFarm", raw_path)):
+        return True
+    if raw_name and raw_name in disk_json_names:
+        return True
+    return False
+
+
 def prune_missing_and_duplicate_resources(objects: dict) -> None:
     """
-    Удаляет из JSON-структуры project.pbxproj ссылки на отсутствующие файлы из
-    удалённой папки model_setting_templates/, саму группу model_setting_templates
-    и дубликаты в PBXResourcesBuildPhase.
+    Удаляет из JSON-структуры project.pbxproj ссылки на любые отсутствующие .json файлы
+    (включая все шаблоны из удалённой папки model_setting_templates/), саму группу
+    model_setting_templates и дубликаты в PBXResourcesBuildPhase.
     """
     templates_dir = os.path.join("LLMFarm", "model_setting_templates")
-    existing_templates = set()
-    if os.path.isdir(templates_dir):
-        existing_templates = {f for f in os.listdir(templates_dir) if f.endswith(".json")}
 
-    known_template_names = {
-        "tinyllama.json",
-        "phi3.json",
-        "RWKV-4 Raven Eng.json",
-        "llama.json",
-        "gemma.json",
-        "mistral.json",
-        "qwen.json",
-        "starcoder.json",
-        "falcon.json",
-        "gpt2.json",
-        "mpt.json",
-        "replit.json",
-    }
+    # Собираем множество всех реально существующих .json файлов на диске
+    disk_json_names = set()
+    for path in glob.glob("**/*.json", recursive=True):
+        if "/build/" in path or path.startswith("build/") or ".xcodeproj" in path or ".xcframework" in path:
+            continue
+        disk_json_names.add(os.path.basename(path))
 
     dead_file_refs = set()
     dead_group_ids = set()
 
-    # 1. Находим PBXFileReference на отсутствующие шаблоны и группу model_setting_templates
+    # 1. Находим PBXFileReference на отсутствующие .json файлы и группу model_setting_templates
     for obj_id, obj in list(objects.items()):
         isa = obj.get("isa")
         if isa == "PBXFileReference":
             path = obj.get("path", "")
             name = obj.get("name") or os.path.basename(path)
-            is_template = ("model_setting_templates" in path) or (name in known_template_names)
-            if is_template and name not in existing_templates:
-                dead_file_refs.add(obj_id)
-                print(f"[Cleanup] Удалён отсутствующий PBXFileReference: {name} ({obj_id})")
+            if name.endswith(".json") or path.endswith(".json"):
+                if not json_resource_exists_on_disk(obj, disk_json_names):
+                    dead_file_refs.add(obj_id)
+                    print(f"[Cleanup] Удалён отсутствующий JSON PBXFileReference: {name} ({obj_id})")
         elif isa == "PBXGroup" and not os.path.isdir(templates_dir):
             gname = obj.get("name") or os.path.basename(obj.get("path", ""))
             if gname == "model_setting_templates":
@@ -225,7 +227,6 @@ def sync_localizations(objects: dict, project_id: str, main_group_id: str, resou
         known_regions.add(lang)
     project_obj["knownRegions"] = sorted(known_regions)
 
-    # Проверяем, существует ли уже PBXVariantGroup с именем Localizable.strings
     variant_group_id = None
     for obj_id, obj in objects.items():
         if obj.get("isa") == "PBXVariantGroup" and obj.get("name") == "Localizable.strings":
@@ -287,7 +288,6 @@ def sync_project() -> None:
     root_project = objects[root_id]
     main_group_id = root_project["mainGroup"]
 
-    # Находим основной таргет приложения LLMFarm
     target_id = None
     for tid in root_project.get("targets", []):
         tobj = objects.get(tid, {})
@@ -311,7 +311,7 @@ def sync_project() -> None:
     if not sources_phase_id or not resources_phase_id:
         raise RuntimeError("Не найдены фазы сборки Sources/Resources для таргета LLMFarm")
 
-    # 0. Очистка ссылок на удалённую папку model_setting_templates и дубликатов ресурсов
+    # 0. Очистка ссылок на любые отсутствующие .json файлы (в т.ч. phi2.json, llama chat 2 7B.json и др.)
     prune_missing_and_duplicate_resources(objects)
 
     # 1. Синхронизация Swift-файлов
@@ -320,7 +320,6 @@ def sync_project() -> None:
     # 2. Синхронизация локализаций
     sync_localizations(objects, root_id, main_group_id, resources_phase_id)
 
-    # Записываем обновлённый project.pbxproj в формате OpenStep plist (xml1 / openstep1)
     tmp_json = pbx_path + ".tmp.json"
     with open(tmp_json, "w", encoding="utf-8") as f:
         json.dump(pbx, f, indent=2, ensure_ascii=False)
