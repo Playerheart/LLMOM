@@ -8,6 +8,7 @@ public struct ModelContextParams {
     public var context: Int32 = 4096
     public var n_batch: Int32 = 512
     public var n_ubatch: Int32 = 512
+    public var n_predict: Int32 = -1
     public var numberOfThreads: Int32 = 0
     public var use_metal: Bool = true
     public var use_clip_metal: Bool = true
@@ -73,6 +74,9 @@ public func get_model_context_param_by_config(_ config: [String: AnyObject]) -> 
     if let val = config["n_batch"] as? Int32 { params.n_batch = val }
     else if let val = config["n_batch"] as? Int { params.n_batch = Int32(val) }
     params.n_ubatch = params.n_batch
+
+    if let val = config["n_predict"] as? Int32 { params.n_predict = val }
+    else if let val = config["n_predict"] as? Int { params.n_predict = Int32(val) }
 
     if let val = config["numberOfThreads"] as? Int32 { params.numberOfThreads = val }
     else if let val = config["numberOfThreads"] as? Int { params.numberOfThreads = Int32(val) }
