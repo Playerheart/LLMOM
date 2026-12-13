@@ -53,6 +53,7 @@ final class AIChatModel: ObservableObject {
     private let promptRouter = PromptRouter()
     private var activeRouteResult: PromptRouteResult? = nil
     private var baseSampleParams: ModelSampleParams? = nil
+    private var activeThinkingState: Bool? = nil
 
     // Семантическая карта диалога и документов
     private let semanticMap = SemanticContextMapManager()
@@ -129,6 +130,18 @@ final class AIChatModel: ObservableObject {
         activeRouteResult = nil
     }
 
+    private func resolveThinkingModeSetting() -> String {
+        if let info = getChatInfo(self.chat_name) {
+            if let mode = info["thinking_mode"] as? String {
+                return mode.lowercased()
+            }
+            if let enabled = info["enable_thinking"] as? Bool {
+                return enabled ? "always_on" : "auto"
+            }
+        }
+        return "auto"
+    }
+
     private func applyGenerationOverrides(_ overrides: GenerationOverrides) {
         guard let chatModel = self.chat?.model else { return }
         if baseSampleParams == nil {
@@ -139,6 +152,44 @@ final class AIChatModel: ObservableObject {
         updated.top_p = overrides.topP
         updated.repeat_penalty = overrides.repeatPenalty
         chatModel.sampleParams = updated
+        chatModel.contextParams.n_predict = overrides.maxTokens
+
+        let preset = ModelPresetDetector.detect(from: self.model_name, filePath: self.modelURL)
+        guard preset.supportsThinking else {
+            self.activeThinkingState = false
+            return
+        }
+
+        let mode = resolveThinkingModeSetting()
+        let resolvedThinking: Bool
+        switch mode {
+        case "always_on":
+            resolvedThinking = true
+        case "always_off":
+            resolvedThinking = false
+        default:
+            resolvedThinking = overrides.requiresThinking
+        }
+
+        if self.activeThinkingState != resolvedThinking {
+            self.activeThinkingState = resolvedThinking
+            if preset.familyName == "DeepSeek R1" {
+                chatModel.contextParams.prompt_format = resolvedThinking
+                    ? "<|User|>{{prompt}}<|Assistant|>"
+                    : "<|User|>{{prompt}}<|Assistant|><think>\n</think>\n"
+            } else {
+                chatModel.contextParams.prompt_format = ModelPresetDetector.qwen3PromptFormat(enableThinking: resolvedThinking)
+            }
+            chatModel.contextParams.auto_chat_template = false
+
+            if chatModel.nPast > 0 {
+                chatModel.rewindContext(toPos: 0)
+                chatModel.nPast = 0
+                self.cachedPrefix = nil
+                self.lastUserQueryNormalized = ""
+                self.nPastBeforeLastTurn = 0
+            }
+        }
     }
 
     private func restoreBaseSampleParamsIfNeeded() {
@@ -239,6 +290,7 @@ final class AIChatModel: ObservableObject {
         self.lastUserQueryNormalized = ""
         self.nPastBeforeLastTurn = 0
         self.lastTerminationWasLoopOrAbort = false
+        self.activeThinkingState = nil
 
         if let existingChat, let existingModel = existingChat.model {
             existingChat.chatName = newChatFileName
@@ -388,6 +440,7 @@ final class AIChatModel: ObservableObject {
         self.chat?.model?.contextParams.save_load_state = false
         self.chat = nil
         self.baseSampleParams = nil
+        self.activeThinkingState = nil
     }
 
     public func remove_dump_state() {
@@ -402,6 +455,7 @@ final class AIChatModel: ObservableObject {
         if self.chat?.chatName != nextChatName {
             self.chat = nil
             self.baseSampleParams = nil
+            self.activeThinkingState = nil
             self.invalidatePrefixCache()
             self.semanticMap.reset()
         }
@@ -505,7 +559,6 @@ final class AIChatModel: ObservableObject {
                     chat_config["auto_chat_template"] = false as AnyObject
                 }
             } else if let explicitThinking = chat_config["enable_thinking"] as? Bool, detected.supportsThinking {
-                // Синхронизируем prompt_format со значением переключателя enable_thinking из настроек
                 let currentFmt = (chat_config["prompt_format"] as? String) ?? ""
                 if currentFmt.contains("<|im_start|>assistant") || currentFmt.isEmpty || currentFmt == "{{prompt}}" {
                     chat_config["prompt_format"] = ModelPresetDetector.qwen3PromptFormat(enableThinking: explicitThinking) as AnyObject
@@ -528,6 +581,7 @@ final class AIChatModel: ObservableObject {
         self.chat?.model?.contextParams = contextParams
         self.chat?.model?.sampleParams = sampleParams
         self.baseSampleParams = sampleParams
+        self.activeThinkingState = nil
         self.cachedPrefix = nil
     }
 
@@ -545,6 +599,7 @@ final class AIChatModel: ObservableObject {
 
         self.chat = nil
         self.baseSampleParams = nil
+        self.activeThinkingState = nil
         self.cachedPrefix = nil
         self.lastTurnSnippetSignatures.removeAll()
         self.turnsSinceLastHeavyContext = 0
@@ -660,15 +715,137 @@ final class AIChatModel: ObservableObject {
         self.pendingAgenticSearchQuery = nil
     }
 
+    private func handleTruncatedThinkingFallbackIfNeeded(
+        generationID: UUID,
+        rawText: String,
+        sourcesFooter: String
+    ) -> Bool {
+        guard !self.abortRequestedForCurrentGeneration,
+              let chatObj = self.chat,
+              let chatModel = chatObj.model else {
+            return false
+        }
+
+        let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasThinkTag = trimmedRaw.contains("<think>") || self.isThinking
+        let visibleAfterSanitize = self.sanitizeAssistantResponse(trimmedRaw)
+        guard hasThinkTag && visibleAfterSanitize.isEmpty && !trimmedRaw.isEmpty else {
+            return false
+        }
+
+        let thoughtContent = trimmedRaw
+            .replacingOccurrences(of: "<think>", with: "")
+            .replacingOccurrences(of: "</think>", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let condensedThoughts = String(thoughtContent.suffix(900))
+
+        self.activeThinkingState = false
+        let preset = ModelPresetDetector.detect(from: self.model_name, filePath: self.modelURL)
+        if preset.supportsThinking {
+            chatModel.contextParams.prompt_format = preset.familyName == "DeepSeek R1"
+                ? "<|User|>{{prompt}}<|Assistant|><think>\n</think>\n"
+                : ModelPresetDetector.qwen3PromptFormat(enableThinking: false)
+            chatModel.contextParams.auto_chat_template = false
+        }
+        chatModel.rewindContext(toPos: 0)
+        chatModel.nPast = 0
+        chatModel.contextParams.n_predict = 650
+        self.resetThinkingState()
+
+        let recoveryPrompt = """
+        Задача пользователя: \(self.activeTurnUserQuery)
+        Ключевые выкладки из черновика расчёта:
+        \(condensedThoughts)
+
+        Сразу сформулируй чёткий, полный и готовый итоговый ответ для пользователя без внутренних рассуждений.
+        """
+
+        let streamLock = NSLock()
+        var bufferedFallback = ""
+        var completedFallback = ""
+
+        chatObj.conversation(
+            recoveryPrompt,
+            { [weak self] str, time in
+                guard let self = self else { return }
+                let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
+                streamLock.lock()
+                bufferedFallback += str
+                streamLock.unlock()
+
+                if shouldBreakLoop {
+                    chatObj.flagExit = true
+                }
+
+                DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID, !self.abortRequestedForCurrentGeneration else {
+                        return
+                    }
+                    if shouldBreakLoop {
+                        self.stop_predict()
+                        return
+                    }
+                    self.messages_lock.lock()
+                    guard var msgCopy = self.messages.last else {
+                        self.messages_lock.unlock()
+                        return
+                    }
+                    self.messages_lock.unlock()
+                    _ = self.process_predicted_str(str, time, &msgCopy, generationID: generationID)
+                }
+            },
+            nil,
+            { [weak self] finalStr in
+                guard let self = self else { return }
+                streamLock.lock()
+                completedFallback = finalStr
+                let fallbackText = completedFallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? bufferedFallback
+                    : completedFallback
+                streamLock.unlock()
+
+                DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID else { return }
+                    self.finalizeGeneration(
+                        generationID: generationID,
+                        completionText: fallbackText,
+                        sourcesFooter: sourcesFooter,
+                        reason: "Completed (ThinkingFallback)",
+                        isError: false,
+                        allowRetryOnEmpty: false,
+                        allowThinkingFallback: false
+                    )
+                }
+            },
+            system_prompt: self.activeRouteResult?.systemPrompt,
+            img_path: nil,
+            max_tokens: 650
+        )
+
+        return true
+    }
+
     private func finalizeGeneration(
         generationID: UUID,
         completionText: String = "",
         sourcesFooter: String = "",
         reason: String = "Completed",
         isError: Bool = false,
-        allowRetryOnEmpty: Bool = true
+        allowRetryOnEmpty: Bool = true,
+        allowThinkingFallback: Bool = true
     ) {
         guard self.activeGenerationID == generationID else { return }
+
+        if !isError && allowThinkingFallback && !self.abortRequestedForCurrentGeneration {
+            if self.handleTruncatedThinkingFallbackIfNeeded(
+                generationID: generationID,
+                rawText: completionText,
+                sourcesFooter: sourcesFooter
+            ) {
+                return
+            }
+        }
+
         self.activeGenerationID = nil
         let wasUserAborted = self.abortRequestedForCurrentGeneration
         self.abortRequestedForCurrentGeneration = false
@@ -796,6 +973,7 @@ final class AIChatModel: ObservableObject {
         if isError {
             self.chat = nil
             self.baseSampleParams = nil
+            self.activeThinkingState = nil
             self.invalidatePrefixCache()
         }
     }
@@ -810,7 +988,8 @@ final class AIChatModel: ObservableObject {
                 generationID: genID,
                 reason: is_error ? "Error / Aborted" : "Stopped (stop_word or user)",
                 isError: is_error,
-                allowRetryOnEmpty: false
+                allowRetryOnEmpty: false,
+                allowThinkingFallback: false
             )
             return
         }
@@ -824,6 +1003,7 @@ final class AIChatModel: ObservableObject {
         if is_error {
             self.chat = nil
             self.baseSampleParams = nil
+            self.activeThinkingState = nil
             self.invalidatePrefixCache()
         }
     }
@@ -986,24 +1166,16 @@ final class AIChatModel: ObservableObject {
             .replacingOccurrences(of: "\\(", with: "$")
             .replacingOccurrences(of: "\\)", with: "$")
 
-        // Убираем обратные кавычки вокруг формул вида `$ ... $` или `$$ ... $$`
         if let backtickMathRegex = try? NSRegularExpression(pattern: #"`(\${1,2}[^`\n]+\${1,2})`"#) {
             let range = NSRange(normalized.startIndex..., in: normalized)
             normalized = backtickMathRegex.stringByReplacingMatches(in: normalized, range: range, withTemplate: "$1")
         }
 
-        // Контроль нечётных разделителей $$
         let blockCount = normalized.components(separatedBy: "$$").count - 1
         if blockCount % 2 != 0 {
-            if isFinal {
-                // Если формула оборвалась в конце ответа, закрываем блок $$ чтобы карточка отрендерилась
-                normalized += "\n$$"
-            } else {
-                normalized += "\n$$"
-            }
+            normalized += "\n$$"
         }
 
-        // Контроль нечётных одиночных $ (вне $$)
         let withoutBlocks = normalized.replacingOccurrences(of: "$$", with: "")
         let inlineDollarCount = withoutBlocks.filter { $0 == "$" }.count
         if inlineDollarCount % 2 != 0 {
@@ -1252,8 +1424,6 @@ final class AIChatModel: ObservableObject {
             return
         }
 
-        // Если предыдущий ход был оборван LoopGuard/пользователем или ушёл в 0 токенов,
-        // сбрасываем KV-кэш на 0, чтобы повреждённый хвост не блокировал генерацию.
         if self.lastTerminationWasLoopOrAbort && chatModel.nPast > 0 {
             chatModel.rewindContext(toPos: 0)
             chatModel.nPast = 0
@@ -1280,7 +1450,7 @@ final class AIChatModel: ObservableObject {
 
         self.updateTopicShiftAndResetCacheIfNeeded(for: preliminaryRoute.effectiveQuery)
 
-        // Применяем динамические параметры сэмплирования под выбранную категорию
+        // Применяем динамические параметры сэмплирования и авто-переключение <think> под категорию
         self.applyGenerationOverrides(preliminaryRoute.generationOverrides)
 
         let generationID = UUID()
@@ -1356,7 +1526,6 @@ final class AIChatModel: ObservableObject {
         self.agenticProbeBuffer = ""
         self.pendingAgenticSearchQuery = nil
 
-        // Системный промпт вшивается строго на холодном старте (nPast == 0)
         let finalSystemPrompt: String? = (chatModel.nPast == 0) ? prefixBundle.systemPrompt : nil
         let groundedPrompt = finalUserPrompt
 
@@ -1384,6 +1553,7 @@ final class AIChatModel: ObservableObject {
 
         let imgPath: String? = (attachment_type == "img") ? attachment : nil
         let capturedSourcesFooter = sourcesFooter
+        let maxTokensBudget = preliminaryRoute.generationOverrides.maxTokens
 
         let streamLock = NSLock()
         var bufferedRawText = ""
@@ -1442,7 +1612,8 @@ final class AIChatModel: ObservableObject {
                             sourcesFooter: "",
                             reason: "Stopped (user)",
                             isError: false,
-                            allowRetryOnEmpty: false
+                            allowRetryOnEmpty: false,
+                            allowThinkingFallback: false
                         )
                         return
                     }
@@ -1459,7 +1630,8 @@ final class AIChatModel: ObservableObject {
                                 searchQuery: requestedSearchQuery,
                                 existingRagContext: dynamicCtx.supplementalContext,
                                 systemPrompt: finalSystemPrompt,
-                                imgPath: imgPath
+                                imgPath: imgPath,
+                                maxTokens: maxTokensBudget
                             )
                         }
                         return
@@ -1475,7 +1647,8 @@ final class AIChatModel: ObservableObject {
                 }
             },
             system_prompt: finalSystemPrompt,
-            img_path: imgPath
+            img_path: imgPath,
+            max_tokens: maxTokensBudget
         )
     }
 
@@ -1510,7 +1683,8 @@ final class AIChatModel: ObservableObject {
         searchQuery: String,
         existingRagContext: String,
         systemPrompt: String?,
-        imgPath: String?
+        imgPath: String?,
+        maxTokens: Int32
     ) async {
         guard self.activeGenerationID == generationID,
               !self.abortRequestedForCurrentGeneration,
@@ -1539,7 +1713,7 @@ final class AIChatModel: ObservableObject {
         let remainingChars = self.computeRemainingContextBudgetChars(
             contextTotal: chatModel.contextParams.context,
             nPast: chatModel.nPast,
-            reserveForReplyTokens: 512
+            reserveForReplyTokens: Int(maxTokens)
         )
         let webBlock = WebSearchService.buildPromptContext(
             snippets: webSnippets,
@@ -1640,7 +1814,8 @@ final class AIChatModel: ObservableObject {
                 }
             },
             system_prompt: followUpSystemPrompt,
-            img_path: imgPath
+            img_path: imgPath,
+            max_tokens: maxTokens
         )
     }
 
