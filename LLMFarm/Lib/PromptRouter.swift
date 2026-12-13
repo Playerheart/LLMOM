@@ -29,6 +29,7 @@ struct GenerationOverrides {
     let topP: Float
     let repeatPenalty: Float
     let maxTokens: Int32
+    let requiresThinking: Bool
 }
 
 struct PromptRouteResult {
@@ -154,24 +155,55 @@ final class PromptRouter {
             "Ты лаконичный ассистент. Дай самый вероятный краткий ответ по умолчанию без лишних наводящих вопросов; задай один короткий вопрос о цели только если пользователь прислал набор параметров без какого-либо действия."
     ]
 
-    static func generationOverrides(for category: PromptCategory) -> GenerationOverrides {
+    static func generationOverrides(
+        for category: PromptCategory,
+        query: String = "",
+        entityCount: Int = 0
+    ) -> GenerationOverrides {
+        let lower = query.lowercased()
+        let isComplexCalculation = category == .calculationCheck && (
+            query.count > 110
+            || entityCount >= 3
+            || query.filter({ $0 == "?" }).count >= 2
+            || lower.contains("докажи")
+            || lower.contains("выведи")
+            || lower.contains("с учётом")
+            || lower.contains("с учетом")
+        )
+
         switch category {
         case .calculationCheck:
-            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.05, maxTokens: 600)
+            if isComplexCalculation {
+                return GenerationOverrides(temperature: 0.14, topP: 0.88, repeatPenalty: 1.05, maxTokens: 1450, requiresThinking: true)
+            }
+            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.05, maxTokens: 600, requiresThinking: false)
+
         case .detailedBreakdownYes:
-            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1200)
-        case .codeWrite, .codeDebug, .codeReviewRefactor:
-            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.05, maxTokens: 1400)
+            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1400, requiresThinking: true)
+
+        case .codeDebug:
+            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.05, maxTokens: 1600, requiresThinking: true)
+
+        case .codeWrite, .codeReviewRefactor:
+            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.05, maxTokens: 1400, requiresThinking: false)
+
         case .ragDocumentQA, .factWebFresh:
-            return GenerationOverrides(temperature: 0.08, topP: 0.80, repeatPenalty: 1.05, maxTokens: 750)
+            return GenerationOverrides(temperature: 0.08, topP: 0.80, repeatPenalty: 1.05, maxTokens: 750, requiresThinking: false)
+
         case .explanationConcept, .textRewriteEdit:
-            return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 650)
-        case .comparisonTradeoffs, .multiPartComplex, .planningSteps, .continuation:
-            return GenerationOverrides(temperature: 0.32, topP: 0.90, repeatPenalty: 1.10, maxTokens: 1000)
+            return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 650, requiresThinking: false)
+
+        case .multiPartComplex:
+            return GenerationOverrides(temperature: 0.30, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1600, requiresThinking: true)
+
+        case .comparisonTradeoffs, .planningSteps, .continuation:
+            return GenerationOverrides(temperature: 0.32, topP: 0.90, repeatPenalty: 1.10, maxTokens: 1050, requiresThinking: false)
+
         case .greetingCasual:
-            return GenerationOverrides(temperature: 0.70, topP: 0.92, repeatPenalty: 1.12, maxTokens: 160)
+            return GenerationOverrides(temperature: 0.70, topP: 0.92, repeatPenalty: 1.12, maxTokens: 160, requiresThinking: false)
+
         case .ambiguousClarify:
-            return GenerationOverrides(temperature: 0.25, topP: 0.88, repeatPenalty: 1.08, maxTokens: 250)
+            return GenerationOverrides(temperature: 0.25, topP: 0.88, repeatPenalty: 1.08, maxTokens: 250, requiresThinking: false)
         }
     }
 
@@ -362,7 +394,7 @@ final class PromptRouter {
                     offersDetailedBreakdown: false,
                     activeEntitiesSummary: formatEntities(entityContext?.entities, subject: entityContext?.subjectEntity),
                     didResetTopicContext: false,
-                    generationOverrides: Self.generationOverrides(for: .detailedBreakdownYes)
+                    generationOverrides: Self.generationOverrides(for: .detailedBreakdownYes, query: offer.sourceQuery)
                 )
             } else if consumePendingStates {
                 pendingBreakdownOffer = nil
@@ -386,7 +418,7 @@ final class PromptRouter {
                 offersDetailedBreakdown: false,
                 activeEntitiesSummary: nil,
                 didResetTopicContext: hadContext,
-                generationOverrides: Self.generationOverrides(for: .greetingCasual)
+                generationOverrides: Self.generationOverrides(for: .greetingCasual, query: trimmed)
             )
         }
 
@@ -412,7 +444,7 @@ final class PromptRouter {
                 offersDetailedBreakdown: false,
                 activeEntitiesSummary: formatEntities(entityContext?.entities, subject: entityContext?.subjectEntity),
                 didResetTopicContext: false,
-                generationOverrides: Self.generationOverrides(for: .continuation)
+                generationOverrides: Self.generationOverrides(for: .continuation, query: trimmed)
             )
         }
 
@@ -473,7 +505,7 @@ final class PromptRouter {
                 offersDetailedBreakdown: false,
                 activeEntitiesSummary: formatEntities(newEntities, subject: nil),
                 didResetTopicContext: hadPrevious,
-                generationOverrides: Self.generationOverrides(for: .ambiguousClarify)
+                generationOverrides: Self.generationOverrides(for: .ambiguousClarify, query: trimmed, entityCount: newEntities.count)
             )
         }
 
@@ -504,7 +536,7 @@ final class PromptRouter {
                 offersDetailedBreakdown: false,
                 activeEntitiesSummary: formatEntities(mergedEntities, subject: activeSubject),
                 didResetTopicContext: false,
-                generationOverrides: Self.generationOverrides(for: targetCategory)
+                generationOverrides: Self.generationOverrides(for: targetCategory, query: trimmed, entityCount: mergedEntities.count)
             )
         }
 
@@ -591,7 +623,7 @@ final class PromptRouter {
             offersDetailedBreakdown: finalCategory == .calculationCheck && shouldOfferDetailedBreakdown(for: trimmed),
             activeEntitiesSummary: formatEntities(mergedEntities, subject: activeSubject),
             didResetTopicContext: didResetTopicContext,
-            generationOverrides: Self.generationOverrides(for: finalCategory)
+            generationOverrides: Self.generationOverrides(for: finalCategory, query: effectiveTopic, entityCount: mergedEntities.count)
         )
     }
 
@@ -1055,7 +1087,7 @@ final class PromptRouter {
             let safeTopic = (previousUserQuery.isEmpty || isExplicitAffirmation(previousUserQuery.lowercased()))
                 ? "текущий расчёт"
                 : previousUserQuery
-            let tail = String(previousAssistantAnswer.suffix(320))
+            let tail = String(previousAssistantAnswer.suffix(360))
                 .replacingOccurrences(of: "0000000000", with: "0...0")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !tail.isEmpty {
