@@ -10,7 +10,22 @@ public final class AI {
     public var model: LLaMa? = nil
     public var modelPath: String
     public var chatName: String
-    public var flagExit: Bool = false
+
+    private let exitLock = NSLock()
+    private var _flagExit: Bool = false
+
+    public var flagExit: Bool {
+        get {
+            exitLock.lock()
+            defer { exitLock.unlock() }
+            return _flagExit
+        }
+        set {
+            exitLock.lock()
+            _flagExit = newValue
+            exitLock.unlock()
+        }
+    }
 
     private let inferenceQueue = DispatchQueue(
         label: "com.llmfarm.core.inference",
@@ -45,7 +60,8 @@ public final class AI {
         _ infoCallback: ((String) -> Void)? = nil,
         _ completionCallback: @escaping (String) -> Void,
         system_prompt: String? = nil,
-        img_path: String? = nil
+        img_path: String? = nil,
+        max_tokens: Int32? = nil
     ) {
         guard let mdl = self.model else {
             completionCallback("")
@@ -58,6 +74,7 @@ public final class AI {
             mdl.generate(
                 prompt: message,
                 systemPrompt: system_prompt,
+                maxTokens: max_tokens,
                 shouldExit: { [weak self] in
                     self?.flagExit ?? true
                 },
