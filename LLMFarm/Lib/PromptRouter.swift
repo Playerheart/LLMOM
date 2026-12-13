@@ -81,7 +81,7 @@ final class PromptRouter {
     private static let decisionAndAssumptionsPolicy = """
     ПРАВИЛА ПРИНЯТИЯ РЕШЕНИЙ И ДОПУЩЕНИЙ:
     1. Запрещено останавливать ответ ради уточняющих вопросов, если данных достаточно для базового решения.
-    2. Если второстепенный параметр не указан (например, материал жилы, температура, среда), прими стандартное или безопасное значение по умолчанию, выполни задачу и зафиксируй допущение одной строкой: «Допущение: [параметр = значение]».
+    2. Если второстепенный параметр не указан (например, материал жилы, температура, среда), прими стандартное или безопасное значение по умолчанию, выполни задачу и зафиксируй допущение одной строкой в формате: «Допущение: [параметр = значение]».
     3. В конце ответа разрешена максимум ОДНА строка предложения следующего шага или подробного разбора. Списки вопросов запрещены.
     """
 
@@ -114,7 +114,7 @@ final class PromptRouter {
             """,
 
         .codeDebug:
-            "Ты инженер по отладке. Сначала кратко укажи вероятную причину ошибки, затем дай точное исправление и отметь, что именно изменено. Не задавай лишних вопросов, если ошибку можно исправить по имеющемуся коду.",
+            "Ты инженер по отладке. Сначала укажи вероятную причину ошибки, затем дай точное исправление и отметь, что именно изменено. Не задавай лишних вопросов, если ошибку можно исправить по имеющемуся коду.",
 
         .codeReviewRefactor:
             "Ты технический ревьюер. Выдели слабые места (читаемость, безопасность, производительность, крайние случаи) и предложи улучшенный вариант с сохранением логики.",
@@ -444,7 +444,6 @@ final class PromptRouter {
             }
             if let oldSubj = existing.subjectEntity {
                 if let freshSubj = newSubject, freshSubj.lowercased() != oldSubj.lowercased() {
-                    // При сравнении сохраняем оба объекта в связке, не затирая первый
                     activeSubject = "\(oldSubj) vs \(freshSubj)"
                 } else {
                     activeSubject = oldSubj
@@ -496,7 +495,7 @@ final class PromptRouter {
                 enrichedUserPrompt = """
                 Тема из диалога: \(resolvedTopic)
                 Уточнение пользователя: \(trimmed)
-                Раскрой тему полностью: дай точную словесную формулировку, математическую формулу (если применима) с расшифровкой всех величин и единиц измерения, а также короткий пример.
+                Раскрой тему полностью: дай точную формулировку и ключевые факты (а при необходимости — формулу с расшифровкой величин) без лишней воды.
                 """
             } else {
                 enrichedUserPrompt = "Тема из диалога: \(resolvedTopic)\nУточнение пользователя: \(trimmed)"
@@ -565,7 +564,19 @@ final class PromptRouter {
         }
 
         let sys = resolveSystemPrompt(category: finalCategory, custom: customSystemPrompt)
-        let effectiveTopic = isContextFollowUp ? (entityContext?.baseTopicQuery ?? previousUserQuery) : trimmed
+        // Если пользователь переуточняет термин в новой области (например: «Что такое УЗДП в электрике» после медицины),
+        // эффективным запросом остаётся именно текущий уточнённый вопрос `trimmed`.
+        let effectiveTopic: String
+        if isContextFollowUp {
+            if lower.hasPrefix("что такое ") || lower.hasPrefix("кто такой ") {
+                effectiveTopic = trimmed
+            } else {
+                effectiveTopic = entityContext?.baseTopicQuery ?? trimmed
+            }
+        } else {
+            effectiveTopic = trimmed
+        }
+
         let usr = buildUserPrompt(
             category: finalCategory,
             query: trimmed,
@@ -642,7 +653,6 @@ final class PromptRouter {
 
     private func isBareParametersWithoutGoal(trimmed: String, lower: String, entities: [String: String]) -> Bool {
         guard !entities.isEmpty else { return false }
-        // Исключаем ИТ-логи/тайминги без электротехнических/механических параметров
         let itLogMarkers = ["мс", "ms", "fps", "мб", "гб", "ram", "cpu", "gpu", "токен"]
         if itLogMarkers.contains(where: { lower.contains($0) }) {
             return false
@@ -864,7 +874,7 @@ final class PromptRouter {
         let conceptMarkers = [
             "закон", "правило", "принцип", "теорема", "эффект", "явление", "формула",
             "определение", "понятие", "битва", "война", "препарат", "нация", "государство",
-            "революция", "эпоха", "культура", "традиция", "феномен", "термин"
+            "революция", "эпоха", "культура", "традиция", "феномен", "термин", "каганат"
         ]
         if isShortTermLookup && (conceptMarkers.contains(where: { lower.contains($0) }) || subjectEntity != nil) {
             s[.explanationConcept, default: 0] += 0.55
@@ -881,7 +891,8 @@ final class PromptRouter {
             "определен", "трактовк", "дозировк", "совместим", "последстви", "причин",
             "предпосыл", "итог", "значен", "роль ", "давай обсудим", "обсудим", "поговорим",
             "расскажи", "истор", "создан", "формирован", "возникновен", "становлен",
-            "в каком году", "когда начался", "с чего начался", "какие были"
+            "в каком году", "когда начался", "с чего начался", "какие были",
+            "составь список", "список событий", "хронолог", "от появления", "до исчезновения"
         ]
         for w in explainWords where lower.contains(w) {
             s[.explanationConcept, default: 0] += 0.26
