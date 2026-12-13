@@ -91,10 +91,18 @@ final class ChatMemoryManager {
             cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
         } else if let thinkClose = cleaned.range(of: "</think>") {
             cleaned.removeSubrange(cleaned.startIndex..<thinkClose.upperBound)
+        } else if let thinkOpen = cleaned.range(of: "<think>") {
+            // Защита от попадания незакрытого <think>-черновика в историю диалога
+            cleaned.removeSubrange(thinkOpen.lowerBound..<cleaned.endIndex)
         }
 
         if let footerRange = cleaned.range(of: "\n\n*🔎") {
             cleaned = String(cleaned[..<footerRange.lowerBound])
+        }
+
+        let controlMarkers = ["<|im_end|>", "<|im_start|>", "</s>"]
+        for marker in controlMarkers {
+            cleaned = cleaned.replacingOccurrences(of: marker, with: "")
         }
 
         return cleaned
@@ -244,7 +252,8 @@ final class ChatMemoryManager {
         }
 
         if let lastAssistant = turns.last(where: { $0.role == "assistant" }) {
-            let recentEntities = extractNamedEntities(from: lastAssistant.text)
+            let cleanAssistant = cleanForMemory(lastAssistant.text)
+            let recentEntities = extractNamedEntities(from: cleanAssistant)
                 .filter { !currentLower.contains($0.lowercased()) }
             if !recentEntities.isEmpty {
                 return recentEntities.prefix(2).joined(separator: " ")
@@ -280,17 +289,19 @@ final class ChatMemoryManager {
             turns.removeLast()
         }
         if let last = turns.last,
-           last.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedQuery {
+           cleanForMemory(last.text).lowercased() == normalizedQuery {
             turns.removeLast()
         }
 
-        // Схлопываем подряд идущие реплики одинаковой роли, чтобы не ломать ChatML-шаблон
         var alternatingTurns: [ChatMemoryTurn] = []
         for turn in turns {
-            if let prev = alternatingTurns.last, prev.role == turn.role {
-                alternatingTurns[alternatingTurns.count - 1] = turn
+            let sanitizedText = cleanForMemory(turn.text)
+            guard !sanitizedText.isEmpty else { continue }
+            let sanitizedTurn = ChatMemoryTurn(id: turn.id, role: turn.role, text: sanitizedText, timestamp: turn.timestamp)
+            if let prev = alternatingTurns.last, prev.role == sanitizedTurn.role {
+                alternatingTurns[alternatingTurns.count - 1] = sanitizedTurn
             } else {
-                alternatingTurns.append(turn)
+                alternatingTurns.append(sanitizedTurn)
             }
         }
 
@@ -301,10 +312,13 @@ final class ChatMemoryManager {
         var currentLength = 0
 
         if !record.rollingSummary.isEmpty {
-            let summaryLine = "Краткая память ранних ходов: \(DocumentClauseParser.truncateAtWordBoundary(record.rollingSummary, maxChars: max(180, maxChars / 3)))"
-            if summaryLine.count < maxChars {
-                parts.append(summaryLine)
-                currentLength += summaryLine.count + 2
+            let cleanSummary = cleanForMemory(record.rollingSummary)
+            if !cleanSummary.isEmpty {
+                let summaryLine = "Краткая память ранних ходов: \(DocumentClauseParser.truncateAtWordBoundary(cleanSummary, maxChars: max(180, maxChars / 3)))"
+                if summaryLine.count < maxChars {
+                    parts.append(summaryLine)
+                    currentLength += summaryLine.count + 2
+                }
             }
         }
 
