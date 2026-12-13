@@ -72,6 +72,25 @@ enum ModelPresetDetector {
         return lower.contains("deepthought") || lower.contains("-stem") || lower.contains("_stem") || lower.contains("stem-")
     }
 
+    /// Проверяет, находится ли рядом с основной моделью файл визуального проектора (`mmproj`)
+    static func hasCompanionMMProj(fileName: String, filePath: String? = nil) -> Bool {
+        guard let path = filePath, !path.isEmpty else { return false }
+        let modelURL = URL(fileURLWithPath: path)
+        let folderURL = modelURL.deletingLastPathComponent()
+        let basePrefix = modelURL.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "-Q4_K_M", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "-Q8_0", with: "", options: .caseInsensitive)
+            .lowercased()
+
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: folderURL.path) else {
+            return false
+        }
+        return files.contains { item in
+            let lower = item.lowercased()
+            return lower.contains("mmproj") && lower.hasSuffix(".gguf") && (lower.contains("qwen3.5") || lower.contains(basePrefix.prefix(12)))
+        }
+    }
+
     static func detect(
         from fileName: String,
         filePath: String? = nil,
@@ -79,14 +98,26 @@ enum ModelPresetDetector {
     ) -> DetectedModelPreset {
         let lower = fileName.lowercased()
         let deviceCtx = deviceContextLength()
-        let isVL = lower.contains("-vl") || lower.contains("_vl") || lower.contains("llava") || lower.contains("minicpm-v")
+        let hasCompanionVision = hasCompanionMMProj(fileName: fileName, filePath: filePath)
+        let isVL = lower.contains("-vl") || lower.contains("_vl") || lower.contains("llava") || lower.contains("minicpm-v") || hasCompanionVision
         let isMTP = hasMTPSupport(fileName: fileName, filePath: filePath)
         let isSTEM = isSTEMReasoningModel(fileName: fileName)
 
         if isSTEM {
-            let resolvedThinking = enableThinking ?? false
+            let defaultThinking = isMTP || isSTEM
+            let resolvedThinking = enableThinking ?? defaultThinking
+            let stemFamily: String
+            if isMTP && isVL {
+                stemFamily = "STEM Vision (draft-mtp)"
+            } else if isMTP {
+                stemFamily = "STEM (draft-mtp)"
+            } else if isVL {
+                stemFamily = "STEM Vision"
+            } else {
+                stemFamily = "STEM Reasoning"
+            }
             return DetectedModelPreset(
-                familyName: isMTP ? "STEM (draft-mtp)" : "STEM Reasoning",
+                familyName: stemFamily,
                 templateName: "ChatML",
                 promptFormat: qwen3PromptFormat(enableThinking: resolvedThinking),
                 reversePrompt: "<|im_end|>",
@@ -105,7 +136,7 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: true,
-                autoEnableThinking: false,
+                autoEnableThinking: defaultThinking,
                 supportsDraftMTP: isMTP,
                 draftNMax: isMTP ? 4 : 0,
                 draftPMin: 0.75,
@@ -114,7 +145,8 @@ enum ModelPresetDetector {
         }
 
         if lower.contains("qwen3") || lower.contains("qwen-3") {
-            let resolvedThinking = enableThinking ?? false
+            let defaultThinking = isMTP
+            let resolvedThinking = enableThinking ?? defaultThinking
             return DetectedModelPreset(
                 familyName: isVL ? "Qwen 3.5 VL" : (isMTP ? "Qwen 3.5 (MTP)" : "Qwen 3.5"),
                 templateName: "ChatML",
@@ -135,7 +167,7 @@ enum ModelPresetDetector {
                 recommendedContext: deviceCtx,
                 kvCacheType: "Q8_0",
                 supportsThinking: true,
-                autoEnableThinking: false,
+                autoEnableThinking: defaultThinking,
                 supportsDraftMTP: isMTP,
                 draftNMax: isMTP ? 4 : 0,
                 draftPMin: 0.75,
