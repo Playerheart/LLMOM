@@ -54,12 +54,14 @@ final class AIChatModel: ObservableObject {
     private var activeRouteResult: PromptRouteResult? = nil
     private var baseSampleParams: ModelSampleParams? = nil
     private var activeThinkingState: Bool? = nil
+    private var activeSystemRoleSignature: String = ""
 
     // Семантическая карта диалога и документов
     private let semanticMap = SemanticContextMapManager()
     private var activeTurnUserQuery: String = ""
     private var rawUserInputForRetry: String = ""
     private var emptyGenerationRetryCount: Int = 0
+    private var isRetryWithoutColdHistory: Bool = false
 
     // Кэш стабильного префикса (системный промпт + паспорт активных RAG-документов)
     private var cachedPrefix: CachedPrefixPayload? = nil
@@ -103,7 +105,7 @@ final class AIChatModel: ObservableObject {
     @Published var ragDocuments: [RAGDocumentRecord] = []
 
     private static let defaultAssistantSystemPrompt =
-        "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, оформляя ответ в аккуратный Markdown. Опирайся только на проверенные факты и не выдумывай данные."
+        "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай строго на русском языке чётко и по делу, оформляя ответ в аккуратный Markdown. Опирайся только на проверенные факты и не выдумывай данные."
 
     private static let agenticWebSearchSystemInstruction =
         "\n[ПРАВИЛО ВЕБ-ПОИСКА: Если для точного ответа тебе не хватает актуальных событий, свежих курсов/цен или точных дат — не выдумывай, а выведи в самом начале строго одну команду: [SEARCH: точный запрос]. Если твоих знаний достаточно — отвечай сразу по существу без команды.]"
@@ -123,6 +125,7 @@ final class AIChatModel: ObservableObject {
 
     public func invalidatePrefixCache() {
         cachedPrefix = nil
+        activeSystemRoleSignature = ""
         lastTurnSnippetSignatures.removeAll()
         turnsSinceLastHeavyContext = 0
         previousTurnTopicLemmas.removeAll()
@@ -186,6 +189,7 @@ final class AIChatModel: ObservableObject {
                 chatModel.rewindContext(toPos: 0)
                 chatModel.nPast = 0
                 self.cachedPrefix = nil
+                self.activeSystemRoleSignature = ""
                 self.lastUserQueryNormalized = ""
                 self.nPastBeforeLastTurn = 0
             }
@@ -203,7 +207,7 @@ final class AIChatModel: ObservableObject {
         defer { messages_lock.unlock() }
         for msg in messages.reversed() {
             if msg.sender == .system {
-                let clean = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = sanitizeAssistantResponse(msg.text)
                 if !clean.isEmpty {
                     return clean
                 }
@@ -286,6 +290,7 @@ final class AIChatModel: ObservableObject {
         self.state_dump_path = get_state_path_by_chat_name(newChatFileName) ?? ""
         self.ragIndexLoaded = false
         self.emptyGenerationRetryCount = 0
+        self.isRetryWithoutColdHistory = false
         self.rawUserInputForRetry = ""
         self.lastUserQueryNormalized = ""
         self.nPastBeforeLastTurn = 0
@@ -463,6 +468,7 @@ final class AIChatModel: ObservableObject {
         self.Title = chat_selection["title"] ?? ""
         self.is_mmodal = chat_selection["mmodal"] == "1"
         self.emptyGenerationRetryCount = 0
+        self.isRetryWithoutColdHistory = false
         self.rawUserInputForRetry = ""
         self.lastUserQueryNormalized = ""
         self.nPastBeforeLastTurn = 0
@@ -494,7 +500,10 @@ final class AIChatModel: ObservableObject {
             if msg.sender == .user {
                 lastUser = msg.text
             } else if msg.sender == .system && !msg.text.isEmpty {
-                self.semanticMap.indexAssistantResponse(userQuery: lastUser, assistantResponse: msg.text)
+                let clean = sanitizeAssistantResponse(msg.text)
+                if !clean.isEmpty {
+                    self.semanticMap.indexAssistantResponse(userQuery: lastUser, assistantResponse: clean)
+                }
             }
         }
     }
@@ -583,6 +592,7 @@ final class AIChatModel: ObservableObject {
         self.baseSampleParams = sampleParams
         self.activeThinkingState = nil
         self.cachedPrefix = nil
+        self.activeSystemRoleSignature = ""
     }
 
     public func load_model_by_chat_name_prepare(
@@ -600,6 +610,7 @@ final class AIChatModel: ObservableObject {
         self.chat = nil
         self.baseSampleParams = nil
         self.activeThinkingState = nil
+        self.activeSystemRoleSignature = ""
         self.cachedPrefix = nil
         self.lastTurnSnippetSignatures.removeAll()
         self.turnsSinceLastHeavyContext = 0
@@ -757,7 +768,7 @@ final class AIChatModel: ObservableObject {
         Ключевые выкладки из черновика расчёта:
         \(condensedThoughts)
 
-        Сразу сформулируй чёткий, полный и готовый итоговый ответ для пользователя без внутренних рассуждений.
+        Сразу сформулируй чёткий, полный и готовый итоговый ответ для пользователя на русском языке без внутренних рассуждений.
         """
 
         let streamLock = NSLock()
@@ -915,12 +926,15 @@ final class AIChatModel: ObservableObject {
             )
             if allowRetryOnEmpty && self.emptyGenerationRetryCount < 1 {
                 self.emptyGenerationRetryCount += 1
+                self.isRetryWithoutColdHistory = true
                 let retryQuery = self.rawUserInputForRetry.isEmpty ? self.activeTurnUserQuery : self.rawUserInputForRetry
                 let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && currentRoute?.category != .greetingCasual
                 if let existingModel = self.chat?.model {
                     existingModel.rewindContext(toPos: 0)
                     existingModel.nPast = 0
+                    self.promptRouter.resetState()
                     self.cachedPrefix = nil
+                    self.activeSystemRoleSignature = ""
                     self.lastUserQueryNormalized = ""
                     self.nPastBeforeLastTurn = 0
                     self.lastTerminationWasLoopOrAbort = true
@@ -939,11 +953,13 @@ final class AIChatModel: ObservableObject {
                     return
                 }
             }
+            self.isRetryWithoutColdHistory = false
             self.state = .completed
             return
         }
 
         self.emptyGenerationRetryCount = 0
+        self.isRetryWithoutColdHistory = false
         self.state = isError ? .none : .completed
 
         if let last_message = finalizedMessage {
@@ -1315,12 +1331,19 @@ final class AIChatModel: ObservableObject {
             "курс", "цена", "стоимость", "погода", "новости", "события", "выиграл", "счёт",
             "закон", "приказ", "кодекс", "статья", "когда вышел", "релиз", "версия",
             "кто такой", "кто такая", "где находится", "адрес", "телефон", "сайт",
-            "2024", "2025", "2026", "сегодня", "вчера", "сейчас", "актуальн", "последн"
+            "2024", "2025", "2026", "сегодня", "вчера", "сейчас", "актуальн", "последн",
+            "поищи", "найди в интернете", "загугли", "стихотворение"
         ]
-        if externalFactMarkers.contains(where: { lower.contains($0) }) {
-            return true
-        }
-        return false
+        return externalFactMarkers.contains(where: { lower.contains($0) })
+    }
+
+    private func hasExplicitWebLookupIntent(_ query: String) -> Bool {
+        let lower = query.lowercased()
+        let explicitTriggers = [
+            "поищи в интернете", "найди в интернете", "поищи в сети", "найди в сети",
+            "загугли", "пробей в сети", "из интернета", "в интернете"
+        ]
+        return explicitTriggers.contains { lower.contains($0) }
     }
 
     public func Send(
@@ -1342,6 +1365,7 @@ final class AIChatModel: ObservableObject {
 
         if append_user_message {
             self.rawUserInputForRetry = in_text
+            self.isRetryWithoutColdHistory = false
             let userMsg = Message(
                 sender: .user,
                 state: .typed,
@@ -1387,8 +1411,9 @@ final class AIChatModel: ObservableObject {
             return
         }
 
+        let autoTriggeredWeb = hasExplicitWebLookupIntent(in_text) || hasExplicitWebLookupIntent(preliminaryRoute.effectiveQuery)
         let effectiveUseRag = (preliminaryRoute.category == .greetingCasual) ? false : useRag
-        let effectiveUseWebSearch = (preliminaryRoute.category == .greetingCasual) ? false : useWebSearch
+        let effectiveUseWebSearch = (preliminaryRoute.category == .greetingCasual) ? false : (useWebSearch || autoTriggeredWeb)
 
         if self.chat == nil {
             self.load_progress = 0.0
@@ -1427,18 +1452,24 @@ final class AIChatModel: ObservableObject {
         if self.lastTerminationWasLoopOrAbort && chatModel.nPast > 0 {
             chatModel.rewindContext(toPos: 0)
             chatModel.nPast = 0
+            self.activeSystemRoleSignature = ""
             self.lastUserQueryNormalized = ""
             self.nPastBeforeLastTurn = 0
             self.lastTerminationWasLoopOrAbort = false
         }
 
-        let prevCategory = self.activeRouteResult?.category
-        if chatModel.nPast > 0 && prevCategory == .calculationCheck
-            && (preliminaryRoute.category == .detailedBreakdownYes || preliminaryRoute.category == .explanationConcept) {
-            chatModel.rewindContext(toPos: 0)
-            chatModel.nPast = 0
-            self.lastUserQueryNormalized = ""
-            self.nPastBeforeLastTurn = 0
+        // Обновляем KV-кэш при кардинальной смене системной роли (например, с Greeting на Инженерный расчёт или RAG)
+        let nextRoleSignature = "\(preliminaryRoute.category.rawValue)|\(preliminaryRoute.systemPrompt.hashValue)"
+        if chatModel.nPast > 0 && !self.activeSystemRoleSignature.isEmpty && self.activeSystemRoleSignature != nextRoleSignature {
+            let prevCategory = self.activeRouteResult?.category
+            let isSameSpecialtyFamily = (prevCategory == .calculationCheck && preliminaryRoute.category == .detailedBreakdownYes)
+            if !isSameSpecialtyFamily {
+                chatModel.rewindContext(toPos: 0)
+                chatModel.nPast = 0
+                self.cachedPrefix = nil
+                self.lastUserQueryNormalized = ""
+                self.nPastBeforeLastTurn = 0
+            }
         }
 
         let normalizedCurrentQuery = preliminaryRoute.effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1487,18 +1518,19 @@ final class AIChatModel: ObservableObject {
             preferredPageHint = branch?.pageHint
         }
 
-        let requiresImmediateWeb = effectiveUseWebSearch && self.queryRequiresImmediateFreshness(preliminaryRoute.effectiveQuery)
+        let requiresImmediateWeb = effectiveUseWebSearch && (autoTriggeredWeb || self.queryRequiresImmediateFreshness(preliminaryRoute.effectiveQuery))
         let enableAgenticProbe = effectiveUseWebSearch && !requiresImmediateWeb && self.shouldOfferAgenticWebSearch(for: preliminaryRoute.effectiveQuery)
 
         let passportBudget = activeDocs.isEmpty ? 0 : min(700, dynamicBudgetChars / 5)
         let remainingForTurnContext = max(320, dynamicBudgetChars - passportBudget)
+        let includeColdHistory = (chatModel.nPast == 0) && !self.isRetryWithoutColdHistory
         let dynamicCtx = await self.prepareDynamicContext(
             query: preliminaryRoute.effectiveQuery,
             isCasual: preliminaryRoute.category == .greetingCasual,
             isBreakdownYes: preliminaryRoute.category == .detailedBreakdownYes,
             useRag: effectiveUseRag,
             useWebSearch: requiresImmediateWeb,
-            isColdStart: chatModel.nPast == 0,
+            isColdStart: includeColdHistory,
             prefixPassportBlock: "",
             preferredPageHint: preferredPageHint,
             semanticHint: semanticHint,
@@ -1516,7 +1548,7 @@ final class AIChatModel: ObservableObject {
         let prefixBundle = self.resolveCachedPrefix(
             rawSystemPrompt: preliminaryRoute.systemPrompt,
             includeWebSearchInstruction: enableAgenticProbe && chatModel.nPast == 0,
-            maxSystemChars: max(960, dynamicBudgetChars / 3),
+            maxSystemChars: max(1200, dynamicBudgetChars / 2),
             activeDocs: activeDocs,
             passportBudgetChars: passportBudget
         )
@@ -1527,6 +1559,9 @@ final class AIChatModel: ObservableObject {
         self.pendingAgenticSearchQuery = nil
 
         let finalSystemPrompt: String? = (chatModel.nPast == 0) ? prefixBundle.systemPrompt : nil
+        if chatModel.nPast == 0 {
+            self.activeSystemRoleSignature = nextRoleSignature
+        }
         let groundedPrompt = finalUserPrompt
 
         var sourcesFooter = ""
@@ -1657,7 +1692,7 @@ final class AIChatModel: ObservableObject {
         let immediateTriggers = [
             "сегодня", "сейчас", "вчера", "погода", "курс доллара", "курс евро", "курс валют",
             "новости", "последние события", "свежие данные", "в 2025", "в 2026", "2025 год", "2026 год",
-            "кто выиграл", "счёт матча", "актуальная цена", "сколько сейчас стоит"
+            "кто выиграл", "счёт матча", "актуальная цена", "сколько сейчас стоит", "стихотворение"
         ]
         return immediateTriggers.contains { lower.contains($0) }
     }
@@ -2030,9 +2065,12 @@ final class AIChatModel: ObservableObject {
             cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
         } else if let thinkClose = cleaned.range(of: "</think>") {
             cleaned.removeSubrange(cleaned.startIndex..<thinkClose.upperBound)
+        } else if let thinkOpen = cleaned.range(of: "<think>") {
+            // Если блок <think> оборвался по таймауту/лимиту без закрывающего тега — вырезаем хвост
+            cleaned.removeSubrange(thinkOpen.lowerBound..<cleaned.endIndex)
         }
 
-        let turnLeakMarkers = ["\nUser:", "\nAssistant:", "\nПользователь:", "\nАссистент:", "<|im_end|>", "</s>"]
+        let turnLeakMarkers = ["\nUser:", "\nAssistant:", "\nПользователь:", "\nАссистент:", "<|im_end|>", "<|im_start|>", "</s>"]
         for marker in turnLeakMarkers {
             if let range = cleaned.range(of: marker) {
                 cleaned = String(cleaned[..<range.lowerBound])
