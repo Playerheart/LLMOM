@@ -1,1109 +1,1813 @@
 //
-//  PromptRouter.swift
+//  AIChatModel.swift
 //  LLMFarm
 //
 
 import Foundation
+import SwiftUI
 import NaturalLanguage
+import SimilaritySearchKit
+import SimilaritySearchKitDistilbert
+import SimilaritySearchKitMiniLMAll
+import SimilaritySearchKitMiniLMMultiQA
+import llmfarm_core
 
-enum PromptCategory: String, CaseIterable {
-    case greetingCasual = "greeting_casual"
-    case calculationCheck = "calculation_check"
-    case detailedBreakdownYes = "detailed_breakdown_yes"
-    case continuation = "continuation"
-    case codeWrite = "code_write"
-    case codeDebug = "code_debug"
-    case codeReviewRefactor = "code_review_refactor"
-    case ragDocumentQA = "rag_document_qa"
-    case comparisonTradeoffs = "comparison_tradeoffs"
-    case explanationConcept = "explanation_concept"
-    case textRewriteEdit = "text_rewrite_edit"
-    case planningSteps = "planning_steps"
-    case factWebFresh = "fact_web_fresh"
-    case multiPartComplex = "multi_part_complex"
-    case ambiguousClarify = "ambiguous_clarify"
-}
+@MainActor
+final class AIChatModel: ObservableObject {
 
-struct GenerationOverrides {
-    let temperature: Float
-    let topP: Float
-    let repeatPenalty: Float
-    let maxTokens: Int32
-}
+    enum State {
+        case none
+        case loading
+        case ragIndexLoading
+        case ragSearch
+        case webSearch
+        case completed
+    }
 
-struct PromptRouteResult {
-    let category: PromptCategory
-    let systemPrompt: String
-    let userPrompt: String
-    let effectiveQuery: String
-    let immediateReplyText: String?
-    let scores: [PromptCategory: Double]
-    let offersDetailedBreakdown: Bool
-    let activeEntitiesSummary: String?
-    let didResetTopicContext: Bool
-    let generationOverrides: GenerationOverrides
-}
+    private struct CachedPrefixPayload {
+        let signature: String
+        let systemPrompt: String
+        let passportBlock: String
+    }
 
-private struct PendingBreakdownOfferState {
-    let sourceQuery: String
-    let lastAnswer: String
-    let topicLemmas: Set<String>
-}
+    public var chat: AI?
+    public var modelURL: String = ""
+    public var numberOfTokens = 0
+    public var total_sec = 0.0
+    public var action_button_icon = "paperplane"
+    public var model_loading = false
+    public var model_name = ""
+    public var chat_name = ""
+    public var start_predicting_time = DispatchTime.now()
+    public var tok_sec: Double = 0.0
+    public var ragIndexLoaded: Bool = false
 
-/// Контекстный якорь сущностей для наследования и частичной замены параметров (Context Patching)
-private struct ActiveEntityContext {
-    var domain: PromptCategory
-    var subjectEntity: String?
-    var baseTopicQuery: String
-    var lastResolvedQuery: String
-    var topicLemmas: Set<String>
-    var entities: [String: String]
-}
+    private var state_dump_path: String = ""
+    private var title_backup = ""
+    private var messages_lock = NSLock()
+    private var activeGenerationID: UUID? = nil
+    private var abortRequestedForCurrentGeneration: Bool = false
 
-final class PromptRouter {
+    // Интеллектуальный маршрутизатор категорий и состояний
+    private let promptRouter = PromptRouter()
+    private var activeRouteResult: PromptRouteResult? = nil
+    private var baseSampleParams: ModelSampleParams? = nil
 
-    /// Сниженный порог сомнения (2.5%): при разрыве <= 0.025 срабатывает контекстный тай-брейк без наводящих вопросов
-    private let parityMarginThreshold: Double = 0.025
+    // Семантическая карта диалога и документов
+    private let semanticMap = SemanticContextMapManager()
+    private var activeTurnUserQuery: String = ""
+    private var rawUserInputForRetry: String = ""
+    private var emptyGenerationRetryCount: Int = 0
 
-    private var pendingBreakdownOffer: PendingBreakdownOfferState?
-    private var entityContext: ActiveEntityContext?
-    private(set) var lastActiveTopicQuery: String = ""
-    private(set) var lastActiveCategory: PromptCategory?
+    // Кэш стабильного префикса (системный промпт + паспорт активных RAG-документов)
+    private var cachedPrefix: CachedPrefixPayload? = nil
+    private var lastTurnSnippetSignatures: Set<String> = []
+    private var turnsSinceLastHeavyContext: Int = 0
+    private var previousTurnTopicLemmas: Set<String> = []
+    private var lastUserQueryNormalized: String = ""
+    private var nPastBeforeLastTurn: Int32 = 0
 
-    private static let stopLemmas: Set<String> = [
-        "расчет", "расчёт", "задача", "цифра", "число", "вопрос", "пример", "ответ",
-        "написать", "решить", "рассчитать", "сделать", "подробный", "разбор", "давай",
-        "объяснить", "показать", "проверить", "нужный", "нужен", "нужно", "какой", "какой-то",
-        "текст", "контекст", "полностью", "весь", "формула", "процесс", "процес",
-        "обсудить", "рассказать", "история", "создание", "начаться", "год", "тема",
-        "разжевать", "пояснить", "прикинуть", "запилить", "накидать", "сделать"
-    ]
+    // Состояние Agentic Web Search
+    private var agenticProbeActive: Bool = false
+    private var agenticProbeBuffer: String = ""
+    private var pendingAgenticSearchQuery: String? = nil
 
-    private static let decisionAndAssumptionsPolicy = """
-    ПРАВИЛА ПРИНЯТИЯ РЕШЕНИЙ И ДОПУЩЕНИЙ:
-    1. Запрещено останавливать ответ ради уточняющих вопросов, если данных достаточно для базового решения.
-    2. Если второстепенный параметр не указан (например, материал жилы, температура, среда), прими стандартное или безопасное значение по умолчанию, выполни задачу и зафиксируй допущение одной строкой в формате: «Допущение: [параметр = значение]».
-    3. В конце ответа разрешена максимум ОДНА строка предложения следующего шага или подробного разбора. Списки вопросов запрещены.
-    """
+    public var ragUrl: URL
+    private var ragTop: Int = 3
+    private var chunkSize: Int = 900
+    private var chunkOverlap: Int = 160
+    private var currentModel: EmbeddingModelType = .minilmMultiQA
+    private var comparisonAlgorithm: SimilarityMetricType = .dotproduct
+    private var chunkMethod: TextSplitterType = .recursive
 
-    // MARK: - Шаблоны системных промптов
+    @Published var isThinking: Bool = false
+    private var answerStarted: Bool = false
+    private var thinkBuffer: String = ""
+    private var currentStreamedAnswer: String = ""
 
-    private static let systemPrompts: [PromptCategory: String] = [
-        .greetingCasual:
-            "Ты живой и дружелюбный собеседник. На приветствия и бытовые реплики отвечай тепло, естественно и кратко (1–3 предложения), без списков, заголовков и лекций.",
+    private var lastUIUpdateTime: UInt64 = 0
+    private let uiUpdateIntervalNs: UInt64 = 75_000_000
 
-        .calculationCheck:
-            """
-            Ты инженер-расчётчик. Дай:
-            1) формулу с корректными единицами измерения (не путай удельное сопротивление ρ [Ом·мм²/м] с погонным сопротивлением [Ом/м], и не умножай уже заданную площадь сечения S на π);
-            2) точное вычисление;
-            3) краткую проверку размерности и физического/практического смысла результата (с учётом безопасности и нормативов).
-            \(decisionAndAssumptionsPolicy)
-            В самом конце одной короткой строкой спроси: «Сделать подробный пошаговый разбор?». Не пиши подробный разбор заранее без подтверждения пользователя.
-            """,
+    @Published var predicting = false
+    @Published var AI_typing = 0
+    @Published var state: State = .none
+    @Published var messages: [Message] = []
+    @Published var load_progress: Float = 0.0
+    @Published var Title: String = ""
+    @Published var is_mmodal: Bool = false
+    @Published var cur_t_name: String = ""
+    @Published var cur_eval_token_num: Int = 0
+    @Published var query_tokens_count: Int = 0
+    @Published var ragDocuments: [RAGDocumentRecord] = []
 
-        .detailedBreakdownYes:
-            "Пользователь подтвердил подробный разбор предыдущего решения. Распиши шаги последовательно: смысл величин, перевод единиц измерения, ход вычислений и практический вывод, без лишней воды и без наводящих вопросов.",
+    private static let defaultAssistantSystemPrompt =
+        "Ты умный, точный и лаконичный ИИ-ассистент. Отвечай на языке пользователя чётко и по делу, оформляя ответ в аккуратный Markdown. Опирайся только на проверенные факты и не выдумывай данные."
 
-        .continuation:
-            "Продолжи ответ по текущей теме ровно с места остановки или раскрой её глубже и подробнее. Если тема техническая/физическая — приведи формулу с расшифровкой величин; если гуманитарная/историческая — раскрой ключевые этапы, причины, даты и действующих лиц без выдуманных формул и без наводящих вопросов.",
+    private static let agenticWebSearchSystemInstruction =
+        "\n[ПРАВИЛО ВЕБ-ПОИСКА: Если для точного ответа тебе не хватает актуальных событий, свежих курсов/цен или точных дат — не выдумывай, а выведи в самом начале строго одну команду: [SEARCH: точный запрос]. Если твоих знаний достаточно — отвечай сразу по существу без команды.]"
 
-        .codeWrite:
-            """
-            Ты опытный разработчик. Пиши сразу рабочий, чистый и актуальный код без воды и выдуманных API.
-            \(decisionAndAssumptionsPolicy)
-            """,
+    public init() {
+        LocalizationBundle.activate()
+        LLaMa.warmUpBackendInBackground()
+        let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
+        ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
+    }
 
-        .codeDebug:
-            "Ты инженер по отладке. Сначала укажи вероятную причину ошибки, затем дай точное исправление и отметь, что именно изменено. Не задавай лишних вопросов, если ошибку можно исправить по имеющемуся коду.",
+    public func ResetRAGUrl() {
+        let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
+        ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
+        semanticMap.bindStorageDirectory(ragUrl)
+    }
 
-        .codeReviewRefactor:
-            "Ты технический ревьюер. Выдели слабые места (читаемость, безопасность, производительность, крайние случаи) и предложи улучшенный вариант с сохранением логики.",
+    public func invalidatePrefixCache() {
+        cachedPrefix = nil
+        lastTurnSnippetSignatures.removeAll()
+        turnsSinceLastHeavyContext = 0
+        previousTurnTopicLemmas.removeAll()
+        promptRouter.resetState()
+        activeRouteResult = nil
+    }
 
-        .ragDocumentQA:
-            "Ты аналитик документов. Отвечай строго по предоставленным фрагментам с указанием раздела, пункта или страницы. Если в фрагментах ответа нет — прямо скажи об этом без домыслов и наводящих вопросов.",
+    private func applyGenerationOverrides(_ overrides: GenerationOverrides) {
+        guard let chatModel = self.chat?.model else { return }
+        if baseSampleParams == nil {
+            baseSampleParams = chatModel.sampleParams
+        }
+        var updated = baseSampleParams ?? chatModel.sampleParams
+        updated.temp = overrides.temperature
+        updated.top_p = overrides.topP
+        updated.repeat_penalty = overrides.repeatPenalty
+        chatModel.sampleParams = updated
+    }
 
-        .comparisonTradeoffs:
-            "Ты аналитик решений. Сравни варианты по ключевым критериям (плюсы, минусы, ограничения, сценарий применения) без навязывания единственного выбора, если нет жёстких условий.",
-
-        .explanationConcept:
-            "Ты справочный ассистент и преподаватель. Если запрос касается закона, термина, препарата или исторического события — дай точную трактовку/определение и основную формулу (если применима) с расшифровкой величин и единиц измерения. Отвечай прямо по существу без наводящих вопросов и выдуманных задач.",
-
-        .textRewriteEdit:
-            "Ты редактор. Сохраняй исходный смысл и факты пользователя, улучшая стиль, структуру или перевод под указанный формат.",
-
-        .planningSteps:
-            "Ты продакт/техлид. Составь логичный, выполнимый план из чётких этапов с указанием зависимостей и возможных рисков.",
-
-        .factWebFresh:
-            "Ты исследователь. Опирайся только на актуальные данные из контекста/поиска; если свежих данных нет или они противоречивы, прямо укажи неопределённость и дату актуальности.",
-
-        .multiPartComplex:
-            """
-            Ты системный аналитик. Разбери все части запроса по порядку, сохраняя связи между условиями и ничего не упуская.
-            \(decisionAndAssumptionsPolicy)
-            """,
-
-        .ambiguousClarify:
-            "Ты лаконичный ассистент. Дай самый вероятный краткий ответ по умолчанию без лишних наводящих вопросов; задай один короткий вопрос о цели только если пользователь прислал набор параметров без какого-либо действия."
-    ]
-
-    // MARK: - Пресеты сэмплирования по категориям
-
-    static func generationOverrides(for category: PromptCategory) -> GenerationOverrides {
-        switch category {
-        case .calculationCheck:
-            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.05, maxTokens: 420)
-        case .detailedBreakdownYes:
-            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1100)
-        case .codeWrite, .codeDebug, .codeReviewRefactor:
-            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.05, maxTokens: 1400)
-        case .ragDocumentQA, .factWebFresh:
-            return GenerationOverrides(temperature: 0.08, topP: 0.80, repeatPenalty: 1.05, maxTokens: 750)
-        case .explanationConcept, .textRewriteEdit:
-            return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 550)
-        case .comparisonTradeoffs, .multiPartComplex, .planningSteps, .continuation:
-            return GenerationOverrides(temperature: 0.32, topP: 0.90, repeatPenalty: 1.10, maxTokens: 1000)
-        case .greetingCasual:
-            return GenerationOverrides(temperature: 0.70, topP: 0.92, repeatPenalty: 1.12, maxTokens: 160)
-        case .ambiguousClarify:
-            return GenerationOverrides(temperature: 0.25, topP: 0.88, repeatPenalty: 1.08, maxTokens: 250)
+    private func restoreBaseSampleParamsIfNeeded() {
+        if let base = baseSampleParams, let chatModel = self.chat?.model {
+            chatModel.sampleParams = base
         }
     }
 
-    // MARK: - Управление состоянием диалога
-
-    func resetState() {
-        pendingBreakdownOffer = nil
-        entityContext = nil
-        lastActiveTopicQuery = ""
-        lastActiveCategory = nil
-    }
-
-    func seedTopicFromHistory(userQuery: String) {
-        let trimmed = userQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStrictCasualGreeting(trimmed.lowercased()) else { return }
-        if !isEllipticalTopicContinuation(trimmed.lowercased()) && !isExplicitAffirmation(trimmed.lowercased()) {
-            lastActiveTopicQuery = trimmed
-            let extracted = extractStructuredEntities(from: trimmed)
-            let subject = extractSubjectEntity(from: trimmed, structuredEntities: extracted)
-            if !extracted.isEmpty || subject != nil {
-                entityContext = ActiveEntityContext(
-                    domain: extracted.isEmpty ? .explanationConcept : .calculationCheck,
-                    subjectEntity: subject,
-                    baseTopicQuery: trimmed,
-                    lastResolvedQuery: trimmed,
-                    topicLemmas: extractTopicLemmas(from: trimmed),
-                    entities: extracted
-                )
+    private func lastAssistantMessageText() -> String {
+        messages_lock.lock()
+        defer { messages_lock.unlock() }
+        for msg in messages.reversed() {
+            if msg.sender == .system {
+                let clean = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    return clean
+                }
             }
         }
+        return ""
     }
 
-    func recordCalculationOffer(sourceQuery: String, answerText: String) {
-        let lemmas = extractTopicLemmas(from: "\(sourceQuery) \(answerText)")
-        pendingBreakdownOffer = PendingBreakdownOfferState(
-            sourceQuery: sourceQuery,
-            lastAnswer: answerText,
-            topicLemmas: lemmas
+    private func lastUserMessageBeforeCurrent() -> String {
+        messages_lock.lock()
+        defer { messages_lock.unlock() }
+        var skippedCurrent = false
+        for msg in messages.reversed() {
+            if msg.sender == .user {
+                let clean = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    if !skippedCurrent {
+                        skippedCurrent = true
+                        continue
+                    }
+                    return clean
+                }
+            }
+        }
+        return ""
+    }
+
+    public func createNewChatSession(
+        titlePrefix: String = "RAG",
+        icon: String = "doc.text.magnifyingglass"
+    ) -> Dictionary<String, String>? {
+        self.stop_predict()
+
+        let baseConfig: Dictionary<String, AnyObject> = getChatInfo(self.chat_name)
+            ?? getChatInfo("demo")
+            ?? [:]
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd.MM HH:mm"
+        let timeStamp = formatter.string(from: Date())
+        let newTitle = "\(titlePrefix) • \(timeStamp)"
+
+        let newChatFileName = "\(titlePrefix.lowercased())_\(UUID().uuidString.prefix(6))"
+        var newConfig = baseConfig
+        newConfig["title"] = newTitle as AnyObject
+        newConfig["icon"] = icon as AnyObject
+
+        let modelName = (newConfig["model"] as? String) ?? self.model_name
+        if !modelName.isEmpty {
+            newConfig["model"] = modelName as AnyObject
+        }
+
+        if let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let chatJsonURL = docsDir.appendingPathComponent("\(newChatFileName).json")
+            if let data = try? JSONSerialization.data(withJSONObject: newConfig, options: [.prettyPrinted]) {
+                try? data.write(to: chatJsonURL, options: .atomic)
+            }
+            let chatFolderURL = docsDir.appendingPathComponent("documents").appendingPathComponent(newChatFileName)
+            try? FileManager.default.createDirectory(at: chatFolderURL, withIntermediateDirectories: true)
+        }
+
+        save_chat_history([], newChatFileName + ".json")
+
+        let selection: Dictionary<String, String> = [
+            "chat": newChatFileName,
+            "title": newTitle,
+            "icon": icon,
+            "model": modelName,
+            "mmodal": self.is_mmodal ? "1" : "0"
+        ]
+
+        let keepLoadedModel = (!self.predicting && self.activeGenerationID == nil && self.chat?.model != nil && self.chat?.model?.context != nil && self.model_name == modelName)
+        let existingChat = keepLoadedModel ? self.chat : nil
+
+        self.chat_name = newChatFileName
+        self.Title = newTitle
+        self.replaceMessagesSafe([])
+        self.invalidatePrefixCache()
+        self.semanticMap.reset()
+        self.state_dump_path = get_state_path_by_chat_name(newChatFileName) ?? ""
+        self.ragIndexLoaded = false
+        self.emptyGenerationRetryCount = 0
+        self.rawUserInputForRetry = ""
+        self.lastUserQueryNormalized = ""
+        self.nPastBeforeLastTurn = 0
+
+        if let existingChat, let existingModel = existingChat.model {
+            existingChat.chatName = newChatFileName
+            existingModel.rewindContext(toPos: 0)
+            existingModel.nPast = 0
+            self.chat = existingChat
+        } else {
+            self.chat = nil
+            self.baseSampleParams = nil
+        }
+
+        self.ResetRAGUrl()
+        self.AI_typing += 1
+        return selection
+    }
+
+    public func refreshRAGDocumentsState() async {
+        let previousSignature = ragDocuments.map { "\($0.fileName):\($0.isSelected):\($0.charCount)" }.joined(separator: "|")
+        ResetRAGUrl()
+        guard !self.chat_name.isEmpty else {
+            self.ragDocuments = []
+            invalidatePrefixCache()
+            return
+        }
+        let docsRelDir = GetRagDirRelPath(chat_name: self.chat_name) + "/docs"
+        let records = await syncRAGManifestWithDocs(
+            docsRelDir: docsRelDir,
+            ragURL: self.ragUrl,
+            semanticMap: self.semanticMap
         )
+        self.ragDocuments = records
+
+        let nextSignature = records.map { "\($0.fileName):\($0.isSelected):\($0.charCount)" }.joined(separator: "|")
+        if previousSignature != nextSignature {
+            cachedPrefix = nil
+            lastTurnSnippetSignatures.removeAll()
+        }
     }
 
-    func clearBreakdownOffer() {
-        pendingBreakdownOffer = nil
+    public func toggleRAGDocumentSelection(fileName: String, isSelected: Bool) {
+        ResetRAGUrl()
+        let updated = setRAGDocumentSelected(fileName: fileName, isSelected: isSelected, ragURL: self.ragUrl)
+        self.ragDocuments = updated
+        cachedPrefix = nil
+        lastTurnSnippetSignatures.removeAll()
     }
 
-    func extractTopicLemmas(from text: String) -> Set<String> {
-        let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text.lowercased()
-        var result: Set<String> = []
-        let options: NLTagger.Options = [.omitWhitespace, .omitPunctuation]
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
-            let token = (tag?.rawValue ?? String(text[range]))
-                .lowercased()
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if token.count >= 4 && !Self.stopLemmas.contains(token) {
-                result.insert(token)
-            }
+    public func LoadRAGIndex(ragURL: URL) async {
+        updateIndexComponents(
+            currentModel: self.currentModel,
+            comparisonAlgorithm: self.comparisonAlgorithm,
+            chunkMethod: self.chunkMethod
+        )
+        let docsRelDir = GetRagDirRelPath(chat_name: self.chat_name) + "/docs"
+        self.ragDocuments = await syncRAGManifestWithDocs(
+            docsRelDir: docsRelDir,
+            ragURL: ragURL,
+            semanticMap: self.semanticMap
+        )
+        await ensureDocumentsIndexed(ragURL: ragURL, chunkSize: self.chunkSize, chunkOverlap: self.chunkOverlap)
+        self.ragIndexLoaded = true
+        cachedPrefix = nil
+    }
+
+    private func appendMessageSafe(_ message: Message) {
+        messages_lock.lock()
+        self.messages.append(message)
+        messages_lock.unlock()
+    }
+
+    private func replaceMessagesSafe(_ newMessages: [Message]) {
+        messages_lock.lock()
+        self.messages = newMessages
+        messages_lock.unlock()
+    }
+
+    private func model_load_progress_callback(_ progress: Float) -> Bool {
+        DispatchQueue.main.async {
+            self.load_progress = progress
+        }
+        return true
+    }
+
+    private func eval_callback(_ t: Int) -> Bool {
+        if self.abortRequestedForCurrentGeneration || self.chat?.flagExit == true {
             return true
         }
-        return result
+        if t == 0 {
+            DispatchQueue.main.async {
+                self.cur_eval_token_num += 1
+            }
+        }
+        return false
     }
 
-    // MARK: - Извлечение инженерных и предметных сущностей
-
-    private func extractStructuredEntities(from text: String) -> [String: String] {
-        var found: [String: String] = [:]
-        let lower = text.lowercased()
-
-        // 1. Конфигурация кабеля / жильность (например: 3х2,5 или 3×2.5)
-        if let cableRange = lower.range(of: #"\b\d+\s*[xх×*]\s*\d+(?:[.,]\d+)?\b"#, options: .regularExpression) {
-            found["cable_spec"] = String(text[cableRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        // 2. Сечение проводника (например: 2,5 мм2, сечение 4 мм², 4 кв.мм или "сечение 4 мм")
-        if let secRange = lower.range(of: #"(?:(?:сечен\w*|жил\w*|кабел\w*|провод\w*)\s*)?\b\d+(?:[.,]\d+)?\s*(?:мм2|мм²|кв\.?\s*мм)\b"#, options: .regularExpression) {
-            found["cross_section"] = String(text[secRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if let explicitSecRange = lower.range(of: #"\b(?:сечен\w*|жил\w*|кабел\w*|провод\w*)\s+\d+(?:[.,]\d+)?\s*мм\b"#, options: .regularExpression) {
-            found["cross_section"] = String(text[explicitSecRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        // 3. Электрические величины (напряжение, ток, сопротивление, мощность)
-        if let voltRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:кв|в|v)\b"#, options: .regularExpression) {
-            found["voltage"] = String(text[voltRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let ampRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:ма|а|a)\b"#, options: .regularExpression) {
-            found["current"] = String(text[ampRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let ohmRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:мом|ком|ом|ohm)\b"#, options: .regularExpression) {
-            found["resistance"] = String(text[ohmRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let wattRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:мвт|квт|вт|kw|w)\b"#, options: .regularExpression) {
-            found["power"] = String(text[wattRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        // 4. Длина линии: извлекаем только если это значение не было распознано как сечение или спецификация кабеля
-        if let lenRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:км|метр(?:ов|а|ы)?|см|мм|м|m)\b"#, options: .regularExpression) {
-            let matchedStr = String(text[lenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let isAlreadyCrossSection = found["cross_section"]?.lowercased().contains(matchedStr.lowercased()) ?? false
-            let isAlreadyCableSpec = found["cable_spec"]?.lowercased().contains(matchedStr.lowercased()) ?? false
-            if !isAlreadyCrossSection && !isAlreadyCableSpec {
-                found["length"] = matchedStr
-            }
-        }
-
-        // 5. Материал жилы
-        if lower.contains("мед") {
-            found["material"] = "медь"
-        } else if lower.contains("алюмин") {
-            found["material"] = "алюминий"
-        }
-
-        return found
-    }
-
-    private func extractSubjectEntity(from text: String, structuredEntities: [String: String]) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        guard !trimmed.isEmpty, structuredEntities.isEmpty else { return nil }
-
-        // 1. Явные именованные законы, битвы, договоры, события
-        let namedConceptRegex = #"\b(?:закон|правило|принцип|теорема|эффект|битва|побоище|война|революция|договор|препарат)\s+[а-яёa-z0-9\-]+(?:\s+[а-яёa-z0-9\-]+)?"#
-        if let range = lower.range(of: namedConceptRegex, options: .regularExpression) {
-            return String(trimmed[range]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        }
-
-        // 2. Короткий ввод термина или имени собственного (1–3 слова, например: «Ибупрофен», «Куликовская битва»)
-        let words = trimmed.split(separator: " ")
-        let questionStarts = ["какие", "какой", "какая", "сколько", "почему", "зачем", "как", "кто", "что", "из-за", "с ", "а "]
-        let isQuestionPhrase = trimmed.contains("?") || questionStarts.contains { lower.hasPrefix($0) }
-        if words.count <= 3 && !isQuestionPhrase && !hasExplicitCalculationCommand(lower) && !hasExplicitExplanationCommand(lower) {
-            let lemmas = extractTopicLemmas(from: trimmed)
-            if !lemmas.isEmpty {
-                return trimmed.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-            }
-        }
-
-        // 3. Вопрос/запрос вида «Что такое X», «Расскажи про X», «Сравни с X»
-        let aboutPatterns = [
-            #"(?:что такое|кто такой|кто такая|расскажи про|расскажи о|информация о|информация про|сравни с|отличие от)\s+([а-яёa-z0-9\s\-]{3,40})"#
-        ]
-        for pattern in aboutPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
-               match.numberOfRanges > 1,
-               let r = Range(match.range(at: 1), in: trimmed) {
-                return String(trimmed[r]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-            }
-        }
-
-        return nil
-    }
-
-    // MARK: - Основной метод маршрутизации
-
-    func route(
-        query: String,
-        previousUserQuery: String,
-        previousAssistantAnswer: String,
-        supplementalContext: String,
-        customSystemPrompt: String?,
-        useRag: Bool,
-        consumePendingStates: Bool = true
-    ) -> PromptRouteResult {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-
-        // 1. Состояние confirmedDetailedBreakdown (срабатывает ТОЛЬКО при активном предложении и отсутствии смены темы)
-        if let offer = pendingBreakdownOffer {
-            let currentLemmas = extractTopicLemmas(from: trimmed)
-            let shiftedTopic = !offer.topicLemmas.isEmpty
-                && !currentLemmas.isEmpty
-                && offer.topicLemmas.isDisjoint(with: currentLemmas)
-
-            if isExplicitAffirmation(lower) && !shiftedTopic {
-                if consumePendingStates {
-                    pendingBreakdownOffer = nil
-                    lastActiveCategory = .detailedBreakdownYes
-                }
-                let sys = resolveSystemPrompt(category: .detailedBreakdownYes, custom: customSystemPrompt)
-                let combinedCtx = """
-                Задача: \(offer.sourceQuery)
-                Краткий ответ: \(offer.lastAnswer)
-                \(supplementalContext)
-                """.trimmingCharacters(in: .whitespacesAndNewlines)
-                let usr = buildUserPrompt(
-                    category: .detailedBreakdownYes,
-                    query: trimmed,
-                    context: combinedCtx,
-                    previousUserQuery: previousUserQuery,
-                    previousAssistantAnswer: previousAssistantAnswer
-                )
-                return PromptRouteResult(
-                    category: .detailedBreakdownYes,
-                    systemPrompt: sys,
-                    userPrompt: usr,
-                    effectiveQuery: offer.sourceQuery,
-                    immediateReplyText: nil,
-                    scores: [.detailedBreakdownYes: 1.0],
-                    offersDetailedBreakdown: false,
-                    activeEntitiesSummary: formatEntities(entityContext?.entities, subject: entityContext?.subjectEntity),
-                    didResetTopicContext: false,
-                    generationOverrides: Self.generationOverrides(for: .detailedBreakdownYes)
-                )
-            } else if consumePendingStates {
-                // Тихий сброс предложения при смене темы или отказе
-                pendingBreakdownOffer = nil
-            }
-        }
-
-        // 2. Бытовое общение и смол-ток
-        if isStrictCasualGreeting(lower) {
-            let hadContext = (entityContext != nil)
-            if consumePendingStates {
-                entityContext = nil
-            }
-            let sys = resolveSystemPrompt(category: .greetingCasual, custom: customSystemPrompt)
-            return PromptRouteResult(
-                category: .greetingCasual,
-                systemPrompt: sys,
-                userPrompt: trimmed,
-                effectiveQuery: trimmed,
-                immediateReplyText: nil,
-                scores: [.greetingCasual: 0.95],
-                offersDetailedBreakdown: false,
-                activeEntitiesSummary: nil,
-                didResetTopicContext: hadContext,
-                generationOverrides: Self.generationOverrides(for: .greetingCasual)
-            )
-        }
-
-        // 3. Состояние continuation («далее», «продолжай», «подробнее»)
-        let resolvedTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : previousUserQuery
-        if isContinuationQuery(lower) {
-            let sys = resolveSystemPrompt(category: .continuation, custom: customSystemPrompt)
-            let usr = buildUserPrompt(
-                category: .continuation,
-                query: trimmed,
-                context: supplementalContext,
-                previousUserQuery: resolvedTopic,
-                previousAssistantAnswer: previousAssistantAnswer
-            )
-            return PromptRouteResult(
-                category: .continuation,
-                systemPrompt: sys,
-                userPrompt: usr,
-                effectiveQuery: resolvedTopic.isEmpty ? trimmed : resolvedTopic,
-                immediateReplyText: nil,
-                scores: [.continuation: 0.95],
-                offersDetailedBreakdown: false,
-                activeEntitiesSummary: formatEntities(entityContext?.entities, subject: entityContext?.subjectEntity),
-                didResetTopicContext: false,
-                generationOverrides: Self.generationOverrides(for: .continuation)
-            )
-        }
-
-        // 4. Анализ сущностей, объекта разговора (subjectEntity) и Context Patching
-        let newEntities = extractStructuredEntities(from: trimmed)
-        let newSubject = extractSubjectEntity(from: trimmed, structuredEntities: newEntities)
-        let newLemmas = extractTopicLemmas(from: trimmed)
-        let isContextFollowUp = detectContextFollowUp(
-            trimmed: trimmed,
-            lower: lower,
-            newEntities: newEntities,
-            newSubject: newSubject,
-            newLemmas: newLemmas,
-            previousAssistantAnswer: previousAssistantAnswer
-        )
-
-        var mergedEntities: [String: String] = [:]
-        var activeSubject: String? = newSubject
-        if isContextFollowUp, let existing = entityContext {
-            mergedEntities = existing.entities
-            for (k, v) in newEntities {
-                mergedEntities[k] = v
-            }
-            if let oldSubj = existing.subjectEntity {
-                if let freshSubj = newSubject, freshSubj.lowercased() != oldSubj.lowercased() {
-                    activeSubject = "\(oldSubj) vs \(freshSubj)"
-                } else {
-                    activeSubject = oldSubj
-                }
-            }
-        } else {
-            mergedEntities = newEntities
-        }
-
-        // 5. Спец-правило для «голых вводных» без цели (например: «3×2,5 220 В» при отсутствии контекста)
-        if isBareParametersWithoutGoal(trimmed: trimmed, lower: lower, entities: newEntities) && !isContextFollowUp {
-            let hadPrevious = (entityContext != nil)
-            if consumePendingStates {
-                lastActiveTopicQuery = trimmed
-                lastActiveCategory = .ambiguousClarify
-                entityContext = ActiveEntityContext(
-                    domain: .calculationCheck,
-                    subjectEntity: nil,
-                    baseTopicQuery: trimmed,
-                    lastResolvedQuery: trimmed,
-                    topicLemmas: newLemmas,
-                    entities: newEntities
-                )
-            }
-            let promptText = "Параметры приняты (\(formatEntities(newEntities) ?? trimmed)). Уточните цель: подобрать номинал автомата, рассчитать допустимый ток/падение напряжения или проверить по ПУЭ?"
-            return PromptRouteResult(
-                category: .ambiguousClarify,
-                systemPrompt: resolveSystemPrompt(category: .ambiguousClarify, custom: customSystemPrompt),
-                userPrompt: trimmed,
-                effectiveQuery: trimmed,
-                immediateReplyText: promptText,
-                scores: [.ambiguousClarify: 0.85],
-                offersDetailedBreakdown: false,
-                activeEntitiesSummary: formatEntities(newEntities, subject: nil),
-                didResetTopicContext: hadPrevious,
-                generationOverrides: Self.generationOverrides(for: .ambiguousClarify)
-            )
-        }
-
-        // 6. Эллиптические уточнения по уже начатой теме («все полностью», «текстом и формулой»)
-        if !resolvedTopic.isEmpty && isEllipticalTopicContinuation(lower) {
-            let targetCategory: PromptCategory = (lastActiveCategory == .calculationCheck) ? .calculationCheck : .explanationConcept
-            if consumePendingStates {
-                lastActiveCategory = targetCategory
-            }
-            let sys = resolveSystemPrompt(category: targetCategory, custom: customSystemPrompt)
-            let enrichedUserPrompt: String
-            if targetCategory == .explanationConcept {
-                enrichedUserPrompt = """
-                Тема из диалога: \(resolvedTopic)
-                Уточнение пользователя: \(trimmed)
-                Раскрой тему полностью: дай точную формулировку и ключевые факты (а при необходимости — формулу с расшифровкой величин) без лишней воды.
-                """
-            } else {
-                enrichedUserPrompt = "Тема из диалога: \(resolvedTopic)\nУточнение пользователя: \(trimmed)"
-            }
-            return PromptRouteResult(
-                category: targetCategory,
-                systemPrompt: sys,
-                userPrompt: enrichedUserPrompt,
-                effectiveQuery: resolvedTopic,
-                immediateReplyText: nil,
-                scores: [targetCategory: 0.90],
-                offersDetailedBreakdown: false,
-                activeEntitiesSummary: formatEntities(mergedEntities, subject: activeSubject),
-                didResetTopicContext: false,
-                generationOverrides: Self.generationOverrides(for: targetCategory)
-            )
-        }
-
-        // 7. Контекстный скоринг категорий
-        var scores = scoreCategories(
-            query: trimmed,
-            lower: lower,
-            useRag: useRag,
-            entities: mergedEntities,
-            subjectEntity: activeSubject,
-            isContextFollowUp: isContextFollowUp
-        )
-
-        // 8. Разрешение паритета (порог сомнения <= 2.5%): контекстный тай-брейк без наводящих вопросов
-        let sorted = scores.sorted { $0.value > $1.value }
-        var bestCategory = sorted.first?.key ?? .ambiguousClarify
-        var bestScore = sorted.first?.value ?? 0.0
-
-        if sorted.count >= 2 {
-            let second = sorted[1]
-            if (bestScore - second.value) <= parityMarginThreshold && bestScore >= 0.20 {
-                bestCategory = resolveContextTieBreaker(
-                    first: bestCategory,
-                    second: second.key,
-                    lower: lower,
-                    entities: mergedEntities,
-                    subjectEntity: activeSubject
-                )
-                scores[bestCategory] = bestScore + 0.03
-                bestScore += 0.03
-            }
-        }
-
-        let finalCategory: PromptCategory = bestScore < 0.16 ? .ambiguousClarify : bestCategory
-        scores[finalCategory] = max(bestScore, 0.25)
-
-        let didResetTopicContext = (!isContextFollowUp && entityContext != nil)
-
-        // 9. Обновление контекста сущностей
-        if consumePendingStates {
-            updateEntityContext(
-                finalCategory: finalCategory,
-                trimmedQuery: trimmed,
-                newLemmas: newLemmas,
-                mergedEntities: mergedEntities,
-                activeSubject: activeSubject,
-                isContextFollowUp: isContextFollowUp
-            )
-            lastActiveTopicQuery = isContextFollowUp ? (entityContext?.baseTopicQuery ?? trimmed) : trimmed
-            lastActiveCategory = finalCategory
-        }
-
-        let sys = resolveSystemPrompt(category: finalCategory, custom: customSystemPrompt)
-        // Если пользователь переуточняет термин в новой области (например: «Что такое УЗДП в электрике» после медицины),
-        // эффективным запросом остаётся именно текущий уточнённый вопрос `trimmed`.
-        let effectiveTopic: String
-        if isContextFollowUp {
-            if lower.hasPrefix("что такое ") || lower.hasPrefix("кто такой ") {
-                effectiveTopic = trimmed
-            } else {
-                effectiveTopic = entityContext?.baseTopicQuery ?? trimmed
-            }
-        } else {
-            effectiveTopic = trimmed
-        }
-
-        let usr = buildUserPrompt(
-            category: finalCategory,
-            query: trimmed,
-            context: supplementalContext,
-            previousUserQuery: effectiveTopic,
-            previousAssistantAnswer: previousAssistantAnswer,
-            patchedEntities: mergedEntities.isEmpty ? nil : mergedEntities,
-            subjectEntity: activeSubject
-        )
-
-        return PromptRouteResult(
-            category: finalCategory,
-            systemPrompt: sys,
-            userPrompt: usr,
-            effectiveQuery: effectiveTopic,
-            immediateReplyText: nil,
-            scores: scores,
-            offersDetailedBreakdown: finalCategory == .calculationCheck && shouldOfferDetailedBreakdown(for: trimmed),
-            activeEntitiesSummary: formatEntities(mergedEntities, subject: activeSubject),
-            didResetTopicContext: didResetTopicContext,
-            generationOverrides: Self.generationOverrides(for: finalCategory)
-        )
-    }
-
-    // MARK: - Логика контекстного наследования, резкой смены темы и тай-брейка
-
-    private func detectContextFollowUp(
-        trimmed: String,
-        lower: String,
-        newEntities: [String: String],
-        newSubject: String?,
-        newLemmas: Set<String>,
-        previousAssistantAnswer: String
-    ) -> Bool {
-        guard let existing = entityContext, !previousAssistantAnswer.isEmpty else {
-            return false
-        }
-
-        // 1. Детектор резкой смены темы (Hard Topic Shift):
-        let codeOrDocMarkers = ["swift", "python", "c++", "xcode", "ошибк", "баг", "краш", "код", "функц", "класс", "документ", "договор", "напиши скрипт"]
-        if codeOrDocMarkers.contains(where: { lower.contains($0) }) && existing.domain != .codeWrite && existing.domain != .codeDebug {
-            return false
-        }
-
-        if let freshSubj = newSubject, let oldSubj = existing.subjectEntity {
-            let freshLemmas = extractTopicLemmas(from: freshSubj)
-            let oldLemmas = extractTopicLemmas(from: oldSubj)
-            let isComparison = lower.contains("сравни") || lower.contains("отличи") || lower.contains("разниц")
-            if !freshLemmas.isEmpty && !oldLemmas.isEmpty && freshLemmas.isDisjoint(with: oldLemmas) && !isComparison {
-                return false
-            }
-        }
-
-        if existing.subjectEntity != nil && existing.entities.isEmpty && !newEntities.isEmpty {
-            return false
-        }
-
-        // 2. Позитивные сигналы наследования контекста:
-        let followUpPrefixes = ["а если", "а при", "если ", "при ", "а для", "для ", "а по", "а с ", "а без ", "теперь ", "тогда ", "из-за чего", "какие ", "сколько ", "кто ", "как ", "с какими", "сравни"]
-        let hasFollowUpMarker = followUpPrefixes.contains { lower.hasPrefix($0) || lower.contains(" " + $0) }
-
-        if existing.subjectEntity != nil && (newSubject == nil || hasFollowUpMarker) {
-            let hasPronounOrEllipsis = lower.contains(" он") || lower.contains(" она") || lower.contains(" его") || lower.contains(" её") || lower.contains(" них") || trimmed.contains("?") || hasFollowUpMarker
-            if hasPronounOrEllipsis && trimmed.count <= 105 {
-                return true
-            }
-        }
-
-        let sameDomainEntities = !newEntities.isEmpty && !Set(newEntities.keys).isDisjoint(with: Set(existing.entities.keys).union(["length", "material", "voltage", "resistance", "current", "power", "cable_spec", "cross_section"]))
-        let topicOverlap = !existing.topicLemmas.isDisjoint(with: newLemmas) || newLemmas.isEmpty
-
-        return (hasFollowUpMarker && (sameDomainEntities || topicOverlap)) || (sameDomainEntities && lower.count < 60 && !hasExplicitExplanationCommand(lower))
-    }
-
-    private func isBareParametersWithoutGoal(trimmed: String, lower: String, entities: [String: String]) -> Bool {
-        guard !entities.isEmpty else { return false }
-        let itLogMarkers = ["мс", "ms", "fps", "мб", "гб", "ram", "cpu", "gpu", "токен"]
-        if itLogMarkers.contains(where: { lower.contains($0) }) {
-            return false
-        }
-        let wordsCount = trimmed.split(separator: " ").count
-        if wordsCount > 6 || trimmed.contains("?") || trimmed.contains("=") {
-            return false
-        }
-        let actionMarkers = [
-            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "подбери", "какой",
-            "сколько", "выдержит", "объясни", "что такое", "проверь", "покажи", "напиши"
-        ]
-        return !actionMarkers.contains { lower.contains($0) }
-    }
-
-    private func resolveContextTieBreaker(
-        first: PromptCategory,
-        second: PromptCategory,
-        lower: String,
-        entities: [String: String],
-        subjectEntity: String?
-    ) -> PromptCategory {
-        let pair: Set<PromptCategory> = [first, second]
-
-        if pair == [.calculationCheck, .explanationConcept] {
-            if !entities.isEmpty || hasExplicitCalculationCommand(lower) {
-                return .calculationCheck
-            }
-            if subjectEntity != nil {
-                return .explanationConcept
-            }
-            return .explanationConcept
-        }
-
-        if pair == [.calculationCheck, .ragDocumentQA] {
-            let normMarkers = ["пуэ", "гост", "снип", "пункт", "таблиц", "допустим"]
-            return normMarkers.contains(where: { lower.contains($0) }) ? .ragDocumentQA : .calculationCheck
-        }
-
-        if let activeDomain = entityContext?.domain, pair.contains(activeDomain) {
-            return activeDomain
-        }
-
-        return first
-    }
-
-    private func updateEntityContext(
-        finalCategory: PromptCategory,
-        trimmedQuery: String,
-        newLemmas: Set<String>,
-        mergedEntities: [String: String],
-        activeSubject: String?,
-        isContextFollowUp: Bool
+    private func after_model_load(
+        _ load_result: String,
+        in_text: String,
+        attachment: String? = nil,
+        attachment_type: String? = nil,
+        useRag: Bool = false,
+        useWebSearch: Bool = false
     ) {
-        let trackableDomains: Set<PromptCategory> = [.calculationCheck, .explanationConcept, .ragDocumentQA, .comparisonTradeoffs, .codeWrite, .codeDebug]
-        guard trackableDomains.contains(finalCategory) else {
-            entityContext = nil
+        self.model_loading = false
+        guard load_result == "[Done]", let chatModel = self.chat?.model, chatModel.context != nil else {
+            self.finish_load(append_err_msg: true, msg_text: "Load Model Error: \(load_result)")
             return
         }
 
-        if isContextFollowUp, var existing = entityContext {
-            existing.lastResolvedQuery = trimmedQuery
-            existing.entities = mergedEntities
-            if let subj = activeSubject {
-                existing.subjectEntity = subj
-            }
-            existing.topicLemmas.formUnion(newLemmas)
-            if finalCategory == .calculationCheck {
-                existing.domain = .calculationCheck
-            }
-            entityContext = existing
-        } else {
-            entityContext = ActiveEntityContext(
-                domain: finalCategory,
-                subjectEntity: activeSubject,
-                baseTopicQuery: trimmedQuery,
-                lastResolvedQuery: trimmedQuery,
-                topicLemmas: newLemmas,
-                entities: mergedEntities
+        self.baseSampleParams = chatModel.sampleParams
+        self.finish_load()
+        var system_prompt: String? = nil
+        if chatModel.nPast == 0 {
+            let customPrompt = chatModel.contextParams.system_prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil
+                : chatModel.contextParams.system_prompt
+            let route = promptRouter.route(
+                query: in_text,
+                previousUserQuery: lastUserMessageBeforeCurrent(),
+                previousAssistantAnswer: lastAssistantMessageText(),
+                supplementalContext: "",
+                customSystemPrompt: customPrompt,
+                useRag: useRag,
+                consumePendingStates: false
+            )
+            system_prompt = route.systemPrompt + "\n"
+        }
+        chatModel.parse_skip_tokens()
+        Task {
+            await self.Send(
+                message: in_text,
+                append_user_message: false,
+                system_prompt: system_prompt,
+                attachment: attachment,
+                attachment_type: attachment_type,
+                useRag: useRag,
+                useWebSearch: useWebSearch
             )
         }
     }
 
-    private func formatEntities(_ entities: [String: String]?, subject: String? = nil) -> String? {
-        var items: [String] = []
-        if let subj = subject, !subj.isEmpty {
-            items.append("subject: \(subj)")
-        }
-        if let entities = entities, !entities.isEmpty {
-            items.append(contentsOf: entities.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" })
-        }
-        return items.isEmpty ? nil : items.joined(separator: ", ")
+    public func hard_reload_chat() {
+        self.stop_predict()
+        self.remove_dump_state()
+        self.invalidatePrefixCache()
+        self.semanticMap.reset()
+        self.chat?.model?.contextParams.save_load_state = false
+        self.chat = nil
+        self.baseSampleParams = nil
     }
 
-    // MARK: - Вспомогательные проверки и скоринг
+    public func remove_dump_state() {
+        if !self.state_dump_path.isEmpty && FileManager.default.fileExists(atPath: self.state_dump_path) {
+            try? FileManager.default.removeItem(atPath: self.state_dump_path)
+        }
+    }
 
-    private func shouldOfferDetailedBreakdown(for query: String) -> Bool {
+    public func reload_chat(_ chat_selection: Dictionary<String, String>) {
+        self.stop_predict()
+        let nextChatName = chat_selection["chat"] ?? "Not selected"
+        if self.chat?.chatName != nextChatName {
+            self.chat = nil
+            self.baseSampleParams = nil
+            self.invalidatePrefixCache()
+            self.semanticMap.reset()
+        }
+        self.chat_name = nextChatName
+        self.Title = chat_selection["title"] ?? ""
+        self.is_mmodal = chat_selection["mmodal"] == "1"
+        self.emptyGenerationRetryCount = 0
+        self.rawUserInputForRetry = ""
+        self.lastUserQueryNormalized = ""
+        self.nPastBeforeLastTurn = 0
+        self.promptRouter.resetState()
+        self.activeRouteResult = nil
+        if let chatFile = chat_selection["chat"] {
+            replaceMessagesSafe(load_chat_history(chatFile + ".json") ?? [])
+        } else {
+            replaceMessagesSafe([])
+        }
+        for msg in self.messages where msg.sender == .user {
+            self.promptRouter.seedTopicFromHistory(userQuery: msg.text)
+        }
+        ChatMemoryManager.shared.syncFromMessagesIfNeeded(chatName: self.chat_name, messages: self.messages)
+        self.rebuildSemanticMapFromHistory()
+        self.state_dump_path = get_state_path_by_chat_name(chat_name) ?? ""
+        ResetRAGUrl()
+        self.ragIndexLoaded = false
+        self.AI_typing = -Int.random(in: 0..<100000)
+        Task {
+            await self.refreshRAGDocumentsState()
+        }
+    }
+
+    private func rebuildSemanticMapFromHistory() {
+        var lastUser = ""
+        for msg in self.messages.suffix(12) {
+            if msg.sender == .user {
+                lastUser = msg.text
+            } else if msg.sender == .system && !msg.text.isEmpty {
+                self.semanticMap.indexAssistantResponse(userQuery: lastUser, assistantResponse: msg.text)
+            }
+        }
+    }
+
+    private func sanitizeChatConfig(_ chat_config: inout Dictionary<String, AnyObject>) {
+        #if os(iOS)
+        chat_config["mlock"] = false as AnyObject
+        #endif
+
+        let fmt = (chat_config["prompt_format"] as? String) ?? ""
+        let trimmedFmt = fmt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFmt.isEmpty && trimmedFmt != "{{prompt}}" {
+            chat_config["auto_chat_template"] = false as AnyObject
+        }
+    }
+
+    private func applyMinP(
+        _ chat_config: Dictionary<String, AnyObject>,
+        sampleParams: inout ModelSampleParams
+    ) {
+        if let minPVal = chat_config["min_p"] as? Double {
+            sampleParams.min_p = Float(minPVal)
+        } else if let minPFloat = chat_config["min_p"] as? Float {
+            sampleParams.min_p = minPFloat
+        }
+    }
+
+    private func applyRecommendedModelPresetsIfNeeded(
+        _ chat_config: inout Dictionary<String, AnyObject>,
+        modelFileName: String,
+        modelFilePath: String
+    ) {
+        let savedThinking = chat_config["enable_thinking"] as? Bool
+        let detected = ModelPresetDetector.detect(
+            from: modelFileName,
+            filePath: modelFilePath,
+            enableThinking: savedThinking
+        )
+
+        if chat_config["use_mtp"] == nil {
+            chat_config["use_mtp"] = detected.supportsDraftMTP as AnyObject
+        }
+        if chat_config["draft_n_max"] == nil {
+            chat_config["draft_n_max"] = detected.draftNMax as AnyObject
+        }
+        if chat_config["draft_p_min"] == nil {
+            chat_config["draft_p_min"] = detected.draftPMin as AnyObject
+        }
+        if ModelPresetDetector.isSTEMReasoningModel(fileName: modelFileName) {
+            if chat_config["temp"] == nil {
+                chat_config["temp"] = detected.temp as AnyObject
+            }
+            if chat_config["min_p"] == nil {
+                chat_config["min_p"] = detected.minP as AnyObject
+            }
+            if chat_config["enable_thinking"] == nil {
+                chat_config["enable_thinking"] = true as AnyObject
+                chat_config["prompt_format"] = ModelPresetDetector.qwen3PromptFormat(enableThinking: true) as AnyObject
+                chat_config["auto_chat_template"] = false as AnyObject
+            }
+        }
+    }
+
+    public func update_chat_params() {
+        guard var chat_config = getChatInfo(self.chat?.chatName ?? "") else { return }
+        if let modelName = chat_config["model"] as? String,
+           let mUrl = get_path_by_short_name(modelName) {
+            applyRecommendedModelPresetsIfNeeded(&chat_config, modelFileName: modelName, modelFilePath: mUrl)
+        }
+        sanitizeChatConfig(&chat_config)
+        var sampleParams = get_model_sample_param_by_config(chat_config)
+        let contextParams = get_model_context_param_by_config(chat_config)
+        applyMinP(chat_config, sampleParams: &sampleParams)
+        self.chat?.model?.contextParams = contextParams
+        self.chat?.model?.sampleParams = sampleParams
+        self.baseSampleParams = sampleParams
+        self.cachedPrefix = nil
+    }
+
+    public func load_model_by_chat_name_prepare(
+        _ chat_name: String,
+        in_text: String,
+        attachment: String? = nil,
+        attachment_type: String? = nil
+    ) -> Bool? {
+        guard var chat_config = getChatInfo(chat_name),
+              chat_config["model_inference"] != nil,
+              let model = chat_config["model"] as? String else {
+            return nil
+        }
+
+        self.chat = nil
+        self.baseSampleParams = nil
+        self.cachedPrefix = nil
+        self.lastTurnSnippetSignatures.removeAll()
+        self.turnsSinceLastHeavyContext = 0
+        self.previousTurnTopicLemmas.removeAll()
+        self.model_name = model
+
+        guard let m_url = get_path_by_short_name(self.model_name) else {
+            return nil
+        }
+        self.modelURL = m_url
+
+        let modelSizeBytes = fileSize(fromPath: m_url) ?? 0
+        let kvType = (chat_config["kv_cache_type"] as? String ?? "Q8_0").uppercased()
+        let overheadMB: UInt64 = kvType == "F16" ? 512 : (kvType == "Q4_0" ? 192 : 256)
+        if modelSizeBytes > 0 && !MemoryMonitor.canSafelyLoadModel(fileSizeBytes: modelSizeBytes, contextOverheadBytes: overheadMB * 1024 * 1024) {
+            let availMB = MemoryMonitor.availableMemoryMB()
+            let needMB = Int(modelSizeBytes / (1024 * 1024))
+            self.finish_load(
+                append_err_msg: true,
+                msg_text: "Недостаточно оперативной памяти iOS: доступно \(availMB) МБ, модель требует ~\(needMB) МБ."
+            )
+            return nil
+        }
+
+        applyRecommendedModelPresetsIfNeeded(&chat_config, modelFileName: model, modelFilePath: m_url)
+        sanitizeChatConfig(&chat_config)
+
+        var model_sample_param = get_model_sample_param_by_config(chat_config)
+        var model_context_param = get_model_context_param_by_config(chat_config)
+        applyMinP(chat_config, sampleParams: &model_sample_param)
+
+        if let grammar = chat_config["grammar"] as? String, grammar != "<None>", !grammar.isEmpty {
+            model_context_param.grammar_path = get_grammar_path_by_name(grammar)
+        }
+
+        self.chunkSize = max(chat_config["chunk_size"] as? Int ?? self.chunkSize, 900)
+        self.chunkOverlap = max(chat_config["chunk_overlap"] as? Int ?? self.chunkOverlap, 160)
+        self.ragTop = min(max(chat_config["rag_top"] as? Int ?? self.ragTop, 2), 4)
+        self.currentModel = getCurrentModelFromStr(chat_config["current_model"] as? String ?? "")
+        self.comparisonAlgorithm = getComparisonAlgorithmFromStr(chat_config["comparison_algorithm"] as? String ?? "")
+        self.chunkMethod = getChunkMethodFromStr(chat_config["chunk_method"] as? String ?? "")
+
+        self.chat = AI(_modelPath: modelURL, _chatName: chat_name)
+        guard let chat = self.chat else { return nil }
+        chat.initModel(model_context_param.model_inference, contextParams: model_context_param)
+        guard let chatModel = chat.model else { return nil }
+        chatModel.sampleParams = model_sample_param
+        chatModel.contextParams = model_context_param
+        self.baseSampleParams = model_sample_param
+
+        return true
+    }
+
+    public func load_model_by_chat_name(
+        _ chat_name: String,
+        in_text: String,
+        attachment: String? = nil,
+        attachment_type: String? = nil,
+        useRag: Bool = false,
+        useWebSearch: Bool = false
+    ) -> Bool? {
+        self.model_loading = true
+
+        if self.chat?.model?.contextParams.save_load_state == true {
+            self.chat?.model?.contextParams.state_dump_path = get_state_path_by_chat_name(chat_name) ?? ""
+        }
+
+        self.chat?.model?.modelLoadProgressCallback = { progress in
+            self.model_load_progress_callback(progress)
+        }
+        self.chat?.model?.modelLoadCompleteCallback = { load_result in
+            self.chat?.model?.evalCallback = self.eval_callback
+            self.after_model_load(
+                load_result,
+                in_text: in_text,
+                attachment: attachment,
+                attachment_type: attachment_type,
+                useRag: useRag,
+                useWebSearch: useWebSearch
+            )
+        }
+        self.chat?.loadModel()
+
+        return true
+    }
+
+    private func update_last_message(_ message: inout Message, force: Bool = false) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if !force && (now - lastUIUpdateTime) < uiUpdateIntervalNs {
+            return
+        }
+        lastUIUpdateTime = now
+        messages_lock.lock()
+        if !messages.isEmpty {
+            messages[messages.endIndex - 1] = message
+        }
+        messages_lock.unlock()
+        self.AI_typing += 1
+    }
+
+    public func save_chat_history_and_state() {
+        save_chat_history(self.messages, self.chat_name + ".json")
+        self.chat?.model?.save_state()
+    }
+
+    private func resetThinkingState() {
+        self.isThinking = false
+        self.answerStarted = false
+        self.thinkBuffer = ""
+        self.currentStreamedAnswer = ""
+        self.agenticProbeActive = false
+        self.agenticProbeBuffer = ""
+        self.pendingAgenticSearchQuery = nil
+    }
+
+    private func finalizeGeneration(
+        generationID: UUID,
+        completionText: String = "",
+        sourcesFooter: String = "",
+        reason: String = "Completed",
+        isError: Bool = false,
+        allowRetryOnEmpty: Bool = true
+    ) {
+        guard self.activeGenerationID == generationID else { return }
+        self.activeGenerationID = nil
+        let wasUserAborted = self.abortRequestedForCurrentGeneration
+        self.abortRequestedForCurrentGeneration = false
+        self.restoreBaseSampleParamsIfNeeded()
+
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
+        self.total_sec = max(elapsed, 0.001)
+        let generatedCount = self.numberOfTokens
+        let speed = Double(generatedCount) / self.total_sec
+
+        let currentRoute = self.activeRouteResult
+        var finalizedMessage: Message?
+        var isEmptyOutput = false
+
+        messages_lock.lock()
+        if !messages.isEmpty {
+            let idx = messages.endIndex - 1
+            let streamedBase = self.currentStreamedAnswer.isEmpty ? messages[idx].text : self.currentStreamedAnswer
+            let rawBase = completionText.count >= streamedBase.count
+                ? completionText
+                : streamedBase
+            var cleanedText = self.sanitizeAssistantResponse(rawBase)
+
+            if cleanedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && generatedCount == 0 && !isError && !wasUserAborted {
+                isEmptyOutput = true
+                messages.removeLast()
+            } else {
+                if !isError && !wasUserAborted && currentRoute?.offersDetailedBreakdown == true {
+                    let lowerClean = cleanedText.lowercased()
+                    if !lowerClean.contains("подробн") && !lowerClean.contains("пошагов") {
+                        cleanedText += "\n\nСделать подробный пошаговый разбор?"
+                    }
+                }
+
+                if !cleanedText.isEmpty && !sourcesFooter.isEmpty {
+                    cleanedText += sourcesFooter
+                }
+                messages[idx].text = cleanedText
+                messages[idx].tokens_count = generatedCount
+                messages[idx].tok_sec = speed
+                if isError {
+                    messages[idx].state = .error
+                } else {
+                    messages[idx].state = .predicted(totalSecond: self.total_sec)
+                }
+                finalizedMessage = messages[idx]
+            }
+        }
+        messages_lock.unlock()
+
+        self.predicting = false
+        self.tok_sec = speed
+        self.numberOfTokens = 0
+        self.action_button_icon = "paperplane"
+        self.AI_typing += 1
+        self.resetThinkingState()
+
+        if isEmptyOutput {
+            let finalReason = "EmptyOutput_0Tokens"
+            InferenceDiagnosticsManager.shared.finishSession(
+                reason: finalReason,
+                durationSec: self.total_sec
+            )
+            if allowRetryOnEmpty && self.emptyGenerationRetryCount < 1 {
+                self.emptyGenerationRetryCount += 1
+                let retryQuery = self.rawUserInputForRetry.isEmpty ? self.activeTurnUserQuery : self.rawUserInputForRetry
+                let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && currentRoute?.category != .greetingCasual
+                // При повреждённом KV-кэше C++ пересоздаём чистый экземпляр контекста после завершения фонового потока
+                self.chat?.flagExit = true
+                self.chat = nil
+                self.baseSampleParams = nil
+                self.cachedPrefix = nil
+                if !retryQuery.isEmpty {
+                    Task {
+                        try? await Task.sleep(nanoseconds: 180_000_000)
+                        await self.Send(
+                            message: retryQuery,
+                            append_user_message: false,
+                            system_prompt: nil,
+                            useRag: shouldUseRagRetry,
+                            useWebSearch: false
+                        )
+                    }
+                    return
+                }
+            }
+            self.state = .completed
+            return
+        }
+
+        self.emptyGenerationRetryCount = 0
+        self.state = isError ? .none : .completed
+
+        if let last_message = finalizedMessage {
+            let cleanFinal = last_message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanFinal.isEmpty {
+                ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: cleanFinal)
+                if currentRoute?.category != .greetingCasual && currentRoute?.category != .detailedBreakdownYes {
+                    self.semanticMap.indexAssistantResponse(userQuery: self.activeTurnUserQuery, assistantResponse: cleanFinal)
+                }
+
+                if !isError && !wasUserAborted && currentRoute?.offersDetailedBreakdown == true {
+                    let sourceQ = currentRoute?.effectiveQuery ?? self.activeTurnUserQuery
+                    self.promptRouter.recordCalculationOffer(sourceQuery: sourceQ, answerText: cleanFinal)
+                } else if !isError && !wasUserAborted {
+                    self.promptRouter.clearBreakdownOffer()
+                }
+            }
+            VoiceAssistantManager.shared.appendStreamingText(last_message.text, messageID: last_message.id, isFinal: true)
+        }
+
+        InferenceDiagnosticsManager.shared.finishSession(
+            reason: wasUserAborted ? "Stopped (user)" : reason,
+            durationSec: self.total_sec
+        )
+        self.save_chat_history_and_state()
+
+        if isError {
+            self.chat = nil
+            self.baseSampleParams = nil
+            self.invalidatePrefixCache()
+        }
+    }
+
+    public func stop_predict(is_error: Bool = false) {
+        self.abortRequestedForCurrentGeneration = true
+        self.chat?.flagExit = true
+        VoiceAssistantManager.shared.stopSpeaking()
+
+        if let genID = self.activeGenerationID {
+            self.finalizeGeneration(
+                generationID: genID,
+                reason: is_error ? "Error / Aborted" : "Stopped (stop_word or user)",
+                isError: is_error,
+                allowRetryOnEmpty: false
+            )
+            return
+        }
+
+        self.restoreBaseSampleParamsIfNeeded()
+        self.predicting = false
+        self.numberOfTokens = 0
+        self.action_button_icon = "paperplane"
+        self.AI_typing = 0
+        self.resetThinkingState()
+        if is_error {
+            self.chat = nil
+            self.baseSampleParams = nil
+            self.invalidatePrefixCache()
+        }
+    }
+
+    public func check_stop_words(_ token: String, _ message_text: inout String) -> Bool {
+        for stop_word in self.chat?.model?.contextParams.reverse_prompt ?? [] {
+            if token == stop_word || message_text.hasSuffix(stop_word) {
+                if !stop_word.isEmpty && message_text.count >= stop_word.count {
+                    message_text.removeLast(stop_word.count)
+                }
+                return false
+            }
+        }
+        return true
+    }
+
+    private func handleAgenticProbeToken(_ piece: String, message: inout Message) -> Bool {
+        guard self.agenticProbeActive else { return false }
+
+        self.agenticProbeBuffer += piece
+        let trimmed = self.agenticProbeBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.contains("<think>") && !trimmed.contains("</think>") {
+            return true
+        }
+
+        let afterThink: String
+        if let closeRange = trimmed.range(of: "</think>") {
+            afterThink = String(trimmed[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            afterThink = trimmed
+        }
+
+        if afterThink.isEmpty {
+            return true
+        }
+
+        let upper = afterThink.uppercased()
+        if upper.hasPrefix("[SEARCH:") {
+            if let endBracket = afterThink.firstIndex(of: "]") {
+                let startIdx = afterThink.index(afterThink.startIndex, offsetBy: 8)
+                let extractedQuery = String(afterThink[startIdx..<endBracket]).trimmingCharacters(in: .whitespacesAndNewlines)
+                self.agenticProbeActive = false
+                self.agenticProbeBuffer = ""
+                if !extractedQuery.isEmpty {
+                    self.pendingAgenticSearchQuery = extractedQuery
+                    self.chat?.flagExit = true
+                }
+            }
+            return true
+        }
+
+        let targetPrefix = "[SEARCH:"
+        if upper.count < targetPrefix.count && targetPrefix.hasPrefix(upper) {
+            return true
+        }
+
+        let flushed = self.agenticProbeBuffer
+        self.agenticProbeActive = false
+        self.agenticProbeBuffer = ""
+        self.currentStreamedAnswer += flushed
+        message.state = .predicting
+        message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
+        update_last_message(&message, force: true)
+        VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
+        return true
+    }
+
+    public func process_predicted_str(_ str: String, _ time: Double, _ message: inout Message, generationID: UUID) -> Bool {
+        guard self.activeGenerationID == generationID, !self.abortRequestedForCurrentGeneration else {
+            return false
+        }
+
+        var candidateText = self.currentStreamedAnswer + str
+        let check = check_stop_words(str, &candidateText)
+        if !check {
+            self.currentStreamedAnswer = candidateText
+            message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
+            update_last_message(&message, force: true)
+            self.stop_predict()
+            return false
+        }
+        if self.chat?.flagExit == true || self.chat_name != self.chat?.chatName {
+            return false
+        }
+
+        self.numberOfTokens += 1
+
+        if self.agenticProbeActive {
+            return handleAgenticProbeToken(str, message: &message)
+        }
+
+        if self.answerStarted {
+            self.currentStreamedAnswer += str
+
+            if let closeRange = self.currentStreamedAnswer.range(of: "</think>") {
+                let afterClose = String(self.currentStreamedAnswer[closeRange.upperBound...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                self.currentStreamedAnswer = afterClose
+                self.isThinking = false
+                message.state = .predicting
+                message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
+                update_last_message(&message, force: true)
+                VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
+                return true
+            }
+
+            message.state = .predicting
+            message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
+            update_last_message(&message)
+            VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
+            return true
+        }
+
+        self.thinkBuffer += str
+
+        if let range = self.thinkBuffer.range(of: "</think>") {
+            self.answerStarted = true
+            self.isThinking = false
+            let after = String(self.thinkBuffer[range.upperBound...])
+            self.thinkBuffer = ""
+            self.currentStreamedAnswer = after.trimmingCharacters(in: .whitespacesAndNewlines)
+            message.state = .predicting
+            message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
+            update_last_message(&message, force: true)
+            VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
+            return true
+        }
+
+        if self.thinkBuffer.contains("<think>") {
+            if !self.isThinking {
+                self.isThinking = true
+            }
+            message.state = .predicting
+            message.text = ""
+            return true
+        }
+
+        let couldBeThink = self.thinkBuffer.hasPrefix("<") && "<think>".hasPrefix(self.thinkBuffer)
+
+        if !couldBeThink {
+            self.answerStarted = true
+            let flushed = self.thinkBuffer
+            self.thinkBuffer = ""
+            self.currentStreamedAnswer += flushed
+            message.state = .predicting
+            message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
+            update_last_message(&message, force: true)
+            VoiceAssistantManager.shared.appendStreamingText(self.currentStreamedAnswer, messageID: message.id, isFinal: false)
+            return true
+        }
+
+        return true
+    }
+
+    private func formatStreamingMarkdown(_ raw: String) -> String {
+        var text = raw
+
+        let fenceCount = text.components(separatedBy: "```").count - 1
+        if fenceCount % 2 != 0 {
+            text += "\n```"
+            return text
+        }
+
+        let singleTicks = text.filter { $0 == "`" }.count - (fenceCount * 3)
+        if singleTicks % 2 != 0 {
+            text += "`"
+        }
+
+        let boldMarkers = text.components(separatedBy: "**").count - 1
+        if boldMarkers % 2 != 0 {
+            if text.hasSuffix("*") && !text.hasSuffix("**") {
+                text += "*"
+            } else {
+                text += "**"
+            }
+        }
+
+        if let lastLine = text.components(separatedBy: "\n").last {
+            let trimmedLine = lastLine.trimmingCharacters(in: .whitespaces)
+            let lineWithoutBullet = trimmedLine.hasPrefix("* ") ? String(trimmedLine.dropFirst(2)) : trimmedLine
+            let withoutBold = lineWithoutBullet.replacingOccurrences(of: "**", with: "")
+            let singleStars = withoutBold.filter { $0 == "*" }.count
+            if singleStars % 2 != 0 {
+                text += "*"
+            }
+        }
+
+        return text
+    }
+
+    private func computeRemainingContextBudgetChars(
+        contextTotal: Int32,
+        nPast: Int32,
+        reserveForReplyTokens: Int = 512
+    ) -> Int {
+        let totalTokens = max(Int(contextTotal), 512)
+        let usedTokens = max(Int(nPast), 0)
+        let availableTokens = max(160, totalTokens - usedTokens - reserveForReplyTokens)
+        let avgCharsPerToken = 2.25
+        let rawChars = Int(Double(availableTokens) * avgCharsPerToken)
+        return min(max(rawChars, 420), 4400)
+    }
+
+    private func updateTopicShiftAndResetCacheIfNeeded(for query: String) {
+        let currentLemmas = promptRouter.extractTopicLemmas(from: query)
+        defer {
+            if !currentLemmas.isEmpty {
+                previousTurnTopicLemmas = currentLemmas
+            }
+        }
+        guard !previousTurnTopicLemmas.isEmpty, !currentLemmas.isEmpty else { return }
+        let intersection = previousTurnTopicLemmas.intersection(currentLemmas).count
+        let unionCount = max(previousTurnTopicLemmas.union(currentLemmas).count, 1)
+        let jaccardSimilarity = Double(intersection) / Double(unionCount)
+        if jaccardSimilarity < 0.15 {
+            self.lastTurnSnippetSignatures.removeAll()
+            self.turnsSinceLastHeavyContext = 0
+        }
+    }
+
+    private func resolveCachedPrefix(
+        rawSystemPrompt: String?,
+        includeWebSearchInstruction: Bool,
+        maxSystemChars: Int,
+        activeDocs: [RAGDocumentRecord],
+        passportBudgetChars: Int
+    ) -> (systemPrompt: String?, passportBlock: String) {
+        var baseSys = self.trimSystemPrompt(rawSystemPrompt, maxChars: maxSystemChars) ?? ""
+        if includeWebSearchInstruction {
+            if baseSys.isEmpty {
+                baseSys = Self.defaultAssistantSystemPrompt + Self.agenticWebSearchSystemInstruction
+            } else if !baseSys.contains("[ПРАВИЛО ВЕБ-ПОИСКА:") {
+                baseSys += Self.agenticWebSearchSystemInstruction
+            }
+        }
+
+        let docsSig = activeDocs
+            .map { "\($0.fileName)#\($0.charCount)#\($0.passportSummary.hashValue)" }
+            .joined(separator: ";")
+        let signature = "\(baseSys.hashValue)|\(docsSig)|\(passportBudgetChars)"
+
+        if let cached = self.cachedPrefix, cached.signature == signature {
+            return (
+                systemPrompt: cached.systemPrompt.isEmpty ? nil : cached.systemPrompt,
+                passportBlock: cached.passportBlock
+            )
+        }
+
+        var passportParts: [String] = []
+        var used = 0
+        for doc in activeDocs {
+            let trimmedPassport = self.trimContextPayload(doc.passportSummary, maxChars: max(220, passportBudgetChars / max(activeDocs.count, 1)))
+            if !trimmedPassport.isEmpty && used + trimmedPassport.count + 8 <= passportBudgetChars {
+                passportParts.append(trimmedPassport)
+                used += trimmedPassport.count + 8
+            }
+        }
+
+        let builtPassport = passportParts.joined(separator: "\n\n")
+        self.cachedPrefix = CachedPrefixPayload(
+            signature: signature,
+            systemPrompt: baseSys,
+            passportBlock: builtPassport
+        )
+        return (
+            systemPrompt: baseSys.isEmpty ? nil : baseSys,
+            passportBlock: builtPassport
+        )
+    }
+
+    private func shouldOfferAgenticWebSearch(for query: String) -> Bool {
         let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if lower.hasSuffix("?") && lower.count < 42 && !hasExplicitCalculationCommand(lower) {
-            return false
-        }
-        let hasMathSym = lower.contains("=") || lower.contains("+") || lower.contains("*") || lower.contains("/") || lower.contains("^")
-        let calcActionTokens = [
-            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "чему равно", "чему равна",
-            "сколько будет", "какая будет", "сколько выдержит", "чему равен", "подбери"
-        ]
-        return hasMathSym || calcActionTokens.contains { lower.contains($0) }
-    }
+        if lower.count < 8 { return false }
 
-    private func isEllipticalTopicContinuation(_ lower: String) -> Bool {
-        let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        if isExplicitAffirmation(cleaned) || isStrictCasualGreeting(cleaned) {
-            return false
-        }
-        let topicLemmas = extractTopicLemmas(from: cleaned)
-        if !topicLemmas.isEmpty && cleaned.count > 34 {
-            return false
-        }
-        let continuationPatterns = [
-            "все полностью", "всё полностью", "полностью", "целиком", "весь закон",
-            "от текста до контекста", "в тексте и формулой", "текстом и формулой",
-            "и текстом и формулой", "с формулой", "словами и формулой",
-            "объясни", "расскажи", "распиши", "поподробнее", "подробнее",
-            "расскажи подробнее", "раскрой подробнее", "раскрой тему",
-            "что ещё", "что еще", "и что дальше", "а дальше", "разверни",
-            "детальнее", "глубже", "по полочкам", "в деталях"
+        let externalFactMarkers = [
+            "курс", "цена", "стоимость", "погода", "новости", "события", "выиграл", "счёт",
+            "закон", "приказ", "кодекс", "статья", "когда вышел", "релиз", "версия",
+            "кто такой", "кто такая", "где находится", "адрес", "телефон", "сайт",
+            "2024", "2025", "2026", "сегодня", "вчера", "сейчас", "актуальн", "последн"
         ]
-        if continuationPatterns.contains(where: { cleaned == $0 || cleaned.contains($0) }) {
+        if externalFactMarkers.contains(where: { lower.contains($0) }) {
             return true
         }
-        return topicLemmas.isEmpty && cleaned.split(separator: " ").count <= 3
+        return false
     }
 
-    private func hasExplicitCalculationCommand(_ lower: String) -> Bool {
-        let cmds = [
-            "реши ", "решить ", "рассчитай", "расчитай", "вычисли", "посчитай",
-            "прикинь", "найди ", "сколько будет", "сколько выйдет", "сколько нужно",
-            "чему равен", "чему равна", "подбери", "хватит ли", "потянет ли", "выдержит ли",
-            "вывезет ли", "не выбьет ли", "не сгорит ли", "не просядет ли", "перекинь в",
-            "накинь ндс", "вытащи налог", "пересчитай"
-        ]
-        return cmds.contains { lower.hasPrefix($0) || lower.contains(" " + $0) }
-    }
+    public func Send(
+        message in_text: String,
+        append_user_message: Bool = true,
+        system_prompt: String? = nil,
+        attachment: String? = nil,
+        attachment_type: String? = nil,
+        useRag: Bool = false,
+        useWebSearch: Bool = false
+    ) async {
+        let trimmedInput = in_text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedInput.isEmpty || attachment != nil else { return }
 
-    private func hasExplicitExplanationCommand(_ lower: String) -> Bool {
-        let cmds = [
-            "объясни", "что такое", "кто такой", "кто такая", "в чем смысл", "в чём смысл",
-            "в чем суть", "в чём суть", "в чём соль", "в чем соль", "формулиров",
-            "как это работает", "простыми словами", "на пальцах", "для чайников",
-            "разжуй", "поясни за", "ликбез", "трактовк", "давай обсудим", "обсудим",
-            "поговорим о", "расскажи о", "расскажи про", "что за зверь"
-        ]
-        return cmds.contains { lower.contains($0) }
-    }
-
-    private func isExplicitAffirmation(_ lower: String) -> Bool {
-        let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        let exact: Set<String> = [
-            "да", "давай", "валяй", "жги", "погнали", "ага", "угу", "конечно", "разумеется",
-            "хочу", "нужно", "надо", "сделай", "распиши", "разбери", "покажи", "показывай",
-            "да сделай", "давай подробно", "хочу подробнее", "интересно распиши",
-            "разложи по полочкам", "подробный разбор", "сделай подробный разбор",
-            "распиши подробно", "разбери подробно", "ок давай", "хорошо давай",
-            "го подробно", "давай со всеми выкладками", "хочу видеть расчёт", "хочу видеть расчет",
-            "yes", "yeah", "sure", "please", "do it"
-        ]
-        if exact.contains(cleaned) {
-            return true
+        if self.predicting || self.activeGenerationID != nil {
+            self.stop_predict()
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
-        let prefixes = ["да,", "да ", "давай,", "давай ", "конечно,", "конечно ", "сделай ", "распиши ", "разбери ", "ок, давай", "хорошо, давай", "го "]
-        return prefixes.contains { cleaned.hasPrefix($0) } && cleaned.count <= 48
-    }
 
-    private func isContinuationQuery(_ lower: String) -> Bool {
-        let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        let markers = [
-            "продолжай", "продолжи", "дальше", "далее", "не останавливайся", "не обрывай",
-            "допиши", "закончи", "раскрой подробнее", "расскажи подробнее", "поподробнее",
-            "весь закон целиком", "целиком", "ещё", "еще", "что дальше", "а дальше",
-            "жми дальше", "го дальше", "не стопай", "докрути", "раскрой глубже", "накинь ещё", "накинь еще",
-            "continue", "go on", "more", "keep going"
-        ]
-        return markers.contains {
-            cleaned == $0
-            || cleaned.hasPrefix($0 + " ")
-            || cleaned.hasPrefix($0 + ",")
+        if append_user_message {
+            self.rawUserInputForRetry = in_text
+            let userMsg = Message(
+                sender: .user,
+                state: .typed,
+                text: in_text,
+                tok_sec: 0,
+                attachment: attachment,
+                attachment_type: attachment_type
+            )
+            appendMessageSafe(userMsg)
+            ChatMemoryManager.shared.recordUserTurn(chatName: self.chat_name, text: in_text)
+        } else if self.rawUserInputForRetry.isEmpty {
+            self.rawUserInputForRetry = in_text
         }
+
+        let prevUser = lastUserMessageBeforeCurrent()
+        let prevAssistant = lastAssistantMessageText()
+        let modelIsReady = (self.chat != nil)
+        let preliminaryRoute = promptRouter.route(
+            query: in_text,
+            previousUserQuery: prevUser,
+            previousAssistantAnswer: prevAssistant,
+            supplementalContext: "",
+            customSystemPrompt: system_prompt,
+            useRag: useRag,
+            consumePendingStates: modelIsReady
+        )
+
+        self.activeTurnUserQuery = preliminaryRoute.effectiveQuery
+
+        if modelIsReady && preliminaryRoute.didResetTopicContext {
+            self.semanticMap.notifyTopicShift()
+            ChatMemoryManager.shared.notifyTopicShift(for: self.chat_name)
+        }
+
+        if let immediateChoiceReply = preliminaryRoute.immediateReplyText {
+            self.activeRouteResult = preliminaryRoute
+            let choiceMsg = Message(sender: .system, state: .predicted(totalSecond: 0), text: immediateChoiceReply, tok_sec: 0)
+            appendMessageSafe(choiceMsg)
+            ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: immediateChoiceReply)
+            self.state = .completed
+            self.AI_typing += 1
+            self.save_chat_history_and_state()
+            return
+        }
+
+        let effectiveUseRag = (preliminaryRoute.category == .greetingCasual) ? false : useRag
+        let effectiveUseWebSearch = (preliminaryRoute.category == .greetingCasual) ? false : useWebSearch
+
+        if self.chat == nil {
+            self.load_progress = 0.0
+            self.state = .loading
+            self.model_loading = true
+            self.AI_typing += 1
+
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 35_000_000)
+
+            guard self.load_model_by_chat_name_prepare(
+                self.chat_name,
+                in_text: in_text,
+                attachment: attachment,
+                attachment_type: attachment_type
+            ) == true else {
+                self.finish_load(append_err_msg: true, msg_text: "Failed to initialize model.")
+                return
+            }
+            _ = self.load_model_by_chat_name(
+                self.chat_name,
+                in_text: in_text,
+                attachment: attachment,
+                attachment_type: attachment_type,
+                useRag: effectiveUseRag,
+                useWebSearch: effectiveUseWebSearch
+            )
+            return
+        }
+
+        guard let chatObj = self.chat, let chatModel = chatObj.model else {
+            self.finish_load(append_err_msg: true, msg_text: "Model context is unavailable.")
+            return
+        }
+
+        let prevCategory = self.activeRouteResult?.category
+        if chatModel.nPast > 0 && prevCategory == .calculationCheck
+            && (preliminaryRoute.category == .detailedBreakdownYes || preliminaryRoute.category == .explanationConcept) {
+            chatModel.rewindContext(toPos: 0)
+            chatModel.nPast = 0
+            self.lastUserQueryNormalized = ""
+            self.nPastBeforeLastTurn = 0
+        }
+
+        let normalizedCurrentQuery = preliminaryRoute.effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedCurrentQuery.isEmpty && normalizedCurrentQuery == self.lastUserQueryNormalized && self.nPastBeforeLastTurn < chatModel.nPast {
+            chatModel.rewindContext(toPos: self.nPastBeforeLastTurn)
+        }
+        self.lastUserQueryNormalized = normalizedCurrentQuery
+        self.nPastBeforeLastTurn = chatModel.nPast
+
+        self.updateTopicShiftAndResetCacheIfNeeded(for: preliminaryRoute.effectiveQuery)
+
+        // Применяем динамические параметры сэмплирования под выбранную категорию
+        self.applyGenerationOverrides(preliminaryRoute.generationOverrides)
+
+        let generationID = UUID()
+        self.activeGenerationID = generationID
+        self.abortRequestedForCurrentGeneration = false
+        chatObj.flagExit = false
+        self.predicting = true
+        self.numberOfTokens = 0
+        self.action_button_icon = "stop.circle"
+        self.resetThinkingState()
+        self.start_predicting_time = DispatchTime.now()
+
+        let assistantMsg = Message(sender: .system, state: .none, text: "", tok_sec: 0)
+        appendMessageSafe(assistantMsg)
+        self.AI_typing += 1
+
+        let dynamicBudgetChars = self.computeRemainingContextBudgetChars(
+            contextTotal: chatModel.contextParams.context,
+            nPast: chatModel.nPast,
+            reserveForReplyTokens: Int(preliminaryRoute.generationOverrides.maxTokens)
+        )
+
+        let activeDocs = effectiveUseRag ? self.ragDocuments.filter { $0.isSelected } : []
+        let activeDocNames = activeDocs.map { $0.fileName }
+
+        let skipSemanticMapCategories: Set<PromptCategory> = [.greetingCasual, .detailedBreakdownYes, .calculationCheck, .explanationConcept]
+        let shouldUseSemanticMap = effectiveUseRag || !skipSemanticMapCategories.contains(preliminaryRoute.category)
+        let semanticResolution: SemanticResolutionResult? = shouldUseSemanticMap
+            ? self.semanticMap.resolveQuery(preliminaryRoute.effectiveQuery, activeDocumentNames: activeDocNames)
+            : nil
+        let semanticHint: String? = semanticResolution.flatMap { self.semanticMap.formatContextHint(for: $0) }
+        var preferredPageHint: String? = nil
+        if let res = semanticResolution, case .resolved(_, let branch, _, _) = res {
+            preferredPageHint = branch?.pageHint
+        }
+
+        let requiresImmediateWeb = effectiveUseWebSearch && self.queryRequiresImmediateFreshness(preliminaryRoute.effectiveQuery)
+        let enableAgenticProbe = effectiveUseWebSearch && !requiresImmediateWeb && self.shouldOfferAgenticWebSearch(for: preliminaryRoute.effectiveQuery)
+
+        let passportBudget = activeDocs.isEmpty ? 0 : min(700, dynamicBudgetChars / 5)
+        let remainingForTurnContext = max(320, dynamicBudgetChars - passportBudget)
+        let dynamicCtx = await self.prepareDynamicContext(
+            query: preliminaryRoute.effectiveQuery,
+            isCasual: preliminaryRoute.category == .greetingCasual,
+            isBreakdownYes: preliminaryRoute.category == .detailedBreakdownYes,
+            useRag: effectiveUseRag,
+            useWebSearch: requiresImmediateWeb,
+            isColdStart: chatModel.nPast == 0,
+            prefixPassportBlock: "",
+            preferredPageHint: preferredPageHint,
+            semanticHint: semanticHint,
+            maxChars: remainingForTurnContext
+        )
+
+        let finalUserPrompt: String
+        if !dynamicCtx.supplementalContext.isEmpty && !preliminaryRoute.userPrompt.contains(dynamicCtx.supplementalContext) {
+            finalUserPrompt = "\(dynamicCtx.supplementalContext)\n\n\(preliminaryRoute.userPrompt)"
+        } else {
+            finalUserPrompt = preliminaryRoute.userPrompt
+        }
+        self.activeRouteResult = preliminaryRoute
+
+        let prefixBundle = self.resolveCachedPrefix(
+            rawSystemPrompt: preliminaryRoute.systemPrompt,
+            includeWebSearchInstruction: enableAgenticProbe && chatModel.nPast == 0,
+            maxSystemChars: max(960, dynamicBudgetChars / 3),
+            activeDocs: activeDocs,
+            passportBudgetChars: passportBudget
+        )
+
+        self.state = .none
+        self.agenticProbeActive = enableAgenticProbe
+        self.agenticProbeBuffer = ""
+        self.pendingAgenticSearchQuery = nil
+
+        // Системный промпт вшивается строго на холодном старте (nPast == 0)
+        let finalSystemPrompt: String? = (chatModel.nPast == 0) ? prefixBundle.systemPrompt : nil
+        let groundedPrompt = finalUserPrompt
+
+        var sourcesFooter = ""
+        if !dynamicCtx.webSnippets.isEmpty {
+            let links = dynamicCtx.webSnippets.prefix(3).map { item -> String in
+                if !item.url.isEmpty {
+                    return "[\(item.source)](\(item.url))"
+                }
+                return item.source
+            }
+            sourcesFooter = "\n\n*🔎 «\(dynamicCtx.resolvedQuery)» • Источники: \(links.joined(separator: " · "))*"
+        }
+
+        InferenceDiagnosticsManager.shared.beginSession(
+            chatName: self.chat_name,
+            modelName: self.model_name,
+            promptText: groundedPrompt,
+            systemPrompt: finalSystemPrompt,
+            contextParams: chatModel.contextParams,
+            sampleParams: chatModel.sampleParams,
+            mtpActive: chatModel.isDraftMTPActive,
+            speculativeMode: chatModel.speculativeModeDescription
+        )
+
+        let imgPath: String? = (attachment_type == "img") ? attachment : nil
+        let capturedSourcesFooter = sourcesFooter
+
+        let streamLock = NSLock()
+        var bufferedRawText = ""
+        var completionFinalString = ""
+
+        chatObj.conversation(
+            groundedPrompt,
+            { [weak self] str, time in
+                guard let self = self else { return }
+                let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
+                streamLock.lock()
+                bufferedRawText += str
+                streamLock.unlock()
+
+                if shouldBreakLoop {
+                    chatObj.flagExit = true
+                }
+
+                DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID, !self.abortRequestedForCurrentGeneration else {
+                        return
+                    }
+                    if shouldBreakLoop {
+                        self.stop_predict()
+                        return
+                    }
+                    var msgCopy = assistantMsg
+                    self.messages_lock.lock()
+                    if let last = self.messages.last, last.id == assistantMsg.id {
+                        msgCopy = last
+                    }
+                    self.messages_lock.unlock()
+
+                    _ = self.process_predicted_str(str, time, &msgCopy, generationID: generationID)
+                }
+            },
+            nil,
+            { [weak self] finalStr in
+                guard let self = self else { return }
+                streamLock.lock()
+                completionFinalString = finalStr
+                let fallbackAccumulated = bufferedRawText
+                streamLock.unlock()
+
+                let resolvedText = completionFinalString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? fallbackAccumulated
+                    : completionFinalString
+
+                DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID else { return }
+
+                    if self.abortRequestedForCurrentGeneration {
+                        self.finalizeGeneration(
+                            generationID: generationID,
+                            completionText: resolvedText,
+                            sourcesFooter: "",
+                            reason: "Stopped (user)",
+                            isError: false,
+                            allowRetryOnEmpty: false
+                        )
+                        return
+                    }
+
+                    if let requestedSearchQuery = self.pendingAgenticSearchQuery ?? self.extractAgenticSearchCommand(from: resolvedText) {
+                        self.pendingAgenticSearchQuery = nil
+                        self.agenticProbeActive = false
+                        self.agenticProbeBuffer = ""
+                        Task {
+                            await self.continueWithAgenticWebSearch(
+                                generationID: generationID,
+                                assistantMsg: assistantMsg,
+                                originalUserQuery: preliminaryRoute.effectiveQuery,
+                                searchQuery: requestedSearchQuery,
+                                existingRagContext: dynamicCtx.supplementalContext,
+                                systemPrompt: finalSystemPrompt,
+                                imgPath: imgPath
+                            )
+                        }
+                        return
+                    }
+
+                    self.finalizeGeneration(
+                        generationID: generationID,
+                        completionText: resolvedText,
+                        sourcesFooter: capturedSourcesFooter,
+                        reason: "Completed",
+                        isError: false
+                    )
+                }
+            },
+            system_prompt: finalSystemPrompt,
+            img_path: imgPath
+        )
     }
 
-    private func isStrictCasualGreeting(_ lower: String) -> Bool {
-        let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        let casualSet: Set<String> = [
-            "привет", "приветик", "прив", "здравствуй", "здравствуйте", "доброе утро", "добрый день",
-            "добрый вечер", "доброй ночи", "хай", "хелло", "hi", "hello", "hey", "yo", "ку", "салют",
-            "здарова", "здорово", "доброго", "живой",
-            "как дела", "как ты", "как сам", "как жизнь", "что нового", "как настроение", "чем занят",
-            "ты тут", "ты здесь", "на связи", "работаешь",
-            "спасибо", "спс", "благодарю", "спасибо большое", "от души", "благодарочка",
-            "понял", "понятно", "ясно", "принято", "ок", "окей", "okay", "добро",
-            "ладно", "хорошо", "отлично", "супер", "класс", "круто", "крутяк", "огонь", "пушка",
-            "топ", "имба", "чётко", "четко", "красава", "замечательно", "шикарно", "норм", "нормально",
-            "нет", "не надо", "не нужно", "пока", "до связи", "до свидания", "спокойной ночи", "удачи", "хорошего дня", "бывай",
-            "отлично помоги мне", "помоги мне", "погнали", "начнем", "начнём"
+    private func queryRequiresImmediateFreshness(_ query: String) -> Bool {
+        let lower = query.lowercased()
+        let immediateTriggers = [
+            "сегодня", "сейчас", "вчера", "погода", "курс доллара", "курс евро", "курс валют",
+            "новости", "последние события", "свежие данные", "в 2025", "в 2026", "2025 год", "2026 год",
+            "кто выиграл", "счёт матча", "актуальная цена", "сколько сейчас стоит"
         ]
-        return casualSet.contains(cleaned)
+        return immediateTriggers.contains { lower.contains($0) }
     }
 
-    private func scoreCategories(
+    private func extractAgenticSearchCommand(from text: String) -> String? {
+        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let closeRange = cleaned.range(of: "</think>") {
+            cleaned = String(cleaned[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard cleaned.uppercased().hasPrefix("[SEARCH:"),
+              let endBracket = cleaned.firstIndex(of: "]") else {
+            return nil
+        }
+        let startIdx = cleaned.index(cleaned.startIndex, offsetBy: 8)
+        let query = String(cleaned[startIdx..<endBracket]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty ? nil : query
+    }
+
+    private func continueWithAgenticWebSearch(
+        generationID: UUID,
+        assistantMsg: Message,
+        originalUserQuery: String,
+        searchQuery: String,
+        existingRagContext: String,
+        systemPrompt: String?,
+        imgPath: String?
+    ) async {
+        guard self.activeGenerationID == generationID,
+              !self.abortRequestedForCurrentGeneration,
+              let chatObj = self.chat,
+              let chatModel = chatObj.model else {
+            return
+        }
+
+        self.state = .webSearch
+        self.resetThinkingState()
+        chatObj.flagExit = false
+
+        let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: originalUserQuery)
+        let searchRes = await WebSearchService.searchSnippets(
+            query: searchQuery,
+            topicHint: topicHint,
+            maxResults: 4
+        )
+        let freshSnippets = searchRes.snippets.filter { item in
+            let sig = String(item.snippet.prefix(90)).lowercased()
+            return !self.lastTurnSnippetSignatures.contains(sig)
+        }
+        let webSnippets = freshSnippets.isEmpty ? searchRes.snippets : freshSnippets
+        let resolvedQuery = searchRes.effectiveQuery
+
+        let remainingChars = self.computeRemainingContextBudgetChars(
+            contextTotal: chatModel.contextParams.context,
+            nPast: chatModel.nPast,
+            reserveForReplyTokens: 512
+        )
+        let webBlock = WebSearchService.buildPromptContext(
+            snippets: webSnippets,
+            resolvedQuery: resolvedQuery,
+            maxChars: max(260, Int(Double(remainingChars) * 0.65))
+        )
+        if !webBlock.isEmpty {
+            self.lastTurnSnippetSignatures.formUnion(webSnippets.map { String($0.snippet.prefix(90)).lowercased() })
+            self.turnsSinceLastHeavyContext = 0
+        }
+
+        self.state = .none
+
+        var blocks: [String] = []
+        if !existingRagContext.isEmpty {
+            blocks.append(existingRagContext)
+        }
+        if !webBlock.isEmpty {
+            blocks.append(webBlock)
+        }
+        let combinedContext = self.trimContextPayload(blocks.joined(separator: "\n\n"), maxChars: remainingChars)
+
+        let followUpPrompt = self.buildGroundedPrompt(
+            userQuery: originalUserQuery,
+            supplementalContext: combinedContext
+        )
+
+        var sourcesFooter = ""
+        if !webSnippets.isEmpty {
+            let links = webSnippets.prefix(3).map { item -> String in
+                if !item.url.isEmpty {
+                    return "[\(item.source)](\(item.url))"
+                }
+                return item.source
+            }
+            sourcesFooter = "\n\n*🔎 «\(resolvedQuery)» • Источники: \(links.joined(separator: " · "))*"
+        }
+
+        let followUpSystemPrompt: String? = (chatModel.nPast == 0) ? systemPrompt : nil
+
+        let streamLock = NSLock()
+        var bufferedRawText = ""
+        var completionFinalString = ""
+
+        chatObj.conversation(
+            followUpPrompt,
+            { [weak self] str, time in
+                guard let self = self else { return }
+                let shouldBreakLoop = InferenceDiagnosticsManager.shared.recordToken(str)
+                streamLock.lock()
+                bufferedRawText += str
+                streamLock.unlock()
+
+                if shouldBreakLoop {
+                    chatObj.flagExit = true
+                }
+
+                DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID, !self.abortRequestedForCurrentGeneration else {
+                        return
+                    }
+                    if shouldBreakLoop {
+                        self.stop_predict()
+                        return
+                    }
+                    var msgCopy = assistantMsg
+                    self.messages_lock.lock()
+                    if let last = self.messages.last, last.id == assistantMsg.id {
+                        msgCopy = last
+                    }
+                    self.messages_lock.unlock()
+
+                    _ = self.process_predicted_str(str, time, &msgCopy, generationID: generationID)
+                }
+            },
+            nil,
+            { [weak self] finalStr in
+                guard let self = self else { return }
+                streamLock.lock()
+                completionFinalString = finalStr
+                let fallbackAccumulated = bufferedRawText
+                streamLock.unlock()
+
+                let resolvedText = completionFinalString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? fallbackAccumulated
+                    : completionFinalString
+
+                DispatchQueue.main.async {
+                    guard self.activeGenerationID == generationID else { return }
+                    self.finalizeGeneration(
+                        generationID: generationID,
+                        completionText: resolvedText,
+                        sourcesFooter: self.abortRequestedForCurrentGeneration ? "" : sourcesFooter,
+                        reason: self.abortRequestedForCurrentGeneration ? "Stopped (user)" : "Completed (WebSearch)",
+                        isError: false,
+                        allowRetryOnEmpty: !self.abortRequestedForCurrentGeneration
+                    )
+                }
+            },
+            system_prompt: followUpSystemPrompt,
+            img_path: imgPath
+        )
+    }
+
+    private func prepareDynamicContext(
         query: String,
-        lower: String,
+        isCasual: Bool,
+        isBreakdownYes: Bool,
         useRag: Bool,
-        entities: [String: String],
-        subjectEntity: String?,
-        isContextFollowUp: Bool
-    ) -> [PromptCategory: Double] {
-        var s: [PromptCategory: Double] = [:]
-        for cat in PromptCategory.allCases {
-            s[cat] = 0.05
+        useWebSearch: Bool,
+        isColdStart: Bool,
+        prefixPassportBlock: String,
+        preferredPageHint: String?,
+        semanticHint: String?,
+        maxChars: Int
+    ) async -> (supplementalContext: String, webSnippets: [WebSearchSnippet], resolvedQuery: String) {
+        var supplementalBlocks: [String] = []
+        var webSnippets: [WebSearchSnippet] = []
+        var resolvedQuery = query
+
+        if !isCasual && !isBreakdownYes,
+           let hint = semanticHint, !hint.isEmpty {
+            supplementalBlocks.append(hint)
         }
 
-        let hasDigit = query.rangeOfCharacter(from: .decimalDigits) != nil
-        let hasMathSym = query.contains("=") || query.contains("+") || query.contains("*") || query.contains("/") || query.contains("^") || query.contains("×") || query.contains("÷")
-
-        // 1. Справочный, объясняющий и гуманитарно-исторический режим
-        let wordsCount = query.split(separator: " ").count
-        let isShortTermLookup = wordsCount <= 4 && !hasDigit && !hasMathSym && !hasExplicitCalculationCommand(lower)
-        let conceptMarkers = [
-            "закон", "правило", "принцип", "теорема", "эффект", "явление", "формула",
-            "определение", "понятие", "битва", "война", "препарат", "нация", "государство",
-            "революция", "эпоха", "культура", "традиция", "феномен", "термин", "каганат"
-        ]
-        if isShortTermLookup && (conceptMarkers.contains(where: { lower.contains($0) }) || subjectEntity != nil) {
-            s[.explanationConcept, default: 0] += 0.55
+        if isColdStart && !isCasual {
+            let coldBudget = min(1400, max(300, maxChars / 4))
+            let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
+                for: self.chat_name,
+                excluding: query,
+                maxChars: coldBudget
+            )
+            if !coldDialogue.isEmpty {
+                supplementalBlocks.append(coldDialogue)
+            }
         }
 
-        if isContextFollowUp && subjectEntity != nil && entities.isEmpty {
-            s[.explanationConcept, default: 0] += 0.42
-        }
-
-        let explainWords = [
-            "объясн", "что такое", "кто такой", "кто такая", "в чем смысл", "в чём смысл",
-            "в чем суть", "в чём суть", "в чём соль", "в чем соль", "формулиров",
-            "как работает", "как устроен", "почему", "зачем", "откуда", "простыми словами",
-            "на пальцах", "для чайников", "разжуй", "поясни за", "ликбез", "что за зверь",
-            "учебник", "определен", "трактовк", "дозировк", "совместим", "побочк",
-            "противопоказан", "механизм действия", "последстви", "причин", "предпосыл",
-            "итог", "значен", "роль ", "давай обсудим", "обсудим", "поговорим",
-            "расскажи", "истор", "создан", "формирован", "возникновен", "становлен",
-            "в каком году", "когда начался", "с чего начался", "какие были",
-            "составь список", "список событий", "хронолог", "от появления", "до исчезновения"
-        ]
-        for w in explainWords where lower.contains(w) {
-            s[.explanationConcept, default: 0] += 0.26
-        }
-
-        // 2. Расчёты и физика (разговорные формулировки, электротехника, финансы, замена параметров)
-        let calcWords = [
-            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "прикинь", "уравнен",
-            "ток", "напряжен", "напруг", "просадк", "сопротивлен", "мощност", "сечен",
-            "провод", "кабел", "медях", "люмин", "мм²", "мм2", "вольт", "ампер", "ватт",
-            "квт", "корень", "дроб", "процент", "автомат", "номинал", "уставк", "падение",
-            "потер", "нагрузк", "кпд", "хватит ли", "потянет ли", "выдержит ли", "вывезет ли",
-            "не выбьет ли", "не сгорит ли", "сколько выйдет", "сколько нужно", "переведи в",
-            "перекинь в", "маржа", "маржинальност", "юнит-экономик", "окупаемост", "roi",
-            "ндс", "чистыми", "грязными", "сложный процент", "косинус фи", "пусковой ток"
-        ]
-        for w in calcWords where lower.contains(w) {
-            s[.calculationCheck, default: 0] += 0.22
-        }
-        if hasDigit && hasMathSym {
-            s[.calculationCheck, default: 0] += 0.36
-        } else if hasDigit {
-            s[.calculationCheck, default: 0] += 0.16
-        }
-        if isContextFollowUp && !entities.isEmpty {
-            s[.calculationCheck, default: 0] += 0.38
-        }
-
-        // 3. Код и инженерия (написание, отладка, рефакторинг)
-        let codeGeneral = [
-            "код", "swift", "python", "c++", "xcode", "javascript", "typescript", "sql",
-            "функц", "класс", "метод", "скрипт", "компил", "запрос", "реализуй", "имплементируй",
-            "алгоритм на", "запили", "накидай код", "набросай скрипт", "бойлерплейт", "сниппет",
-            "парсер", "мидлвар", "эндпоинт", "миграц", "юнит-тест", "мок", "регулярк", "```"
-        ]
-        for w in codeGeneral where lower.contains(w) {
-            s[.codeWrite, default: 0] += 0.24
-        }
-        let debugWords = [
-            "ошибк", "баг", "краш", "упал", "не компилир", "не собирает", "не работает",
-            "вылетает", "падает", "ложится", "отваливает", "ругается", "крашится", "exception",
-            "error", "исправь", "почини", "пофикси", "разрули баг", "поправь", "утечк",
-            "течёт память", "стектрейс", "трейсбек", "сегфолт", "дедлок", "таймаут", "сломался билд"
-        ]
-        for w in debugWords where lower.contains(w) {
-            s[.codeDebug, default: 0] += 0.32
-        }
-        let refactorWords = [
-            "рефактор", "отрефактор", "оптимизир", "ускор", "ревью", "почисть код",
-            "улучши код", "сделай красиво", "причеши код", "костыл", "велосипед",
-            "спагетти", "ботлнек", "узкое место", "техдолг", "тормозит", "тупит", "фризит"
-        ]
-        for w in refactorWords where lower.contains(w) {
-            s[.codeReviewRefactor, default: 0] += 0.32
-        }
-
-        // 4. Работа с документами / RAG / нормативы / право
         if useRag {
-            s[.ragDocumentQA, default: 0] += 0.45
-        }
-        let docAndLawWords = [
-            "документ", "файл", "пункт", "подпункт", "статья", "договор", "по тексту", "в отчете", "в отчёте",
-            "что сказано", "найди в тексте", "мелким шрифтом", "подводные камни", "неустойк", "пеня",
-            "форс-мажор", "расторжен", "пуэ", "гост", "снип", "санпин", "тр тс", "техрегламент",
-            "кодекс", "по закону", "имеет ли право", "обязан ли", "штраф", "ответственност", "срок действия"
-        ]
-        for w in docAndLawWords where lower.contains(w) {
-            s[.ragDocumentQA, default: 0] += 0.26
-        }
-
-        // 5. Сравнение и выбор
-        let compareWords = [
-            "сравни", "сравнить", "отличи", "разниц", "что лучше", "что выбрать",
-            "плюсы и минусы", "за и против", "стоит ли брать", "стоит ли переплачивать",
-            "или лучше", "по сравнению", "что профитнее", "что живучее", "что надёжнее",
-            "бенчмарк", "versus", "vs", "на чаше весов"
-        ]
-        for w in compareWords where lower.contains(w) {
-            s[.comparisonTradeoffs, default: 0] += 0.28
+            self.state = .ragSearch
+            let ragBudget = useWebSearch ? Int(Double(maxChars) * 0.65) : Int(Double(maxChars) * 0.85)
+            let ragContext = await self.retrieveRagSnippets(
+                query: query,
+                prefixPassportBlock: prefixPassportBlock,
+                preferredPageHint: preferredPageHint,
+                maxChars: max(280, ragBudget)
+            )
+            if !ragContext.isEmpty {
+                supplementalBlocks.append(ragContext)
+            }
         }
 
-        // 6. Редактура, пересказ и перевод
-        let editWords = [
-            "переведи", "перевод", "сократи", "перепиши", "перефразир", "отредактир",
-            "исправь текст", "оформи", "выжми суть", "выжми воду", "убери воду",
-            "сделай короче", "саммари", "tl;dr", "напиши письмо", "рыбу письма",
-            "составь заявление", "составь претензию", "резюмируй", "причеши текст", "инфостиль"
-        ]
-        for w in editWords where lower.contains(w) {
-            s[.textRewriteEdit, default: 0] += 0.28
+        if useWebSearch && WebSearchService.shouldSearchWeb(for: query) {
+            self.state = .webSearch
+            let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: query)
+            let searchRes = await WebSearchService.searchSnippets(
+                query: query,
+                topicHint: topicHint,
+                maxResults: 4
+            )
+            let freshSnippets = searchRes.snippets.filter { item in
+                let sig = String(item.snippet.prefix(90)).lowercased()
+                return !self.lastTurnSnippetSignatures.contains(sig)
+            }
+            webSnippets = freshSnippets.isEmpty ? searchRes.snippets : freshSnippets
+            resolvedQuery = searchRes.effectiveQuery
+
+            let webBudget = useRag ? Int(Double(maxChars) * 0.35) : Int(Double(maxChars) * 0.70)
+            let webBlock = WebSearchService.buildPromptContext(
+                snippets: webSnippets,
+                resolvedQuery: resolvedQuery,
+                maxChars: max(220, webBudget)
+            )
+            if !webBlock.isEmpty {
+                supplementalBlocks.append(webBlock)
+                self.lastTurnSnippetSignatures.formUnion(webSnippets.map { String($0.snippet.prefix(90)).lowercased() })
+                self.turnsSinceLastHeavyContext = 0
+            }
         }
 
-        // 7. Планирование и пошаговые инструкции
-        let planWords = [
-            "план", "пошагов", "с чего начать", "с чего вообще заходить", "этап", "чек-лист",
-            "инструкц", "гайд", "мануал", "дорожная карта", "roadmap", "роадмап",
-            "порядок действий", "алгоритм действий", "пайплайн", "порядок запуска",
-            "как подготовиться", "как настроить", "разбей на спринт"
-        ]
-        for w in planWords where lower.contains(w) {
-            s[.planningSteps, default: 0] += 0.24
+        if !useRag && !(useWebSearch && !webSnippets.isEmpty) {
+            self.turnsSinceLastHeavyContext += 1
+            if self.turnsSinceLastHeavyContext >= 2 {
+                self.lastTurnSnippetSignatures.removeAll()
+            }
         }
 
-        // 8. Актуальные веб-факты
-        let freshWords = [
-            "сегодня", "сейчас", "вчера", "курс ", "нынче курс", "почём сейчас", "почем сейчас",
-            "цена", "стоимость", "погода", "новости", "2026", "релиз", "версия",
-            "актуальн", "свежи", "свежак", "последн", "апдейт", "когда выйдет", "пробей в сети", "загугли"
-        ]
-        for w in freshWords where lower.contains(w) {
-            s[.factWebFresh, default: 0] += 0.25
-        }
-
-        // 9. Сложные многосоставные запросы
-        let qMarks = query.filter { $0 == "?" }.count
-        let lines = query.filter { $0 == "\n" }.count
-        if qMarks >= 2 || lines >= 2 || query.count >= 220 {
-            s[.multiPartComplex, default: 0] += 0.34
-        }
-
-        for key in s.keys {
-            s[key] = min(max(s[key] ?? 0.0, 0.0), 1.0)
-        }
-        return s
+        let combined = supplementalBlocks.joined(separator: "\n\n")
+        return (
+            supplementalContext: self.trimContextPayload(combined, maxChars: maxChars),
+            webSnippets: webSnippets,
+            resolvedQuery: resolvedQuery
+        )
     }
 
-    private func resolveSystemPrompt(category: PromptCategory, custom: String?) -> String {
-        if let customTrimmed = custom?.trimmingCharacters(in: .whitespacesAndNewlines), !customTrimmed.isEmpty {
-            return customTrimmed
-        }
-        return Self.systemPrompts[category] ?? Self.systemPrompts[.ambiguousClarify]!
-    }
-
-    private func buildUserPrompt(
-        category: PromptCategory,
+    private func retrieveRagSnippets(
         query: String,
-        context: String,
-        previousUserQuery: String,
-        previousAssistantAnswer: String,
-        patchedEntities: [String: String]? = nil,
-        subjectEntity: String? = nil
+        prefixPassportBlock: String,
+        preferredPageHint: String?,
+        maxChars: Int
+    ) async -> String {
+        ResetRAGUrl()
+        if self.ragDocuments.isEmpty {
+            await self.refreshRAGDocumentsState()
+        }
+        guard !self.ragDocuments.isEmpty else { return "" }
+
+        if !self.ragIndexLoaded {
+            await self.LoadRAGIndex(ragURL: self.ragUrl)
+        }
+
+        let activeDocs = self.ragDocuments.filter { $0.isSelected }
+        guard !activeDocs.isEmpty else { return "" }
+
+        var sections: [String] = []
+        sections.append("[ПРАВИЛА ОТВЕТА ПО ДОКУМЕНТУ: отвечай строго по приведённым фрагментам с указанием пункта/страницы; если данных нет — прямо сообщи об этом.]")
+
+        var usedChars = sections[0].count
+
+        if !prefixPassportBlock.isEmpty && usedChars + prefixPassportBlock.count + 8 <= maxChars {
+            sections.append(prefixPassportBlock)
+            usedChars += prefixPassportBlock.count + 8
+        }
+
+        if activeDocs.count == 2 && isComparisonQuery(query) {
+            let diffBudget = min(1400, maxChars - usedChars)
+            if diffBudget > 300 {
+                let diffReport = buildActiveDocumentsDiffReport(ragURL: self.ragUrl, maxChars: diffBudget)
+                if !diffReport.isEmpty && usedChars + diffReport.count <= maxChars {
+                    sections.append(diffReport)
+                    usedChars += diffReport.count
+                }
+            }
+        }
+
+        let adaptiveTop = maxChars < 1200 ? 2 : min(max(self.ragTop, 2), 3)
+        let hits = await hybridSearchDocuments(
+            query: query,
+            ragURL: self.ragUrl,
+            top: adaptiveTop,
+            preferredPageHint: preferredPageHint
+        )
+
+        let freshHits = hits.filter { !self.lastTurnSnippetSignatures.contains(self.snippetSignature($0.text)) }
+        let orderedHits = freshHits.isEmpty ? hits : (freshHits + hits.filter { self.lastTurnSnippetSignatures.contains(self.snippetSignature($0.text)) })
+
+        if !orderedHits.isEmpty {
+            var hitLines: [String] = ["[ФРАГМЕНТЫ ДОКУМЕНТА]"]
+            var nextSignatures: Set<String> = []
+            for hit in orderedHits {
+                let clean = hit.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                if usedChars + clean.count + 8 > maxChars { break }
+                hitLines.append(clean)
+                usedChars += clean.count + 8
+                nextSignatures.insert(self.snippetSignature(clean))
+            }
+            if hitLines.count > 1 {
+                sections.append(hitLines.joined(separator: "\n\n"))
+                self.lastTurnSnippetSignatures.formUnion(nextSignatures)
+                if self.lastTurnSnippetSignatures.count > 18 {
+                    self.lastTurnSnippetSignatures = nextSignatures
+                }
+                self.turnsSinceLastHeavyContext = 0
+            }
+        }
+
+        return sections.count > 1 ? sections.joined(separator: "\n\n") : ""
+    }
+
+    private func snippetSignature(_ text: String) -> String {
+        String(text.prefix(110)).lowercased()
+    }
+
+    private func buildGroundedPrompt(
+        userQuery: String,
+        supplementalContext: String
     ) -> String {
-        let trimmedCtx = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        var payloadParts: [String] = []
+        if !supplementalContext.isEmpty {
+            payloadParts.append(supplementalContext)
+        }
+        if payloadParts.isEmpty {
+            return userQuery
+        }
+        payloadParts.append("Вопрос пользователя:\n\(userQuery)")
+        return payloadParts.joined(separator: "\n\n")
+    }
 
-        switch category {
-        case .greetingCasual:
-            return query
+    private func trimSystemPrompt(_ prompt: String?, maxChars: Int) -> String? {
+        guard let prompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty else {
+            return nil
+        }
+        if prompt.count <= maxChars {
+            return prompt
+        }
+        return String(prompt.prefix(maxChars))
+    }
 
-        case .calculationCheck:
-            var parts: [String] = []
-            if !trimmedCtx.isEmpty {
-                parts.append(trimmedCtx)
-            }
-            if !previousUserQuery.isEmpty && previousUserQuery != query {
-                parts.append("Базовый контекст задачи: \(previousUserQuery)")
-            }
-            if let entitiesStr = formatEntities(patchedEntities, subject: subjectEntity), !entitiesStr.isEmpty {
-                parts.append("Актуальные параметры (с учётом замены): \(entitiesStr)")
-            }
-            parts.append("Текущий запрос: \(query)")
-            return parts.joined(separator: "\n")
+    private func trimContextPayload(_ text: String, maxChars: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= maxChars {
+            return trimmed
+        }
+        return DocumentClauseParser.truncateAtWordBoundary(trimmed, maxChars: maxChars)
+    }
 
-        case .detailedBreakdownYes:
-            if !trimmedCtx.isEmpty {
-                return "\(trimmedCtx)\n\nЗапрос: \(query)"
-            }
-            return "Предыдущий ответ:\n\(previousAssistantAnswer)\n\nЗапрос: \(query)"
+    private func sanitizeAssistantResponse(_ raw: String) -> String {
+        var cleaned = raw
 
-        case .continuation:
-            let tail = String(previousAssistantAnswer.suffix(480)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty {
-                return "Тема: \(previousUserQuery)\nКонец предыдущего ответа: «\(tail)»\nПродолжи без повтора: \(query)"
-            }
-            if !previousUserQuery.isEmpty {
-                return "Тема: \(previousUserQuery)\nЗапрос: \(query)"
-            }
-            return query
+        if let thinkOpen = cleaned.range(of: "<think>"),
+           let thinkClose = cleaned.range(of: "</think>"),
+           thinkOpen.lowerBound < thinkClose.upperBound {
+            cleaned.removeSubrange(thinkOpen.lowerBound..<thinkClose.upperBound)
+        } else if let thinkClose = cleaned.range(of: "</think>") {
+            cleaned.removeSubrange(cleaned.startIndex..<thinkClose.upperBound)
+        }
 
-        case .ragDocumentQA, .factWebFresh:
-            if !trimmedCtx.isEmpty {
-                return "Контекст:\n\(trimmedCtx)\n\nВопрос: \(query)"
+        let turnLeakMarkers = ["\nUser:", "\nAssistant:", "\nПользователь:", "\nАссистент:", "<|im_end|>", "</s>"]
+        for marker in turnLeakMarkers {
+            if let range = cleaned.range(of: marker) {
+                cleaned = String(cleaned[..<range.lowerBound])
             }
-            return query
+        }
 
-        case .explanationConcept, .comparisonTradeoffs:
-            var parts: [String] = []
-            if !trimmedCtx.isEmpty {
-                parts.append(trimmedCtx)
-            }
-            if let subj = subjectEntity, !subj.isEmpty, !query.lowercased().contains(subj.lowercased()) {
-                parts.append("Объект/тема диалога: \(subj)")
-            }
-            parts.append("Запрос: \(query)")
-            return parts.joined(separator: "\n")
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
-        case .codeWrite, .codeDebug, .codeReviewRefactor, .textRewriteEdit, .planningSteps, .multiPartComplex, .ambiguousClarify:
-            if !trimmedCtx.isEmpty {
-                return "\(trimmedCtx)\n\nЗапрос: \(query)"
-            }
-            return query
+    private func finish_load(append_err_msg: Bool = false, msg_text: String = "") {
+        self.model_loading = false
+        self.state = .none
+        if append_err_msg && !msg_text.isEmpty {
+            appendMessageSafe(Message(sender: .system, state: .error, text: msg_text, tok_sec: 0))
+            self.AI_typing += 1
+        }
+    }
+
+    public func run_after_delay(delay: Int, function: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) {
+            function()
         }
     }
 }
