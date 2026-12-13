@@ -47,6 +47,7 @@ final class AIChatModel: ObservableObject {
     private var messages_lock = NSLock()
     private var activeGenerationID: UUID? = nil
     private var abortRequestedForCurrentGeneration: Bool = false
+    private var lastTerminationWasLoopOrAbort: Bool = false
 
     // Интеллектуальный маршрутизатор категорий и состояний
     private let promptRouter = PromptRouter()
@@ -237,6 +238,7 @@ final class AIChatModel: ObservableObject {
         self.rawUserInputForRetry = ""
         self.lastUserQueryNormalized = ""
         self.nPastBeforeLastTurn = 0
+        self.lastTerminationWasLoopOrAbort = false
 
         if let existingChat, let existingModel = existingChat.model {
             existingChat.chatName = newChatFileName
@@ -410,6 +412,7 @@ final class AIChatModel: ObservableObject {
         self.rawUserInputForRetry = ""
         self.lastUserQueryNormalized = ""
         self.nPastBeforeLastTurn = 0
+        self.lastTerminationWasLoopOrAbort = false
         self.promptRouter.resetState()
         self.activeRouteResult = nil
         if let chatFile = chat_selection["chat"] {
@@ -486,7 +489,9 @@ final class AIChatModel: ObservableObject {
         if chat_config["draft_p_min"] == nil {
             chat_config["draft_p_min"] = detected.draftPMin as AnyObject
         }
-        if ModelPresetDetector.isSTEMReasoningModel(fileName: modelFileName) {
+
+        let isReasoningOrMTP = ModelPresetDetector.isSTEMReasoningModel(fileName: modelFileName) || detected.supportsDraftMTP
+        if isReasoningOrMTP {
             if chat_config["temp"] == nil {
                 chat_config["temp"] = detected.temp as AnyObject
             }
@@ -494,9 +499,18 @@ final class AIChatModel: ObservableObject {
                 chat_config["min_p"] = detected.minP as AnyObject
             }
             if chat_config["enable_thinking"] == nil {
-                chat_config["enable_thinking"] = true as AnyObject
-                chat_config["prompt_format"] = ModelPresetDetector.qwen3PromptFormat(enableThinking: true) as AnyObject
-                chat_config["auto_chat_template"] = false as AnyObject
+                chat_config["enable_thinking"] = detected.autoEnableThinking as AnyObject
+                if detected.supportsThinking {
+                    chat_config["prompt_format"] = ModelPresetDetector.qwen3PromptFormat(enableThinking: detected.autoEnableThinking) as AnyObject
+                    chat_config["auto_chat_template"] = false as AnyObject
+                }
+            } else if let explicitThinking = chat_config["enable_thinking"] as? Bool, detected.supportsThinking {
+                // Синхронизируем prompt_format со значением переключателя enable_thinking из настроек
+                let currentFmt = (chat_config["prompt_format"] as? String) ?? ""
+                if currentFmt.contains("<|im_start|>assistant") || currentFmt.isEmpty || currentFmt == "{{prompt}}" {
+                    chat_config["prompt_format"] = ModelPresetDetector.qwen3PromptFormat(enableThinking: explicitThinking) as AnyObject
+                    chat_config["auto_chat_template"] = false as AnyObject
+                }
             }
         }
     }
@@ -660,6 +674,10 @@ final class AIChatModel: ObservableObject {
         self.abortRequestedForCurrentGeneration = false
         self.restoreBaseSampleParamsIfNeeded()
 
+        if wasUserAborted || reason.contains("LoopGuard") {
+            self.lastTerminationWasLoopOrAbort = true
+        }
+
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - self.start_predicting_time.uptimeNanoseconds) / 1_000_000_000
         self.total_sec = max(elapsed, 0.001)
         let generatedCount = self.numberOfTokens
@@ -722,14 +740,17 @@ final class AIChatModel: ObservableObject {
                 self.emptyGenerationRetryCount += 1
                 let retryQuery = self.rawUserInputForRetry.isEmpty ? self.activeTurnUserQuery : self.rawUserInputForRetry
                 let shouldUseRagRetry = !self.ragDocuments.filter({ $0.isSelected }).isEmpty && currentRoute?.category != .greetingCasual
-                // При повреждённом KV-кэше C++ пересоздаём чистый экземпляр контекста после завершения фонового потока
-                self.chat?.flagExit = true
-                self.chat = nil
-                self.baseSampleParams = nil
-                self.cachedPrefix = nil
+                if let existingModel = self.chat?.model {
+                    existingModel.rewindContext(toPos: 0)
+                    existingModel.nPast = 0
+                    self.cachedPrefix = nil
+                    self.lastUserQueryNormalized = ""
+                    self.nPastBeforeLastTurn = 0
+                    self.lastTerminationWasLoopOrAbort = true
+                }
                 if !retryQuery.isEmpty {
                     Task {
-                        try? await Task.sleep(nanoseconds: 180_000_000)
+                        try? await Task.sleep(nanoseconds: 120_000_000)
                         await self.Send(
                             message: retryQuery,
                             append_user_message: false,
@@ -958,8 +979,48 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
+    private func normalizeLatexDelimiters(_ text: String, isFinal: Bool) -> String {
+        var normalized = text
+            .replacingOccurrences(of: "\\[", with: "\n$$\n")
+            .replacingOccurrences(of: "\\]", with: "\n$$\n")
+            .replacingOccurrences(of: "\\(", with: "$")
+            .replacingOccurrences(of: "\\)", with: "$")
+
+        // Убираем обратные кавычки вокруг формул вида `$ ... $` или `$$ ... $$`
+        if let backtickMathRegex = try? NSRegularExpression(pattern: #"`(\${1,2}[^`\n]+\${1,2})`"#) {
+            let range = NSRange(normalized.startIndex..., in: normalized)
+            normalized = backtickMathRegex.stringByReplacingMatches(in: normalized, range: range, withTemplate: "$1")
+        }
+
+        // Контроль нечётных разделителей $$
+        let blockCount = normalized.components(separatedBy: "$$").count - 1
+        if blockCount % 2 != 0 {
+            if isFinal {
+                // Если формула оборвалась в конце ответа, закрываем блок $$ чтобы карточка отрендерилась
+                normalized += "\n$$"
+            } else {
+                normalized += "\n$$"
+            }
+        }
+
+        // Контроль нечётных одиночных $ (вне $$)
+        let withoutBlocks = normalized.replacingOccurrences(of: "$$", with: "")
+        let inlineDollarCount = withoutBlocks.filter { $0 == "$" }.count
+        if inlineDollarCount % 2 != 0 {
+            if isFinal {
+                if let lastDollar = normalized.lastIndex(of: "$") {
+                    normalized.remove(at: lastDollar)
+                }
+            } else {
+                normalized += "$"
+            }
+        }
+
+        return normalized
+    }
+
     private func formatStreamingMarkdown(_ raw: String) -> String {
-        var text = raw
+        var text = normalizeLatexDelimiters(raw, isFinal: false)
 
         let fenceCount = text.components(separatedBy: "```").count - 1
         if fenceCount % 2 != 0 {
@@ -1189,6 +1250,16 @@ final class AIChatModel: ObservableObject {
         guard let chatObj = self.chat, let chatModel = chatObj.model else {
             self.finish_load(append_err_msg: true, msg_text: "Model context is unavailable.")
             return
+        }
+
+        // Если предыдущий ход был оборван LoopGuard/пользователем или ушёл в 0 токенов,
+        // сбрасываем KV-кэш на 0, чтобы повреждённый хвост не блокировал генерацию.
+        if self.lastTerminationWasLoopOrAbort && chatModel.nPast > 0 {
+            chatModel.rewindContext(toPos: 0)
+            chatModel.nPast = 0
+            self.lastUserQueryNormalized = ""
+            self.nPastBeforeLastTurn = 0
+            self.lastTerminationWasLoopOrAbort = false
         }
 
         let prevCategory = self.activeRouteResult?.category
@@ -1594,8 +1665,8 @@ final class AIChatModel: ObservableObject {
             supplementalBlocks.append(hint)
         }
 
-        if isColdStart && !isCasual {
-            let coldBudget = min(1400, max(300, maxChars / 4))
+        if isColdStart && !isCasual && !isBreakdownYes {
+            let coldBudget = min(1100, max(280, maxChars / 4))
             let coldDialogue = ChatMemoryManager.shared.buildColdStartDialogueBlock(
                 for: self.chat_name,
                 excluding: query,
@@ -1793,6 +1864,7 @@ final class AIChatModel: ObservableObject {
             }
         }
 
+        cleaned = normalizeLatexDelimiters(cleaned, isFinal: true)
         return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
