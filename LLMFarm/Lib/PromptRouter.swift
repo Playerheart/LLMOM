@@ -50,7 +50,6 @@ private struct PendingBreakdownOfferState {
     let topicLemmas: Set<String>
 }
 
-/// Контекстный якорь сущностей для наследования и частичной замены параметров (Context Patching)
 private struct ActiveEntityContext {
     var domain: PromptCategory
     var subjectEntity: String?
@@ -62,7 +61,6 @@ private struct ActiveEntityContext {
 
 final class PromptRouter {
 
-    /// Сниженный порог сомнения (2.5%): при разрыве <= 0.025 срабатывает контекстный тай-брейк без наводящих вопросов
     private let parityMarginThreshold: Double = 0.025
 
     private var pendingBreakdownOffer: PendingBreakdownOfferState?
@@ -79,14 +77,15 @@ final class PromptRouter {
         "разжевать", "пояснить", "прикинуть", "запилить", "накидать", "сделать"
     ]
 
+    private static let latexFormattingRule =
+        "ПРАВИЛА ФОРМУЛ (LaTeX): все выносные формулы оформляй строго в двойных долларах $$ ... $$ на отдельных строках, а переменные и числа в степени внутри текста — в парных одинарных $ ... $. Запрещено использовать \\[ ... \\], \\( ... \\) и обратные кавычки `...` вокруг формул."
+
     private static let decisionAndAssumptionsPolicy = """
     ПРАВИЛА ПРИНЯТИЯ РЕШЕНИЙ И ДОПУЩЕНИЙ:
     1. Запрещено останавливать ответ ради уточняющих вопросов, если данных достаточно для базового решения.
     2. Если второстепенный параметр не указан (например, материал жилы, температура, среда), прими стандартное или безопасное значение по умолчанию, выполни задачу и зафиксируй допущение одной строкой в формате: «Допущение: [параметр = значение]».
     3. В конце ответа разрешена максимум ОДНА строка предложения следующего шага или подробного разбора. Списки вопросов запрещены.
     """
-
-    // MARK: - Шаблоны системных промптов
 
     private static let systemPrompts: [PromptCategory: String] = [
         .greetingCasual:
@@ -96,17 +95,21 @@ final class PromptRouter {
             """
             Ты инженер-расчётчик. Дай:
             1) формулу с корректными единицами измерения (не путай удельное сопротивление ρ [Ом·мм²/м] с погонным сопротивлением [Ом/м], и не умножай уже заданную площадь сечения S на π);
-            2) точное вычисление;
+            2) точное вычисление (числа больше $10^{12}$ или меньше $10^{-6}$ записывай строго в стандартной научной нотации $a \\times 10^n$, не выписывая длинные цепочки нулей);
             3) краткую проверку размерности и физического/практического смысла результата (с учётом безопасности и нормативов).
+            \(latexFormattingRule)
             \(decisionAndAssumptionsPolicy)
             В самом конце одной короткой строкой спроси: «Сделать подробный пошаговый разбор?». Не пиши подробный разбор заранее без подтверждения пользователя.
             """,
 
         .detailedBreakdownYes:
-            "Пользователь подтвердил подробный разбор предыдущего решения. Распиши шаги последовательно: смысл величин, перевод единиц измерения, ход вычислений и практический вывод, без лишней воды и без наводящих вопросов.",
+            """
+            Пользователь подтвердил подробный разбор предыдущего решения. Распиши шаги последовательно: смысл величин, перевод единиц измерения, ход вычислений (большие числа записывай только в научной нотации $a \\times 10^n$) и практический вывод, без лишней воды и без наводящих вопросов.
+            \(latexFormattingRule)
+            """,
 
         .continuation:
-            "Продолжи ответ по текущей теме ровно с места остановки или раскрой её глубже и подробнее. Если тема техническая/физическая — приведи формулу с расшифровкой величин; если гуманитарная/историческая — раскрой ключевые этапы, причины, даты и действующих лиц без выдуманных формул и без наводящих вопросов.",
+            "Продолжи ответ по текущей теме ровно с места остановки или раскрой её глубже и подробнее. Если тема техническая/физическая — приведи формулу с расшифровкой величин (в формате $$ ... $$ / $ ... $); если гуманитарная/историческая — раскрой ключевые этапы, причины, даты и действующих лиц без выдуманных формул и без наводящих вопросов.",
 
         .codeWrite:
             """
@@ -127,7 +130,10 @@ final class PromptRouter {
             "Ты аналитик решений. Сравни варианты по ключевым критериям (плюсы, минусы, ограничения, сценарий применения) без навязывания единственного выбора, если нет жёстких условий.",
 
         .explanationConcept:
-            "Ты справочный ассистент и преподаватель. Если запрос касается закона, термина, препарата или исторического события — дай точную трактовку/определение и основную формулу (если применима) с расшифровкой величин и единиц измерения. Отвечай прямо по существу без наводящих вопросов и выдуманных задач.",
+            """
+            Ты справочный ассистент и преподаватель. Если запрос касается закона, термина, препарата или исторического события — дай точную трактовку/определение и основную формулу (если применима) с расшифровкой величин и единиц измерения. Отвечай прямо по существу без наводящих вопросов и выдуманных задач.
+            \(latexFormattingRule)
+            """,
 
         .textRewriteEdit:
             "Ты редактор. Сохраняй исходный смысл и факты пользователя, улучшая стиль, структуру или перевод под указанный формат.",
@@ -148,20 +154,18 @@ final class PromptRouter {
             "Ты лаконичный ассистент. Дай самый вероятный краткий ответ по умолчанию без лишних наводящих вопросов; задай один короткий вопрос о цели только если пользователь прислал набор параметров без какого-либо действия."
     ]
 
-    // MARK: - Пресеты сэмплирования по категориям
-
     static func generationOverrides(for category: PromptCategory) -> GenerationOverrides {
         switch category {
         case .calculationCheck:
-            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.05, maxTokens: 420)
+            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.05, maxTokens: 600)
         case .detailedBreakdownYes:
-            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1100)
+            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1200)
         case .codeWrite, .codeDebug, .codeReviewRefactor:
             return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.05, maxTokens: 1400)
         case .ragDocumentQA, .factWebFresh:
             return GenerationOverrides(temperature: 0.08, topP: 0.80, repeatPenalty: 1.05, maxTokens: 750)
         case .explanationConcept, .textRewriteEdit:
-            return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 550)
+            return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 650)
         case .comparisonTradeoffs, .multiPartComplex, .planningSteps, .continuation:
             return GenerationOverrides(temperature: 0.32, topP: 0.90, repeatPenalty: 1.10, maxTokens: 1000)
         case .greetingCasual:
@@ -170,8 +174,6 @@ final class PromptRouter {
             return GenerationOverrides(temperature: 0.25, topP: 0.88, repeatPenalty: 1.08, maxTokens: 250)
         }
     }
-
-    // MARK: - Управление состоянием диалога
 
     func resetState() {
         pendingBreakdownOffer = nil
@@ -182,8 +184,8 @@ final class PromptRouter {
 
     func seedTopicFromHistory(userQuery: String) {
         let trimmed = userQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStrictCasualGreeting(trimmed.lowercased()) else { return }
-        if !isEllipticalTopicContinuation(trimmed.lowercased()) && !isExplicitAffirmation(trimmed.lowercased()) {
+        guard !trimmed.isEmpty, !isStrictCasualGreeting(trimmed.lowercased()), !isExplicitAffirmation(trimmed.lowercased()) else { return }
+        if !isEllipticalTopicContinuation(trimmed.lowercased()) {
             lastActiveTopicQuery = trimmed
             let extracted = extractStructuredEntities(from: trimmed)
             let subject = extractSubjectEntity(from: trimmed, structuredEntities: extracted)
@@ -230,25 +232,20 @@ final class PromptRouter {
         return result
     }
 
-    // MARK: - Извлечение инженерных и предметных сущностей
-
     private func extractStructuredEntities(from text: String) -> [String: String] {
         var found: [String: String] = [:]
         let lower = text.lowercased()
 
-        // 1. Конфигурация кабеля / жильность (например: 3х2,5 или 3×2.5)
         if let cableRange = lower.range(of: #"\b\d+\s*[xх×*]\s*\d+(?:[.,]\d+)?\b"#, options: .regularExpression) {
             found["cable_spec"] = String(text[cableRange]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // 2. Сечение проводника (например: 2,5 мм2, сечение 4 мм², 4 кв.мм или "сечение 4 мм")
         if let secRange = lower.range(of: #"(?:(?:сечен\w*|жил\w*|кабел\w*|провод\w*)\s*)?\b\d+(?:[.,]\d+)?\s*(?:мм2|мм²|кв\.?\s*мм)\b"#, options: .regularExpression) {
             found["cross_section"] = String(text[secRange]).trimmingCharacters(in: .whitespacesAndNewlines)
         } else if let explicitSecRange = lower.range(of: #"\b(?:сечен\w*|жил\w*|кабел\w*|провод\w*)\s+\d+(?:[.,]\d+)?\s*мм\b"#, options: .regularExpression) {
             found["cross_section"] = String(text[explicitSecRange]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // 3. Электрические величины (напряжение, ток, сопротивление, мощность)
         if let voltRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:кв|в|v)\b"#, options: .regularExpression) {
             found["voltage"] = String(text[voltRange]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -262,7 +259,6 @@ final class PromptRouter {
             found["power"] = String(text[wattRange]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // 4. Длина линии: извлекаем только если это значение не было распознано как сечение или спецификация кабеля
         if let lenRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:км|метр(?:ов|а|ы)?|см|мм|м|m)\b"#, options: .regularExpression) {
             let matchedStr = String(text[lenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
             let isAlreadyCrossSection = found["cross_section"]?.lowercased().contains(matchedStr.lowercased()) ?? false
@@ -272,7 +268,6 @@ final class PromptRouter {
             }
         }
 
-        // 5. Материал жилы
         if lower.contains("мед") {
             found["material"] = "медь"
         } else if lower.contains("алюмин") {
@@ -287,13 +282,11 @@ final class PromptRouter {
         let lower = trimmed.lowercased()
         guard !trimmed.isEmpty, structuredEntities.isEmpty else { return nil }
 
-        // 1. Явные именованные законы, битвы, договоры, события
         let namedConceptRegex = #"\b(?:закон|правило|принцип|теорема|эффект|битва|побоище|война|революция|договор|препарат)\s+[а-яёa-z0-9\-]+(?:\s+[а-яёa-z0-9\-]+)?"#
         if let range = lower.range(of: namedConceptRegex, options: .regularExpression) {
             return String(trimmed[range]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
         }
 
-        // 2. Короткий ввод термина или имени собственного (1–3 слова, например: «Ибупрофен», «Куликовская битва»)
         let words = trimmed.split(separator: " ")
         let questionStarts = ["какие", "какой", "какая", "сколько", "почему", "зачем", "как", "кто", "что", "из-за", "с ", "а "]
         let isQuestionPhrase = trimmed.contains("?") || questionStarts.contains { lower.hasPrefix($0) }
@@ -304,7 +297,6 @@ final class PromptRouter {
             }
         }
 
-        // 3. Вопрос/запрос вида «Что такое X», «Расскажи про X», «Сравни с X»
         let aboutPatterns = [
             #"(?:что такое|кто такой|кто такая|расскажи про|расскажи о|информация о|информация про|сравни с|отличие от)\s+([а-яёa-z0-9\s\-]{3,40})"#
         ]
@@ -320,8 +312,6 @@ final class PromptRouter {
         return nil
     }
 
-    // MARK: - Основной метод маршрутизации
-
     func route(
         query: String,
         previousUserQuery: String,
@@ -334,7 +324,7 @@ final class PromptRouter {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
-        // 1. Состояние confirmedDetailedBreakdown (срабатывает ТОЛЬКО при активном предложении и отсутствии смены темы)
+        // 1. Состояние confirmedDetailedBreakdown
         if let offer = pendingBreakdownOffer {
             let currentLemmas = extractTopicLemmas(from: trimmed)
             let shiftedTopic = !offer.topicLemmas.isEmpty
@@ -345,18 +335,21 @@ final class PromptRouter {
                 if consumePendingStates {
                     pendingBreakdownOffer = nil
                     lastActiveCategory = .detailedBreakdownYes
+                    if !offer.sourceQuery.isEmpty {
+                        lastActiveTopicQuery = offer.sourceQuery
+                    }
                 }
                 let sys = resolveSystemPrompt(category: .detailedBreakdownYes, custom: customSystemPrompt)
                 let combinedCtx = """
-                Задача: \(offer.sourceQuery)
-                Краткий ответ: \(offer.lastAnswer)
+                Исходная задача: \(offer.sourceQuery)
+                Краткий результат: \(offer.lastAnswer)
                 \(supplementalContext)
                 """.trimmingCharacters(in: .whitespacesAndNewlines)
                 let usr = buildUserPrompt(
                     category: .detailedBreakdownYes,
                     query: trimmed,
                     context: combinedCtx,
-                    previousUserQuery: previousUserQuery,
+                    previousUserQuery: offer.sourceQuery,
                     previousAssistantAnswer: previousAssistantAnswer
                 )
                 return PromptRouteResult(
@@ -372,7 +365,6 @@ final class PromptRouter {
                     generationOverrides: Self.generationOverrides(for: .detailedBreakdownYes)
                 )
             } else if consumePendingStates {
-                // Тихий сброс предложения при смене темы или отказе
                 pendingBreakdownOffer = nil
             }
         }
@@ -398,8 +390,9 @@ final class PromptRouter {
             )
         }
 
-        // 3. Состояние continuation («далее», «продолжай», «подробнее»)
-        let resolvedTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : previousUserQuery
+        // 3. Состояние continuation («далее», «продолжай», «дальше»)
+        let safePrevUser = isExplicitAffirmation(previousUserQuery.lowercased()) ? "" : previousUserQuery
+        let resolvedTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : safePrevUser
         if isContinuationQuery(lower) {
             let sys = resolveSystemPrompt(category: .continuation, custom: customSystemPrompt)
             let usr = buildUserPrompt(
@@ -423,7 +416,7 @@ final class PromptRouter {
             )
         }
 
-        // 4. Анализ сущностей, объекта разговора (subjectEntity) и Context Patching
+        // 4. Анализ сущностей, объекта разговора и Context Patching
         let newEntities = extractStructuredEntities(from: trimmed)
         let newSubject = extractSubjectEntity(from: trimmed, structuredEntities: newEntities)
         let newLemmas = extractTopicLemmas(from: trimmed)
@@ -454,7 +447,7 @@ final class PromptRouter {
             mergedEntities = newEntities
         }
 
-        // 5. Спец-правило для «голых вводных» без цели (например: «3×2,5 220 В» при отсутствии контекста)
+        // 5. Спец-правило для «голых вводных» без цели
         if isBareParametersWithoutGoal(trimmed: trimmed, lower: lower, entities: newEntities) && !isContextFollowUp {
             let hadPrevious = (entityContext != nil)
             if consumePendingStates {
@@ -484,7 +477,7 @@ final class PromptRouter {
             )
         }
 
-        // 6. Эллиптические уточнения по уже начатой теме («все полностью», «текстом и формулой»)
+        // 6. Эллиптические уточнения по уже начатой теме
         if !resolvedTopic.isEmpty && isEllipticalTopicContinuation(lower) {
             let targetCategory: PromptCategory = (lastActiveCategory == .calculationCheck) ? .calculationCheck : .explanationConcept
             if consumePendingStates {
@@ -496,7 +489,7 @@ final class PromptRouter {
                 enrichedUserPrompt = """
                 Тема из диалога: \(resolvedTopic)
                 Уточнение пользователя: \(trimmed)
-                Раскрой тему полностью: дай точную формулировку и ключевые факты (а при необходимости — формулу с расшифровкой величин) без лишней воды.
+                Раскрой тему полностью: дай точную формулировку и ключевые факты (а при необходимости — формулу с расшифровкой величин в формате $$ ... $$ / $ ... $) без лишней воды.
                 """
             } else {
                 enrichedUserPrompt = "Тема из диалога: \(resolvedTopic)\nУточнение пользователя: \(trimmed)"
@@ -525,7 +518,7 @@ final class PromptRouter {
             isContextFollowUp: isContextFollowUp
         )
 
-        // 8. Разрешение паритета (порог сомнения <= 2.5%): контекстный тай-брейк без наводящих вопросов
+        // 8. Разрешение паритета
         let sorted = scores.sorted { $0.value > $1.value }
         var bestCategory = sorted.first?.key ?? .ambiguousClarify
         var bestScore = sorted.first?.value ?? 0.0
@@ -560,13 +553,13 @@ final class PromptRouter {
                 activeSubject: activeSubject,
                 isContextFollowUp: isContextFollowUp
             )
-            lastActiveTopicQuery = isContextFollowUp ? (entityContext?.baseTopicQuery ?? trimmed) : trimmed
+            if !isExplicitAffirmation(lower) {
+                lastActiveTopicQuery = isContextFollowUp ? (entityContext?.baseTopicQuery ?? trimmed) : trimmed
+            }
             lastActiveCategory = finalCategory
         }
 
         let sys = resolveSystemPrompt(category: finalCategory, custom: customSystemPrompt)
-        // Если пользователь переуточняет термин в новой области (например: «Что такое УЗДП в электрике» после медицины),
-        // эффективным запросом остаётся именно текущий уточнённый вопрос `trimmed`.
         let effectiveTopic: String
         if isContextFollowUp {
             if lower.hasPrefix("что такое ") || lower.hasPrefix("кто такой ") {
@@ -602,8 +595,6 @@ final class PromptRouter {
         )
     }
 
-    // MARK: - Логика контекстного наследования, резкой смены темы и тай-брейка
-
     private func detectContextFollowUp(
         trimmed: String,
         lower: String,
@@ -616,7 +607,6 @@ final class PromptRouter {
             return false
         }
 
-        // 1. Детектор резкой смены темы (Hard Topic Shift):
         let codeOrDocMarkers = ["swift", "python", "c++", "xcode", "ошибк", "баг", "краш", "код", "функц", "класс", "документ", "договор", "напиши скрипт"]
         if codeOrDocMarkers.contains(where: { lower.contains($0) }) && existing.domain != .codeWrite && existing.domain != .codeDebug {
             return false
@@ -635,7 +625,6 @@ final class PromptRouter {
             return false
         }
 
-        // 2. Позитивные сигналы наследования контекста:
         let followUpPrefixes = ["а если", "а при", "если ", "при ", "а для", "для ", "а по", "а с ", "а без ", "теперь ", "тогда ", "из-за чего", "какие ", "сколько ", "кто ", "как ", "с какими", "сравни"]
         let hasFollowUpMarker = followUpPrefixes.contains { lower.hasPrefix($0) || lower.contains(" " + $0) }
 
@@ -748,8 +737,6 @@ final class PromptRouter {
         return items.isEmpty ? nil : items.joined(separator: ", ")
     }
 
-    // MARK: - Вспомогательные проверки и скоринг
-
     private func shouldOfferDetailedBreakdown(for query: String) -> Bool {
         let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if lower.hasSuffix("?") && lower.count < 42 && !hasExplicitCalculationCommand(lower) {
@@ -758,7 +745,7 @@ final class PromptRouter {
         let hasMathSym = lower.contains("=") || lower.contains("+") || lower.contains("*") || lower.contains("/") || lower.contains("^")
         let calcActionTokens = [
             "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "чему равно", "чему равна",
-            "сколько будет", "какая будет", "сколько выдержит", "чему равен", "подбери"
+            "сколько будет", "какая будет", "сколько выдержит", "чему равен", "подбери", "раздели", "умнож"
         ]
         return hasMathSym || calcActionTokens.contains { lower.contains($0) }
     }
@@ -793,7 +780,7 @@ final class PromptRouter {
             "прикинь", "найди ", "сколько будет", "сколько выйдет", "сколько нужно",
             "чему равен", "чему равна", "подбери", "хватит ли", "потянет ли", "выдержит ли",
             "вывезет ли", "не выбьет ли", "не сгорит ли", "не просядет ли", "перекинь в",
-            "накинь ндс", "вытащи налог", "пересчитай"
+            "накинь ндс", "вытащи налог", "пересчитай", "раздели", "умнож"
         ]
         return cmds.contains { lower.hasPrefix($0) || lower.contains(" " + $0) }
     }
@@ -877,7 +864,6 @@ final class PromptRouter {
         let hasDigit = query.rangeOfCharacter(from: .decimalDigits) != nil
         let hasMathSym = query.contains("=") || query.contains("+") || query.contains("*") || query.contains("/") || query.contains("^") || query.contains("×") || query.contains("÷")
 
-        // 1. Справочный, объясняющий и гуманитарно-исторический режим
         let wordsCount = query.split(separator: " ").count
         let isShortTermLookup = wordsCount <= 4 && !hasDigit && !hasMathSym && !hasExplicitCalculationCommand(lower)
         let conceptMarkers = [
@@ -909,16 +895,16 @@ final class PromptRouter {
             s[.explanationConcept, default: 0] += 0.26
         }
 
-        // 2. Расчёты и физика (разговорные формулировки, электротехника, финансы, замена параметров)
         let calcWords = [
             "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "прикинь", "уравнен",
             "ток", "напряжен", "напруг", "просадк", "сопротивлен", "мощност", "сечен",
             "провод", "кабел", "медях", "люмин", "мм²", "мм2", "вольт", "ампер", "ватт",
             "квт", "корень", "дроб", "процент", "автомат", "номинал", "уставк", "падение",
             "потер", "нагрузк", "кпд", "хватит ли", "потянет ли", "выдержит ли", "вывезет ли",
-            "не выбьет ли", "не сгорит ли", "сколько выйдет", "сколько нужно", "переведи в",
-            "перекинь в", "маржа", "маржинальност", "юнит-экономик", "окупаемост", "roi",
-            "ндс", "чистыми", "грязными", "сложный процент", "косинус фи", "пусковой ток"
+            "не выбьет ли", "не сгорит ли", "не просядет ли", "сколько выйдет", "сколько нужно",
+            "переведи в", "перекинь в", "маржа", "маржинальност", "юнит-экономик", "окупаемост",
+            "roi", "ндс", "чистыми", "грязными", "сложный процент", "косинус фи", "пусковой ток",
+            "раздели", "умнож", "округл"
         ]
         for w in calcWords where lower.contains(w) {
             s[.calculationCheck, default: 0] += 0.22
@@ -932,7 +918,6 @@ final class PromptRouter {
             s[.calculationCheck, default: 0] += 0.38
         }
 
-        // 3. Код и инженерия (написание, отладка, рефакторинг)
         let codeGeneral = [
             "код", "swift", "python", "c++", "xcode", "javascript", "typescript", "sql",
             "функц", "класс", "метод", "скрипт", "компил", "запрос", "реализуй", "имплементируй",
@@ -960,7 +945,6 @@ final class PromptRouter {
             s[.codeReviewRefactor, default: 0] += 0.32
         }
 
-        // 4. Работа с документами / RAG / нормативы / право
         if useRag {
             s[.ragDocumentQA, default: 0] += 0.45
         }
@@ -974,7 +958,6 @@ final class PromptRouter {
             s[.ragDocumentQA, default: 0] += 0.26
         }
 
-        // 5. Сравнение и выбор
         let compareWords = [
             "сравни", "сравнить", "отличи", "разниц", "что лучше", "что выбрать",
             "плюсы и минусы", "за и против", "стоит ли брать", "стоит ли переплачивать",
@@ -985,7 +968,6 @@ final class PromptRouter {
             s[.comparisonTradeoffs, default: 0] += 0.28
         }
 
-        // 6. Редактура, пересказ и перевод
         let editWords = [
             "переведи", "перевод", "сократи", "перепиши", "перефразир", "отредактир",
             "исправь текст", "оформи", "выжми суть", "выжми воду", "убери воду",
@@ -996,7 +978,6 @@ final class PromptRouter {
             s[.textRewriteEdit, default: 0] += 0.28
         }
 
-        // 7. Планирование и пошаговые инструкции
         let planWords = [
             "план", "пошагов", "с чего начать", "с чего вообще заходить", "этап", "чек-лист",
             "инструкц", "гайд", "мануал", "дорожная карта", "roadmap", "роадмап",
@@ -1007,7 +988,6 @@ final class PromptRouter {
             s[.planningSteps, default: 0] += 0.24
         }
 
-        // 8. Актуальные веб-факты
         let freshWords = [
             "сегодня", "сейчас", "вчера", "курс ", "нынче курс", "почём сейчас", "почем сейчас",
             "цена", "стоимость", "погода", "новости", "2026", "релиз", "версия",
@@ -1017,7 +997,6 @@ final class PromptRouter {
             s[.factWebFresh, default: 0] += 0.25
         }
 
-        // 9. Сложные многосоставные запросы
         let qMarks = query.filter { $0 == "?" }.count
         let lines = query.filter { $0 == "\n" }.count
         if qMarks >= 2 || lines >= 2 || query.count >= 220 {
@@ -1068,19 +1047,21 @@ final class PromptRouter {
 
         case .detailedBreakdownYes:
             if !trimmedCtx.isEmpty {
-                return "\(trimmedCtx)\n\nЗапрос: \(query)"
+                return "\(trimmedCtx)\n\nВыполни подробный пошаговый разбор этой задачи."
             }
-            return "Предыдущий ответ:\n\(previousAssistantAnswer)\n\nЗапрос: \(query)"
+            return "Краткий результат:\n\(previousAssistantAnswer)\n\nВыполни подробный пошаговый разбор."
 
         case .continuation:
-            let tail = String(previousAssistantAnswer.suffix(480)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeTopic = (previousUserQuery.isEmpty || isExplicitAffirmation(previousUserQuery.lowercased()))
+                ? "текущий расчёт"
+                : previousUserQuery
+            let tail = String(previousAssistantAnswer.suffix(320))
+                .replacingOccurrences(of: "0000000000", with: "0...0")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if !tail.isEmpty {
-                return "Тема: \(previousUserQuery)\nКонец предыдущего ответа: «\(tail)»\nПродолжи без повтора: \(query)"
+                return "Тема: \(safeTopic)\nОборванный фрагмент: «\(tail)»\nЗаверши ответ и дай итоговый результат."
             }
-            if !previousUserQuery.isEmpty {
-                return "Тема: \(previousUserQuery)\nЗапрос: \(query)"
-            }
-            return query
+            return "Тема: \(safeTopic)\nПродолжи и заверши ответ."
 
         case .ragDocumentQA, .factWebFresh:
             if !trimmedCtx.isEmpty {
@@ -1096,7 +1077,7 @@ final class PromptRouter {
             if let subj = subjectEntity, !subj.isEmpty, !query.lowercased().contains(subj.lowercased()) {
                 parts.append("Объект/тема диалога: \(subj)")
             }
-            parts.append("Запрос: \(query)")
+            parts.append("Вопрос: \(query)")
             return parts.joined(separator: "\n")
 
         case .codeWrite, .codeDebug, .codeReviewRefactor, .textRewriteEdit, .planningSteps, .multiPartComplex, .ambiguousClarify:
