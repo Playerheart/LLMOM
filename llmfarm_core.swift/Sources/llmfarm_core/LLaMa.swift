@@ -745,6 +745,7 @@ public final class LLaMa {
         sampler: UnsafeMutablePointer<llama_sampler>,
         batch: inout llama_batch,
         batchSize: Int,
+        maxTokensLimit: Int32,
         shouldExit: () -> Bool,
         onToken: (String, Double) -> Void,
         onComplete: (String) -> Void
@@ -754,6 +755,8 @@ public final class LLaMa {
         let nDraftMax = min(Int(max(contextParams.draft_n_max, 1)), max(1, batchSize - 2))
 
         var fullResponse = ""
+        var generatedTokensCount: Int32 = 0
+        var hitTokenLimit = false
         var stepStart = DispatchTime.now()
 
         var curToken = llama_sampler_sample(sampler, ctx, -1)
@@ -761,12 +764,17 @@ public final class LLaMa {
 
         while nPast < nCtx - Int32(nDraftMax) - 4 && nPastDraft < dCtxLen - Int32(nDraftMax) - 4 {
             if shouldExit() { break }
+            if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                hitTokenLimit = true
+                break
+            }
 
             if llama_vocab_is_eog(vocab, curToken) {
                 decodeSingleTokenIntoCache(ctx: ctx, token: curToken, pos: &nPast, batch: &batch)
                 break
             }
 
+            generatedTokensCount += 1
             if !skipTokens.contains(curToken) {
                 let piece = tokenToString(curToken)
                 if !piece.isEmpty {
@@ -779,6 +787,10 @@ public final class LLaMa {
             }
 
             if shouldExit() { break }
+            if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                hitTokenLimit = true
+                break
+            }
 
             var draftTokens: [llama_token] = []
             var dLastToken = curToken
@@ -833,11 +845,16 @@ public final class LLaMa {
                 llama_sampler_accept(sampler, sampled)
 
                 if i < draftTokens.count && sampled == draftTokens[i] {
+                    if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                        hitTokenLimit = true
+                        break
+                    }
                     nAccepted += 1
                     if llama_vocab_is_eog(vocab, sampled) {
                         nextTargetToken = sampled
                         break
                     }
+                    generatedTokensCount += 1
                     if !skipTokens.contains(sampled) {
                         let piece = tokenToString(sampled)
                         if !piece.isEmpty {
@@ -871,11 +888,11 @@ public final class LLaMa {
                 nPastDraft = newDraftPast
             }
 
-            if nextTargetToken == LLAMA_TOKEN_NULL { break }
+            if hitTokenLimit || nextTargetToken == LLAMA_TOKEN_NULL { break }
             curToken = nextTargetToken
         }
 
-        if shouldExit() {
+        if shouldExit() || hitTokenLimit {
             let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
             closeInterruptedAssistantTurnInCache(
                 ctx: ctx,
@@ -893,13 +910,15 @@ public final class LLaMa {
         _ prompt: String,
         _ tokenCallback: @escaping (String, Double) -> Bool,
         system_prompt: String? = nil,
-        img_path: String? = nil
+        img_path: String? = nil,
+        max_tokens: Int32? = nil
     ) throws -> String {
         var stoppedByCallback = false
         var collected = ""
         generate(
             prompt: prompt,
             systemPrompt: system_prompt,
+            maxTokens: max_tokens,
             shouldExit: { stoppedByCallback },
             onToken: { str, dt in
                 collected += str
@@ -915,6 +934,7 @@ public final class LLaMa {
     public func generate(
         prompt: String,
         systemPrompt: String?,
+        maxTokens: Int32? = nil,
         shouldExit: @escaping () -> Bool,
         onToken: @escaping (String, Double) -> Void,
         onComplete: @escaping (String) -> Void
@@ -924,6 +944,7 @@ public final class LLaMa {
             return
         }
 
+        let resolvedMaxTokens = maxTokens ?? contextParams.n_predict
         utf8CarryBuffer.removeAll(keepingCapacity: true)
         let formattedPrompt = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
         let addBos = (nPast == 0) && contextParams.add_bos_token
@@ -987,6 +1008,7 @@ public final class LLaMa {
                     sampler: sampler,
                     batch: &batch,
                     batchSize: batchSize,
+                    maxTokensLimit: resolvedMaxTokens,
                     shouldExit: shouldExit,
                     onToken: onToken,
                     onComplete: onComplete
@@ -998,10 +1020,16 @@ public final class LLaMa {
         // Standard autoregressive decoding loop
         let nCtx = Int32(llama_n_ctx(ctx))
         var fullResponse = ""
+        var generatedTokensCount: Int32 = 0
+        var hitTokenLimit = false
         var stepStart = DispatchTime.now()
 
         while nPast < nCtx - 4 {
             if shouldExit() { break }
+            if resolvedMaxTokens > 0 && generatedTokensCount >= resolvedMaxTokens {
+                hitTokenLimit = true
+                break
+            }
 
             let newTokenId = llama_sampler_sample(sampler, ctx, -1)
             llama_sampler_accept(sampler, newTokenId)
@@ -1011,6 +1039,7 @@ public final class LLaMa {
                 break
             }
 
+            generatedTokensCount += 1
             if !skipTokens.contains(newTokenId) {
                 let piece = tokenToString(newTokenId)
                 if !piece.isEmpty {
@@ -1023,6 +1052,10 @@ public final class LLaMa {
             }
 
             if shouldExit() { break }
+            if resolvedMaxTokens > 0 && generatedTokensCount >= resolvedMaxTokens {
+                hitTokenLimit = true
+                break
+            }
 
             batch.n_tokens = 1
             batch.token[0] = newTokenId
@@ -1035,8 +1068,8 @@ public final class LLaMa {
             nPast += 1
         }
 
-        // При любой принудительной остановке корректно закрываем ход ассистента в KV-кэше
-        if shouldExit() {
+        // При принудительной остановке или достижении maxTokens корректно закрываем ход ассистента в KV-кэше
+        if shouldExit() || hitTokenLimit {
             let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
             closeInterruptedAssistantTurnInCache(
                 ctx: ctx,
