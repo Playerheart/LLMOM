@@ -124,6 +124,20 @@ public final class LLaMa {
 
     public func rewindContext(toPos targetPos: Int32) {
         let clampedPos = max(0, min(targetPos, nPast))
+        if clampedPos == 0 {
+            if let ctx = context {
+                let mem = llama_get_memory(ctx)
+                llama_memory_clear(mem, true)
+            }
+            nPast = 0
+            if let dCtx = draftContext {
+                let dMem = llama_get_memory(dCtx)
+                llama_memory_clear(dMem, true)
+            }
+            nPastDraft = 0
+            return
+        }
+
         guard clampedPos < nPast else { return }
         if let ctx = context {
             let mem = llama_get_memory(ctx)
@@ -540,13 +554,21 @@ public final class LLaMa {
             formatted = "{{prompt}}"
         }
         formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
-        if let sys = systemPrompt, !sys.isEmpty {
+
+        if let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
             if formatted.contains("{{system_prompt}}") {
                 formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: sys)
+            } else if formatted.contains("<|im_start|>user") {
+                // Оформляем системный промпт как корректный ChatML-блок `<|im_start|>system`
+                let cleanTail = formatted.hasPrefix("\n") ? String(formatted.dropFirst()) : formatted
+                formatted = "<|im_start|>system\n\(sys)<|im_end|>\n\(cleanTail)"
             } else if nPast == 0 {
                 formatted = sys + "\n" + formatted
             }
+        } else {
+            formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: "")
         }
+
         return formatted
     }
 
@@ -671,7 +693,7 @@ public final class LLaMa {
         }
     }
 
-    /// Гарантированно закрывает прерванный ход ассистента в KV-кэше (включая незакрытый <think> и токен EOG + \n),
+    /// Гарантированно закрывает прерванный ход ассистента в KV-кэше (включая незакрытый <think> и токен EOG),
     /// чтобы следующий запрос пользователя не обрывался мгновенно в 0 токенов.
     private func closeInterruptedAssistantTurnInCache(
         ctx: OpaquePointer,
@@ -697,11 +719,6 @@ public final class LLaMa {
             if eos != LLAMA_TOKEN_NULL {
                 decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
             }
-        }
-
-        let newlineTokens = tokenize(text: "\n", addBos: false, parseSpecial: false)
-        for tok in newlineTokens {
-            decodeSingleTokenIntoCache(ctx: ctx, token: tok, pos: &nPast, batch: &batch)
         }
     }
 
@@ -1068,7 +1085,6 @@ public final class LLaMa {
             nPast += 1
         }
 
-        // При принудительной остановке или достижении maxTokens корректно закрываем ход ассистента в KV-кэше
         if shouldExit() || hitTokenLimit {
             let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
             closeInterruptedAssistantTurnInCache(
