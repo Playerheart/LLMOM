@@ -1250,7 +1250,9 @@ public final class LLaMa {
         }
 
         // 2. Native Multi-Token Prediction (встроенные MTP-слои внутри GGUF без внешнего draft-файла)
-        if hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
+        // Внимание: для Qwen3.5-4B-DeepThought-STEM при точных расчётах используем стандартный авторегрессионный цикл,
+        // пока MTP-слоты логитов не настроены на уровне графа llama_context, чтобы исключить чтение смещённых логитов.
+        if false && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
             runNativeMTPLoop(
                 ctx: ctx,
                 vocab: vocab,
