@@ -7,7 +7,7 @@ import SimilaritySearchKitMiniLMMultiQA
 import llmfarm_core
 
 @MainActor
-func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int,
+func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int? = nil,
                    img_path: String? = nil,
                    use_history: Bool = false,
                    useRag: Bool = false,
@@ -28,10 +28,24 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int,
     }
 
     do {
+        var previousUserQuery = ""
+        var previousAssistantAnswer = ""
+        let router = PromptRouter()
+
         if !use_history {
             aiChatModel.chat?.model?.contextParams.save_load_state = false
         } else {
             aiChatModel.messages = load_chat_history(chat + ".json") ?? []
+            
+            // Извлекаем последние реплики из истории для контекстной маршрутизации и расчёта лимита
+            if let lastUserMsg = aiChatModel.messages.last(where: { $0.sender == .user }) {
+                previousUserQuery = lastUserMsg.text
+                router.seedTopicFromHistory(userQuery: previousUserQuery)
+            }
+            if let lastSysMsg = aiChatModel.messages.last(where: { $0.sender == .system }) {
+                previousAssistantAnswer = lastSysMsg.text
+            }
+
             let requestMessage = Message(
                 sender: .user,
                 state: .typed,
@@ -44,11 +58,32 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int,
             aiChatModel.chat?.model?.contextParams.state_dump_path = get_state_path_by_chat_name(chat) ?? ""
         }
 
+        // Определяем категорию запроса и динамические параметры генерации (включая maxTokens) через PromptRouter
+        let customSysPrompt = aiChatModel.chat?.model?.contextParams.system_prompt
+        let routeResult = router.route(
+            query: query,
+            previousUserQuery: previousUserQuery,
+            previousAssistantAnswer: previousAssistantAnswer,
+            supplementalContext: "",
+            customSystemPrompt: customSysPrompt,
+            useRag: useRag
+        )
+
+        // Если лимит токенов не задан вручную (или равен 0), берём расчётный maxTokens из PromptRouter
+        let effectiveTokenLimit: Int
+        if let explicitLimit = token_limit, explicitLimit > 0 {
+            effectiveTokenLimit = explicitLimit
+        } else {
+            effectiveTokenLimit = Int(routeResult.generationOverrides.maxTokens)
+        }
+
         try aiChatModel.chat?.loadModel_sync()
         var system_prompt: String? = nil
 
         if let sysPrompt = aiChatModel.chat?.model?.contextParams.system_prompt, !sysPrompt.isEmpty {
             system_prompt = sysPrompt + "\n"
+        } else if !routeResult.systemPrompt.isEmpty {
+            system_prompt = routeResult.systemPrompt + "\n"
         }
 
         aiChatModel.chat?.model?.parse_skip_tokens()
@@ -73,7 +108,7 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int,
                             current_output += str
                         }
                         current_token_count += 1
-                        if current_token_count >= token_limit {
+                        if current_token_count >= effectiveTokenLimit {
                             return true
                         }
                         return false
