@@ -1,9 +1,6 @@
-
 import SwiftUI
 import AppIntents
 import llmfarm_core
-
-
 
 struct LLMQueryIntent: AppIntent {
     static let title: LocalizedStringResource = "Create a query"
@@ -12,8 +9,7 @@ struct LLMQueryIntent: AppIntent {
     /// Launch your app when the system triggers this intent.
     //    static let openAppWhenRun: Bool = true
     
-    
-    @Parameter(title: "Token Limit", default: 50)
+    @Parameter(title: "Token Limit (0 = Auto)", default: 0)
     var token_limit: Int
 
     @Parameter(title: "Use history", default: false)
@@ -37,7 +33,7 @@ struct LLMQueryIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
 
-        var img_path:String? = nil
+        var img_path: String? = nil
         
         if let imageUrls = imageUrls?.compactMap({ $0.data }), !imageUrls.isEmpty {
             #if os(iOS)
@@ -47,25 +43,20 @@ struct LLMQueryIntent: AppIntent {
             #endif
             if ui_img != nil {
                 img_path = save_image_from_library_to_cache(ui_img)
-                if img_path != nil{
-                    img_path = get_path_by_short_name(img_path!,dest: "cache/images")
-//                    print(img_path)
+                if img_path != nil {
+                    img_path = get_path_by_short_name(img_path!, dest: "cache/images")
                 }
             }
         }
-        if (query == nil){
+        if (query == nil) {
             return .result(value: "Query is empty.")
         }
-        if (chat == nil){
+        if (chat == nil) {
             return .result(value: "Please select chat.")
         }
         
-        let res = await OneShortQuery(query!,chat!.chat,token_limit,img_path:img_path,use_history: use_history)
+        let limit: Int? = token_limit > 0 ? token_limit : nil
+        let res = await OneShortQuery(query!, chat!.chat, limit, img_path: img_path, use_history: use_history)
         return .result(value: res)
-        
     }
-    
 }
-
-
-
