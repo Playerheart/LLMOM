@@ -89,6 +89,7 @@ final class AIChatModel: ObservableObject {
     private var answerStarted: Bool = false
     private var thinkBuffer: String = ""
     private var currentStreamedAnswer: String = ""
+    private var didResetDiagnosticsAfterThink: Bool = false
 
     private var lastUIUpdateTime: UInt64 = 0
     private let uiUpdateIntervalNs: UInt64 = 75_000_000
@@ -724,6 +725,7 @@ final class AIChatModel: ObservableObject {
         self.answerStarted = false
         self.thinkBuffer = ""
         self.currentStreamedAnswer = ""
+        self.didResetDiagnosticsAfterThink = false
         self.agenticProbeActive = false
         self.agenticProbeBuffer = ""
         self.pendingAgenticSearchQuery = nil
@@ -988,7 +990,7 @@ final class AIChatModel: ObservableObject {
 
         let resolvedReason: String
         if wasLoopGuard {
-            resolvedReason = wasUserAborted ? "LoopGuard: Stopped (user)" : "LoopGuard: Stopped"
+            resolvedReason = "LoopGuard: Stopped"
         } else if wasUserAborted {
             resolvedReason = "Stopped (user)"
         } else {
@@ -1138,6 +1140,10 @@ final class AIChatModel: ObservableObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 self.currentStreamedAnswer = afterClose
                 self.isThinking = false
+                if !self.didResetDiagnosticsAfterThink {
+                    self.didResetDiagnosticsAfterThink = true
+                    InferenceDiagnosticsManager.shared.resetLoopDetectorAfterThinking()
+                }
                 message.state = .predicting
                 message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
                 update_last_message(&message, force: true)
@@ -1161,6 +1167,10 @@ final class AIChatModel: ObservableObject {
         if let range = self.thinkBuffer.range(of: "</think>") {
             self.answerStarted = true
             self.isThinking = false
+            if !self.didResetDiagnosticsAfterThink {
+                self.didResetDiagnosticsAfterThink = true
+                InferenceDiagnosticsManager.shared.resetLoopDetectorAfterThinking()
+            }
             let after = String(self.thinkBuffer[range.upperBound...])
             self.thinkBuffer = ""
             self.currentStreamedAnswer = after.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1668,7 +1678,7 @@ final class AIChatModel: ObservableObject {
                             generationID: generationID,
                             completionText: resolvedText,
                             sourcesFooter: "",
-                            reason: self.loopGuardTriggeredForCurrentGeneration ? "LoopGuard: Stopped (user)" : "Stopped (user)",
+                            reason: self.loopGuardTriggeredForCurrentGeneration ? "LoopGuard: Stopped" : "Stopped (user)",
                             isError: false,
                             allowRetryOnEmpty: false,
                             allowThinkingFallback: false
