@@ -47,6 +47,7 @@ final class AIChatModel: ObservableObject {
     private var messages_lock = NSLock()
     private var activeGenerationID: UUID? = nil
     private var abortRequestedForCurrentGeneration: Bool = false
+    private var loopGuardTriggeredForCurrentGeneration: Bool = false
     private var lastTerminationWasLoopOrAbort: Bool = false
 
     // Интеллектуальный маршрутизатор категорий и состояний
@@ -295,6 +296,7 @@ final class AIChatModel: ObservableObject {
         self.lastUserQueryNormalized = ""
         self.nPastBeforeLastTurn = 0
         self.lastTerminationWasLoopOrAbort = false
+        self.loopGuardTriggeredForCurrentGeneration = false
         self.activeThinkingState = nil
 
         if let existingChat, let existingModel = existingChat.model {
@@ -473,6 +475,7 @@ final class AIChatModel: ObservableObject {
         self.lastUserQueryNormalized = ""
         self.nPastBeforeLastTurn = 0
         self.lastTerminationWasLoopOrAbort = false
+        self.loopGuardTriggeredForCurrentGeneration = false
         self.promptRouter.resetState()
         self.activeRouteResult = nil
         if let chatFile = chat_selection["chat"] {
@@ -738,9 +741,9 @@ final class AIChatModel: ObservableObject {
         }
 
         let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasThinkTag = trimmedRaw.contains("<think>") || self.isThinking
+        let hasOpenThinkWithoutClose = trimmedRaw.contains("<think>") && !trimmedRaw.contains("</think>")
         let visibleAfterSanitize = self.sanitizeAssistantResponse(trimmedRaw)
-        guard hasThinkTag && visibleAfterSanitize.isEmpty && !trimmedRaw.isEmpty else {
+        guard hasOpenThinkWithoutClose && visibleAfterSanitize.isEmpty && !trimmedRaw.isEmpty else {
             return false
         }
 
@@ -785,6 +788,7 @@ final class AIChatModel: ObservableObject {
                 streamLock.unlock()
 
                 if shouldBreakLoop {
+                    self.loopGuardTriggeredForCurrentGeneration = true
                     chatObj.flagExit = true
                 }
 
@@ -847,7 +851,7 @@ final class AIChatModel: ObservableObject {
     ) {
         guard self.activeGenerationID == generationID else { return }
 
-        if !isError && allowThinkingFallback && !self.abortRequestedForCurrentGeneration {
+        if !isError && allowThinkingFallback && !self.abortRequestedForCurrentGeneration && !self.loopGuardTriggeredForCurrentGeneration {
             if self.handleTruncatedThinkingFallbackIfNeeded(
                 generationID: generationID,
                 rawText: completionText,
@@ -859,10 +863,12 @@ final class AIChatModel: ObservableObject {
 
         self.activeGenerationID = nil
         let wasUserAborted = self.abortRequestedForCurrentGeneration
+        let wasLoopGuard = self.loopGuardTriggeredForCurrentGeneration
         self.abortRequestedForCurrentGeneration = false
+        self.loopGuardTriggeredForCurrentGeneration = false
         self.restoreBaseSampleParamsIfNeeded()
 
-        if wasUserAborted || reason.contains("LoopGuard") {
+        if wasUserAborted || wasLoopGuard || reason.contains("LoopGuard") {
             self.lastTerminationWasLoopOrAbort = true
         }
 
@@ -888,7 +894,7 @@ final class AIChatModel: ObservableObject {
                 isEmptyOutput = true
                 messages.removeLast()
             } else {
-                if !isError && !wasUserAborted && currentRoute?.offersDetailedBreakdown == true {
+                if !isError && !wasUserAborted && !wasLoopGuard && currentRoute?.offersDetailedBreakdown == true {
                     let lowerClean = cleanedText.lowercased()
                     if !lowerClean.contains("подробн") && !lowerClean.contains("пошагов") {
                         cleanedText += "\n\nСделать подробный пошаговый разбор?"
@@ -970,7 +976,7 @@ final class AIChatModel: ObservableObject {
                     self.semanticMap.indexAssistantResponse(userQuery: self.activeTurnUserQuery, assistantResponse: cleanFinal)
                 }
 
-                if !isError && !wasUserAborted && currentRoute?.offersDetailedBreakdown == true {
+                if !isError && !wasUserAborted && !wasLoopGuard && currentRoute?.offersDetailedBreakdown == true {
                     let sourceQ = currentRoute?.effectiveQuery ?? self.activeTurnUserQuery
                     self.promptRouter.recordCalculationOffer(sourceQuery: sourceQ, answerText: cleanFinal)
                 } else if !isError && !wasUserAborted {
@@ -980,8 +986,17 @@ final class AIChatModel: ObservableObject {
             VoiceAssistantManager.shared.appendStreamingText(last_message.text, messageID: last_message.id, isFinal: true)
         }
 
+        let resolvedReason: String
+        if wasLoopGuard {
+            resolvedReason = wasUserAborted ? "LoopGuard: Stopped (user)" : "LoopGuard: Stopped"
+        } else if wasUserAborted {
+            resolvedReason = "Stopped (user)"
+        } else {
+            resolvedReason = reason
+        }
+
         InferenceDiagnosticsManager.shared.finishSession(
-            reason: wasUserAborted ? "Stopped (user)" : reason,
+            reason: resolvedReason,
             durationSec: self.total_sec
         )
         self.save_chat_history_and_state()
@@ -1000,9 +1015,12 @@ final class AIChatModel: ObservableObject {
         VoiceAssistantManager.shared.stopSpeaking()
 
         if let genID = self.activeGenerationID {
+            let reasonStr = is_error
+                ? "Error / Aborted"
+                : (self.loopGuardTriggeredForCurrentGeneration ? "LoopGuard: Stopped" : "Stopped (stop_word or user)")
             self.finalizeGeneration(
                 generationID: genID,
-                reason: is_error ? "Error / Aborted" : "Stopped (stop_word or user)",
+                reason: reasonStr,
                 isError: is_error,
                 allowRetryOnEmpty: false,
                 allowThinkingFallback: false
@@ -1127,6 +1145,10 @@ final class AIChatModel: ObservableObject {
                 return true
             }
 
+            if self.currentStreamedAnswer.contains("<think>") {
+                self.currentStreamedAnswer = self.currentStreamedAnswer.replacingOccurrences(of: "<think>", with: "")
+            }
+
             message.state = .predicting
             message.text = self.formatStreamingMarkdown(self.currentStreamedAnswer)
             update_last_message(&message)
@@ -1158,7 +1180,8 @@ final class AIChatModel: ObservableObject {
             return true
         }
 
-        let couldBeThink = self.thinkBuffer.hasPrefix("<") && "<think>".hasPrefix(self.thinkBuffer)
+        let trimmedBuf = self.thinkBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let couldBeThink = trimmedBuf.hasPrefix("<") && "<think>".hasPrefix(trimmedBuf)
 
         if !couldBeThink {
             self.answerStarted = true
@@ -1458,7 +1481,6 @@ final class AIChatModel: ObservableObject {
             self.lastTerminationWasLoopOrAbort = false
         }
 
-        // Обновляем KV-кэш при кардинальной смене системной роли (например, с Greeting на Инженерный расчёт или RAG)
         let nextRoleSignature = "\(preliminaryRoute.category.rawValue)|\(preliminaryRoute.systemPrompt.hashValue)"
         if chatModel.nPast > 0 && !self.activeSystemRoleSignature.isEmpty && self.activeSystemRoleSignature != nextRoleSignature {
             let prevCategory = self.activeRouteResult?.category
@@ -1481,12 +1503,12 @@ final class AIChatModel: ObservableObject {
 
         self.updateTopicShiftAndResetCacheIfNeeded(for: preliminaryRoute.effectiveQuery)
 
-        // Применяем динамические параметры сэмплирования и авто-переключение <think> под категорию
         self.applyGenerationOverrides(preliminaryRoute.generationOverrides)
 
         let generationID = UUID()
         self.activeGenerationID = generationID
         self.abortRequestedForCurrentGeneration = false
+        self.loopGuardTriggeredForCurrentGeneration = false
         chatObj.flagExit = false
         self.predicting = true
         self.numberOfTokens = 0
@@ -1604,6 +1626,7 @@ final class AIChatModel: ObservableObject {
                 streamLock.unlock()
 
                 if shouldBreakLoop {
+                    self.loopGuardTriggeredForCurrentGeneration = true
                     chatObj.flagExit = true
                 }
 
@@ -1645,7 +1668,7 @@ final class AIChatModel: ObservableObject {
                             generationID: generationID,
                             completionText: resolvedText,
                             sourcesFooter: "",
-                            reason: "Stopped (user)",
+                            reason: self.loopGuardTriggeredForCurrentGeneration ? "LoopGuard: Stopped (user)" : "Stopped (user)",
                             isError: false,
                             allowRetryOnEmpty: false,
                             allowThinkingFallback: false
@@ -1803,6 +1826,7 @@ final class AIChatModel: ObservableObject {
                 streamLock.unlock()
 
                 if shouldBreakLoop {
+                    self.loopGuardTriggeredForCurrentGeneration = true
                     chatObj.flagExit = true
                 }
 
@@ -2066,7 +2090,6 @@ final class AIChatModel: ObservableObject {
         } else if let thinkClose = cleaned.range(of: "</think>") {
             cleaned.removeSubrange(cleaned.startIndex..<thinkClose.upperBound)
         } else if let thinkOpen = cleaned.range(of: "<think>") {
-            // Если блок <think> оборвался по таймауту/лимиту без закрывающего тега — вырезаем хвост
             cleaned.removeSubrange(thinkOpen.lowerBound..<cleaned.endIndex)
         }
 
