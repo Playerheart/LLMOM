@@ -11,7 +11,8 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int? = nil,
                    img_path: String? = nil,
                    use_history: Bool = false,
                    useRag: Bool = false,
-                   topRag: Int = 1) async -> String {
+                   topRag: Int = 1,
+                   forceCategory: PromptCategory? = nil) async -> String {
     var result: String = ""
     let aiChatModel = AIChatModel()
     defer {
@@ -69,12 +70,18 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int? = nil,
             useRag: useRag
         )
 
-        // Если лимит токенов не задан вручную (или равен 0), берём расчётный maxTokens из PromptRouter
+        // Применяем принудительную категорию (если передана из специализированного интента) или результат роутера
+        let activeCategory = forceCategory ?? routeResult.category
+        let activeOverrides = forceCategory != nil
+            ? PromptRouter.generationOverrides(for: activeCategory, query: query)
+            : routeResult.generationOverrides
+
+        // Если лимит токенов не задан вручную (или равен 0), берём расчётный maxTokens
         let effectiveTokenLimit: Int
         if let explicitLimit = token_limit, explicitLimit > 0 {
             effectiveTokenLimit = explicitLimit
         } else {
-            effectiveTokenLimit = Int(routeResult.generationOverrides.maxTokens)
+            effectiveTokenLimit = Int(activeOverrides.maxTokens)
         }
 
         try aiChatModel.chat?.loadModel_sync()
@@ -82,8 +89,19 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int? = nil,
 
         if let sysPrompt = aiChatModel.chat?.model?.contextParams.system_prompt, !sysPrompt.isEmpty {
             system_prompt = sysPrompt + "\n"
-        } else if !routeResult.systemPrompt.isEmpty {
-            system_prompt = routeResult.systemPrompt + "\n"
+        } else {
+            let routedSysPrompt = router.route(
+                query: forceCategory == .textRewriteEdit ? "резюмируй текст" : query,
+                previousUserQuery: previousUserQuery,
+                previousAssistantAnswer: previousAssistantAnswer,
+                supplementalContext: "",
+                customSystemPrompt: nil,
+                useRag: useRag,
+                consumePendingStates: false
+            ).systemPrompt
+            if !routedSysPrompt.isEmpty {
+                system_prompt = routedSysPrompt + "\n"
+            }
         }
 
         aiChatModel.chat?.model?.parse_skip_tokens()
