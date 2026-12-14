@@ -25,25 +25,26 @@ public final class LLaMa {
     public var context: OpaquePointer? = nil
     public var vocab: OpaquePointer? = nil
 
-    // Speculative decoding (Draft model / MTP)
+    // Speculative decoding (Draft model / Native MTP)
     public var draftModel: OpaquePointer? = nil
     public var draftContext: OpaquePointer? = nil
     public var draftVocab: OpaquePointer? = nil
     public var nPastDraft: Int32 = 0
     public private(set) var hasNativeMTPLayers: Bool = false
+    public private(set) var nativeMTPHeadCount: Int32 = 0
 
     public var isDraftMTPActive: Bool {
         if draftContext != nil && contextParams.draft_n_max > 0 {
             return true
         }
-        return hasNativeMTPLayers && contextParams.use_mtp
+        return hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0
     }
 
     public var speculativeModeDescription: String {
         if draftContext != nil && contextParams.draft_n_max > 0 {
             return "draft-model"
         }
-        if hasNativeMTPLayers && contextParams.use_mtp {
+        if hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
             return "native-mtp"
         }
         return "off"
@@ -109,6 +110,7 @@ public final class LLaMa {
         draftVocab = nil
         nPastDraft = 0
         hasNativeMTPLayers = false
+        nativeMTPHeadCount = 0
 
         if let ctx = context {
             llama_free(ctx)
@@ -192,29 +194,39 @@ public final class LLaMa {
         #endif
     }
 
-    private func detectNativeMTPInLoadedModel(_ mdl: OpaquePointer) -> Bool {
-        let lowerPath = modelPath.lowercased()
-        if lowerPath.contains("-mtp") || lowerPath.contains("_mtp") || lowerPath.contains(".mtp") {
-            return true
-        }
+    /// Определяет наличие встроенных MTP-слоёв (nextn_predict_layers) и число голов предсказания
+    private func detectNativeMTPInLoadedModel(_ mdl: OpaquePointer) -> (supported: Bool, heads: Int32) {
         let metaCount = llama_model_meta_count(mdl)
         var keyBuf = [CChar](repeating: 0, count: 256)
         var valBuf = [CChar](repeating: 0, count: 256)
+        var foundHeads: Int32 = 0
+        var hasMTPKey = false
+
         for i in 0..<metaCount {
             if llama_model_meta_key_by_index(mdl, i, &keyBuf, keyBuf.count) > 0 {
                 let key = String(cString: keyBuf).lowercased()
-                if key.contains("nextn_predict_layers") || key.contains("mtp") {
+                if key.contains("nextn_predict_layers") || key.contains("num_nextn_predict_layers") || key.contains("mtp") {
+                    hasMTPKey = true
                     if llama_model_meta_val_str_by_index(mdl, i, &valBuf, valBuf.count) > 0 {
                         let val = String(cString: valBuf).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let layers = Int(val), layers > 0 {
-                            return true
+                        if let layers = Int32(val), layers > 0 {
+                            foundHeads = max(foundHeads, layers)
                         }
                     }
-                    return true
                 }
             }
         }
-        return false
+
+        if hasMTPKey {
+            return (true, foundHeads > 0 ? foundHeads : 1)
+        }
+
+        let lowerPath = modelPath.lowercased()
+        if lowerPath.contains("-mtp") || lowerPath.contains("_mtp") || lowerPath.contains(".mtp") {
+            return (true, 1)
+        }
+
+        return (false, 0)
     }
 
     private func resolveDraftModelFullPath() -> String? {
@@ -246,7 +258,7 @@ public final class LLaMa {
         let threads = optimalThreadCount()
         dcparams.n_ctx = UInt32(max(contextParams.context, 512))
         dcparams.n_batch = UInt32(max(contextParams.n_batch, 32))
-        dcparams.n_ubatch = UInt32(max(contextParams.n_ubatch, 32))
+        dcparams.n_ubatch = UInt32(max(min(contextParams.n_ubatch, 256), 32))
         dcparams.n_threads = threads
         dcparams.n_threads_batch = threads
         dcparams.flash_attn_type = contextParams.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
@@ -271,6 +283,8 @@ public final class LLaMa {
         var mparams = llama_model_default_params()
         mparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
         mparams.load_mode = resolveLoadMode()
+        // Явно разрешаем или отключаем загрузку встроенных MTP-слоёв в GGUF (llama.cpp v1.1.1)
+        mparams.load_mtp = contextParams.use_mtp
 
         var progressBoxPtr: UnsafeMutableRawPointer? = nil
         if let cb = modelLoadProgressCallback {
@@ -297,13 +311,22 @@ public final class LLaMa {
         }
         self.model = loadedModel
         self.vocab = llama_model_get_vocab(loadedModel)
-        self.hasNativeMTPLayers = detectNativeMTPInLoadedModel(loadedModel)
+
+        let mtpInfo = detectNativeMTPInLoadedModel(loadedModel)
+        self.hasNativeMTPLayers = mtpInfo.supported && contextParams.use_mtp
+        self.nativeMTPHeadCount = self.hasNativeMTPLayers ? mtpInfo.heads : 0
 
         var cparams = llama_context_default_params()
         let threads = optimalThreadCount()
         cparams.n_ctx = UInt32(max(contextParams.context, 512))
         cparams.n_batch = UInt32(max(contextParams.n_batch, 32))
-        cparams.n_ubatch = UInt32(max(contextParams.n_ubatch, 32))
+        // На iOS ограничиваем n_ubatch до 256 для снижения пиковых scratch-буферов Metal без потери скорости генерации
+        #if os(iOS)
+        let resolvedUbatch = min(contextParams.n_ubatch, 256)
+        #else
+        let resolvedUbatch = contextParams.n_ubatch
+        #endif
+        cparams.n_ubatch = UInt32(max(resolvedUbatch, 32))
         cparams.n_threads = threads
         cparams.n_threads_batch = threads
         cparams.flash_attn_type = contextParams.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
@@ -746,6 +769,206 @@ public final class LLaMa {
         return true
     }
 
+    /// Извлекает черновые токены из встроенных MTP-голов (nextn_predict_layers) после прохода основной модели.
+    /// В llama.cpp при активном MTP дополнительные логиты голов располагаются в срезах logits_ith(ctx, headIdx)
+    /// и фильтруются по порогу уверенности draft_p_min.
+    private func extractNativeMTPDraftTokens(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        baseLogitIndex: Int32,
+        maxHeads: Int,
+        minProb: Float
+    ) -> [llama_token] {
+        let nVocab = Int(llama_vocab_n_tokens(vocab))
+        guard nVocab > 0, maxHeads > 0 else { return [] }
+
+        var drafts: [llama_token] = []
+        for head in 1...maxHeads {
+            guard let logitsPtr = llama_get_logits_ith(ctx, baseLogitIndex + Int32(head)) else {
+                break
+            }
+
+            var bestId: llama_token = 0
+            var maxLogit: Float = -Float.infinity
+            for tid in 0..<nVocab {
+                let v = logitsPtr[tid]
+                if v > maxLogit {
+                    maxLogit = v
+                    bestId = llama_token(tid)
+                }
+            }
+
+            if llama_vocab_is_eog(vocab, bestId) {
+                break
+            }
+
+            // Оценка вероятности softmax для отсечения неуверенных черновых токенов (draft_p_min)
+            if minProb > 0.0 {
+                var sumExp: Float = 0.0
+                for tid in 0..<nVocab {
+                    sumExp += expf(logitsPtr[tid] - maxLogit)
+                }
+                let topProb = sumExp > 0.0 ? (1.0 / sumExp) : 0.0
+                if topProb < minProb {
+                    break
+                }
+            }
+
+            drafts.append(bestId)
+        }
+        return drafts
+    }
+
+    /// Спекулятивный цикл декодирования для встроенных MTP-слоёв (без внешнего draft_model_path).
+    /// Проверяет черновые токены MTP-голов за один батч основного трансформера и откатывает KV-кэш для отклонённых хвостов.
+    private func runNativeMTPLoop(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        sampler: UnsafeMutablePointer<llama_sampler>,
+        batch: inout llama_batch,
+        batchSize: Int,
+        maxTokensLimit: Int32,
+        shouldExit: () -> Bool,
+        onToken: (String, Double) -> Void,
+        onComplete: (String) -> Void
+    ) {
+        let nCtx = Int32(llama_n_ctx(ctx))
+        let maxDrafts = min(
+            Int(max(contextParams.draft_n_max, 1)),
+            min(Int(max(nativeMTPHeadCount, 1)), max(1, batchSize - 2))
+        )
+        let minDraftProb = max(0.0, min(contextParams.draft_p_min, 0.99))
+
+        var fullResponse = ""
+        var generatedTokensCount: Int32 = 0
+        var hitTokenLimit = false
+        var stepStart = DispatchTime.now()
+
+        var curToken = llama_sampler_sample(sampler, ctx, -1)
+        llama_sampler_accept(sampler, curToken)
+        var lastAcceptedLogitIdx: Int32 = 0
+
+        while nPast < nCtx - Int32(maxDrafts) - 4 {
+            if shouldExit() { break }
+            if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                hitTokenLimit = true
+                break
+            }
+
+            if llama_vocab_is_eog(vocab, curToken) {
+                decodeSingleTokenIntoCache(ctx: ctx, token: curToken, pos: &nPast, batch: &batch)
+                break
+            }
+
+            generatedTokensCount += 1
+            if !skipTokens.contains(curToken) {
+                let piece = tokenToString(curToken)
+                if !piece.isEmpty {
+                    let now = DispatchTime.now()
+                    let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                    stepStart = now
+                    fullResponse += piece
+                    onToken(piece, dt)
+                }
+            }
+
+            if shouldExit() { break }
+            if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                hitTokenLimit = true
+                break
+            }
+
+            // Извлекаем предсказания MTP-голов с текущей принятой позиции
+            let draftTokens = extractNativeMTPDraftTokens(
+                ctx: ctx,
+                vocab: vocab,
+                baseLogitIndex: lastAcceptedLogitIdx,
+                maxHeads: maxDrafts,
+                minProb: minDraftProb
+            )
+
+            // Верифицируем [curToken] + draftTokens за один прямой проход модели
+            let verifyTokens = [curToken] + draftTokens
+            let basePos = nPast
+            batch.n_tokens = 0
+            for (idx, tok) in verifyTokens.enumerated() {
+                batch.token[idx] = tok
+                batch.pos[idx] = basePos + Int32(idx)
+                batch.n_seq_id[idx] = 1
+                batch.seq_id[idx]![0] = 0
+                batch.logits[idx] = 1
+                batch.n_tokens += 1
+            }
+
+            if llama_decode(ctx, batch) != 0 {
+                break
+            }
+
+            var nAccepted = 0
+            var nextToken: llama_token = LLAMA_TOKEN_NULL
+
+            for i in 0..<verifyTokens.count {
+                let sampled = llama_sampler_sample(sampler, ctx, Int32(i))
+                llama_sampler_accept(sampler, sampled)
+
+                if i < draftTokens.count && sampled == draftTokens[i] {
+                    if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                        hitTokenLimit = true
+                        break
+                    }
+                    nAccepted += 1
+                    if llama_vocab_is_eog(vocab, sampled) {
+                        nextToken = sampled
+                        lastAcceptedLogitIdx = Int32(i)
+                        break
+                    }
+                    generatedTokensCount += 1
+                    if !skipTokens.contains(sampled) {
+                        let piece = tokenToString(sampled)
+                        if !piece.isEmpty {
+                            let now = DispatchTime.now()
+                            let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                            stepStart = now
+                            fullResponse += piece
+                            onToken(piece, dt)
+                        }
+                    }
+                    if shouldExit() { break }
+                } else {
+                    nextToken = sampled
+                    lastAcceptedLogitIdx = Int32(i)
+                    break
+                }
+            }
+
+            // Откатываем KV-кэш для непринятых черновых токенов
+            let validPast = basePos + Int32(nAccepted + 1)
+            let decodedPast = basePos + Int32(verifyTokens.count)
+            if validPast < decodedPast {
+                let mem = llama_get_memory(ctx)
+                _ = llama_memory_seq_rm(mem, 0, validPast, decodedPast)
+            }
+            nPast = validPast
+
+            if hitTokenLimit || nextToken == LLAMA_TOKEN_NULL {
+                break
+            }
+            curToken = nextToken
+        }
+
+        if shouldExit() || hitTokenLimit {
+            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            closeInterruptedAssistantTurnInCache(
+                ctx: ctx,
+                vocab: vocab,
+                hasUnclosedThink: hasUnclosedThink,
+                batch: &batch
+            )
+        }
+
+        onComplete(fullResponse)
+    }
+
     private func runSpeculativeLoop(
         ctx: OpaquePointer,
         vocab: OpaquePointer,
@@ -994,7 +1217,7 @@ public final class LLaMa {
         }
         defer { llama_sampler_free(sampler) }
 
-        // Speculative Decoding (Draft model) path
+        // 1. Speculative Decoding (External Draft model path)
         if let dCtx = draftContext, let dVocab = draftVocab, contextParams.draft_n_max > 0 {
             let dMem = llama_get_memory(dCtx)
             llama_memory_clear(dMem, true)
@@ -1026,7 +1249,23 @@ public final class LLaMa {
             }
         }
 
-        // Standard autoregressive decoding loop
+        // 2. Native Multi-Token Prediction (встроенные MTP-слои внутри GGUF без внешнего draft-файла)
+        if hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
+            runNativeMTPLoop(
+                ctx: ctx,
+                vocab: vocab,
+                sampler: sampler,
+                batch: &batch,
+                batchSize: batchSize,
+                maxTokensLimit: resolvedMaxTokens,
+                shouldExit: shouldExit,
+                onToken: onToken,
+                onComplete: onComplete
+            )
+            return
+        }
+
+        // 3. Standard autoregressive decoding loop
         let nCtx = Int32(llama_n_ctx(ctx))
         var fullResponse = ""
         var generatedTokensCount: Int32 = 0
