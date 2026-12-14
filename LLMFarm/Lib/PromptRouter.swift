@@ -94,9 +94,10 @@ final class PromptRouter {
 
         .calculationCheck:
             """
-            Ты инженер-расчётчик. Дай:
+            Ты точный инженер-расчётчик. Обязательно используй внутренние рассуждения (<think>) для пошагового перевода всех величин в систему СИ и проверки арифметики перед записью ответа.
+            В итоговом ответе дай:
             1) формулу с корректными единицами измерения (не путай удельное сопротивление ρ [Ом·мм²/м] с погонным сопротивлением [Ом/м], и не умножай уже заданную площадь сечения S на π);
-            2) точное вычисление (числа больше $10^{12}$ или меньше $10^{-6}$ записывай строго в стандартной научной нотации $a \\times 10^n$, не выписывая длинные цепочки нулей);
+            2) точное вычисление с опорой на нормализованные величины СИ (числа больше $10^{12}$ или меньше $10^{-6}$ записывай строго в стандартной научной нотации $a \\times 10^n$, не выписывая длинные цепочки нулей);
             3) краткую проверку размерности и физического/практического смысла результата (с учётом безопасности и нормативов).
             \(latexFormattingRule)
             \(decisionAndAssumptionsPolicy)
@@ -160,26 +161,15 @@ final class PromptRouter {
         query: String = "",
         entityCount: Int = 0
     ) -> GenerationOverrides {
-        let lower = query.lowercased()
-        let isComplexCalculation = category == .calculationCheck && (
-            query.count > 110
-            || entityCount >= 3
-            || query.filter({ $0 == "?" }).count >= 2
-            || lower.contains("докажи")
-            || lower.contains("выведи")
-            || lower.contains("с учётом")
-            || lower.contains("с учетом")
-        )
-
         switch category {
         case .calculationCheck:
-            if isComplexCalculation {
-                return GenerationOverrides(temperature: 0.14, topP: 0.88, repeatPenalty: 1.09, maxTokens: 1450, requiresThinking: true)
-            }
-            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.08, maxTokens: 600, requiresThinking: false)
+            // Для Qwen3.5-4B-DeepThought-STEM всегда включаем <think> и отключаем штраф за повторы (1.0),
+            // чтобы одинаковые цифры, степени и единицы СИ не искажались при пошаговой арифметике.
+            let maxTok: Int32 = (query.count > 120 || entityCount >= 3) ? 1450 : 1150
+            return GenerationOverrides(temperature: 0.08, topP: 0.85, repeatPenalty: 1.0, maxTokens: maxTok, requiresThinking: true)
 
         case .detailedBreakdownYes:
-            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.09, maxTokens: 1400, requiresThinking: true)
+            return GenerationOverrides(temperature: 0.12, topP: 0.88, repeatPenalty: 1.0, maxTokens: 1450, requiresThinking: true)
 
         case .codeDebug:
             return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.08, maxTokens: 1600, requiresThinking: true)
@@ -264,40 +254,278 @@ final class PromptRouter {
         return result
     }
 
+    // MARK: - Детерминированный парсер чисел прописью и нормализатор метрических единиц (СИ)
+
+    private struct NormalizedMetricItem {
+        let key: String
+        let rawText: String
+        let siFormatted: String
+    }
+
+    private static let russianNumberWords: [String: Double] = [
+        "ноль": 0, "нуля": 0, "нулю": 0,
+        "один": 1, "одна": 1, "одно": 1, "одного": 1, "одному": 1, "одним": 1, "одном": 1,
+        "два": 2, "две": 2, "двух": 2, "двум": 2, "двумя": 2,
+        "три": 3, "трёх": 3, "трех": 3, "трём": 3, "трем": 3, "тремя": 3,
+        "четыре": 4, "четырёх": 4, "четырех": 4, "четырём": 4, "четырем": 4, "четырьмя": 4,
+        "пять": 5, "пяти": 5, "пятью": 5,
+        "шесть": 6, "шести": 6, "шестью": 6,
+        "семь": 7, "семи": 7, "семью": 7,
+        "восемь": 8, "восьми": 8, "восьмью": 8,
+        "девять": 9, "девяти": 9, "девятью": 9,
+        "десять": 10, "десяти": 10, "десятью": 10,
+        "одиннадцать": 11, "одиннадцати": 11,
+        "двенадцать": 12, "двенадцати": 12,
+        "тринадцать": 13, "тринадцати": 13,
+        "четырнадцать": 14, "четырнадцати": 14,
+        "пятнадцать": 15, "пятнадцати": 15,
+        "шестнадцать": 16, "шестнадцати": 16,
+        "семнадцать": 17, "семнадцати": 17,
+        "восемнадцать": 18, "восемнадцати": 18,
+        "девятнадцать": 19, "девятнадцати": 19,
+        "двадцать": 20, "двадцати": 20,
+        "тридцать": 30, "тридцати": 30,
+        "сорок": 40, "сорока": 40,
+        "пятьдесят": 50, "пятидесяти": 50,
+        "шестьдесят": 60, "шестидесяти": 60,
+        "семьдесят": 70, "семидесяти": 70,
+        "восемьдесят": 80, "восьмидесяти": 80,
+        "девяносто": 90, "девяноста": 90,
+        "сто": 100, "ста": 100,
+        "двести": 200, "двухсот": 200, "двумстам": 200,
+        "триста": 300, "трёхсот": 300, "трехсот": 300,
+        "четыреста": 400, "четырёхсот": 400, "четырехсот": 400,
+        "пятьсот": 500, "пятисот": 500,
+        "шестьсот": 600, "шестисот": 600,
+        "семьсот": 700, "семисот": 700,
+        "восемьсот": 800, "восьмисот": 800,
+        "девятьсот": 900, "девятисот": 900
+    ]
+
+    /// Преобразует текстовые числа в тексте (например, «сто двадцать», «два с половиной», «полтора», «двести тысяч»)
+    /// в числовую форму для точного извлечения метрических величин и подсказки модели.
+    private func replaceSpokenNumbersWithDigits(in text: String) -> String {
+        var working = text
+
+        // Специальные дробные обороты: «полтора / полторы», «X с половиной»
+        let halfPatterns: [(String, String)] = [
+            (#"\bполтор[аы]\b"#, "1.5"),
+            (#"\bполутора\b"#, "1.5")
+        ]
+        for (pat, rep) in halfPatterns {
+            if let rx = try? NSRegularExpression(pattern: pat, options: .caseInsensitive) {
+                working = rx.stringByReplacingMatches(in: working, range: NSRange(working.startIndex..., in: working), withTemplate: rep)
+            }
+        }
+
+        // Токенизация на слова и разделители с сохранением пробелов/пунктуации
+        let tokenPattern = #"[а-яёa-z0-9]+(?:[.,]\d+)?|[^а-яёa-z0-9]+"#
+        guard let rx = try? NSRegularExpression(pattern: tokenPattern, options: .caseInsensitive) else {
+            return working
+        }
+        let nsWorking = working as NSString
+        let matches = rx.matches(in: working, range: NSRange(location: 0, length: nsWorking.length))
+        var tokens = matches.map { nsWorking.substring(with: $0.range) }
+
+        var i = 0
+        while i < tokens.count {
+            let low = tokens[i].lowercased()
+            let numericVal = Double(low.replacingOccurrences(of: ",", with: "."))
+            let wordVal = Self.russianNumberWords[low]
+
+            if numericVal != nil || wordVal != nil {
+                var total: Double = 0
+                var currentGroup: Double = numericVal ?? wordVal ?? 0
+                var j = i + 1
+                var consumedEnd = i
+
+                while j < tokens.count {
+                    let t = tokens[j]
+                    if t.trimmingCharacters(in: .whitespaces).isEmpty {
+                        j += 1
+                        continue
+                    }
+                    let tLow = t.lowercased()
+                    if let nextWordVal = Self.russianNumberWords[tLow] {
+                        currentGroup += nextWordVal
+                        consumedEnd = j
+                        j += 1
+                    } else if tLow == "тысяч" || tLow == "тысячи" || tLow == "тысяча" {
+                        total += (currentGroup == 0 ? 1 : currentGroup) * 1000.0
+                        currentGroup = 0
+                        consumedEnd = j
+                        j += 1
+                    } else if tLow == "миллион" || tLow == "миллиона" || tLow == "миллионов" {
+                        total += (currentGroup == 0 ? 1 : currentGroup) * 1_000_000.0
+                        currentGroup = 0
+                        consumedEnd = j
+                        j += 1
+                    } else if tLow == "с" {
+                        // Проверка конструкции «<число> с половиной»
+                        var k = j + 1
+                        while k < tokens.count && tokens[k].trimmingCharacters(in: .whitespaces).isEmpty { k += 1 }
+                        if k < tokens.count && tokens[k].lowercased().hasPrefix("половин") {
+                            currentGroup += 0.5
+                            consumedEnd = k
+                            j = k + 1
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+
+                let finalVal = total + currentGroup
+                if consumedEnd > i || wordVal != nil {
+                    let formattedNum = (finalVal.rounded() == finalVal)
+                        ? String(Int(finalVal))
+                        : String(format: "%g", finalVal)
+                    tokens[i] = formattedNum
+                    for clearIdx in (i + 1)...consumedEnd {
+                        tokens[clearIdx] = ""
+                    }
+                    i = consumedEnd + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        return tokens.joined()
+    }
+
+    private func formatSIClean(_ value: Double, unit: String) -> String {
+        if value == 0 { return "0 \(unit)" }
+        let absVal = abs(value)
+        if absVal >= 1e6 || absVal < 1e-4 {
+            let exp = Int(floor(log10(absVal)))
+            let mantissa = value / pow(10.0, Double(exp))
+            return String(format: "%.4g × 10^%d %@", mantissa, exp, unit)
+        }
+        return String(format: "%.6g %@", value, unit)
+    }
+
+    /// Извлекает все метрические величины (включая повторяющиеся $R_1, R_2$, составные `1 м 40 см` и внесистемные)
+    /// и формирует точный словарь с переводом в систему СИ.
+    private func extractNormalizedMetricItems(from text: String) -> [NormalizedMetricItem] {
+        let normalizedText = replaceSpokenNumbersWithDigits(in: text)
+        let lower = normalizedText.lowercased()
+        var items: [NormalizedMetricItem] = []
+
+        // 1. Составная длина вида «1 м 40 см» или «2 метра 15 сантиметров»
+        let compoundLenRegex = #"\b(\d+(?:[.,]\d+)?)\s*(?:метр(?:ов|а|ы)?|м)\s+(\d+(?:[.,]\d+)?)\s*(?:сантиметр(?:ов|а|ы)?|см)\b"#
+        if let rx = try? NSRegularExpression(pattern: compoundLenRegex, options: .caseInsensitive) {
+            let ns = lower as NSString
+            for m in rx.matches(in: lower, range: NSRange(location: 0, length: ns.length)) {
+                let meters = Double(ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: ".")) ?? 0
+                let cm = Double(ns.substring(with: m.range(at: 2)).replacingOccurrences(of: ",", with: ".")) ?? 0
+                let totalMeters = meters + cm / 100.0
+                let raw = ns.substring(with: m.range)
+                items.append(NormalizedMetricItem(key: "length", rawText: raw, siFormatted: formatSIClean(totalMeters, unit: "м")))
+            }
+        }
+
+        // 2. Единый упорядоченный список паттернов единиц измерения (от длинных приставок к базовым, без коллизий мм/м и мА/А)
+        let specs: [(key: String, pattern: String, factor: Double, siUnit: String)] = [
+            // Площадь сечения (до линейных мм!)
+            ("cross_section", #"\b(\d+(?:[.,]\d+)?)\s*(?:кв\.?\s*мм|квадратн\w*\s+миллиметр\w*|мм2|мм²)\b"#, 1.0, "мм²"),
+            // Скорость
+            ("speed", #"\b(\d+(?:[.,]\d+)?)\s*(?:км/ч|километр\w*\s+в\s+час)\b"#, 1.0 / 3.6, "м/с"),
+            ("speed", #"\b(\d+(?:[.,]\d+)?)\s*(?:м/с|метр\w*\s+в\s+секунду)\b"#, 1.0, "м/с"),
+            // Объём
+            ("volume", #"\b(\d+(?:[.,]\d+)?)\s*(?:кубометр\w*|м3|м³|куб\.?\s*м)\b"#, 1.0, "м³"),
+            ("volume", #"\b(\d+(?:[.,]\d+)?)\s*(?:литр(?:ов|а|ы)?|л)\b"#, 1e-3, "м³"),
+            // Масса
+            ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:центнер(?:ов|а|ы)?|ц)\b"#, 100.0, "кг"),
+            ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:тонн(?:а|ы)?|т)\b"#, 1000.0, "кг"),
+            ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:килограмм(?:ов|а|ы)?|кг)\b"#, 1.0, "кг"),
+            ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:грамм(?:ов|а|ы)?|г)\b"#, 1e-3, "кг"),
+            // Электрический заряд
+            ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:микрокулон\w*|мккл)\b"#, 1e-6, "Кл"),
+            ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:нанокулон\w*|нкл)\b"#, 1e-9, "Кл"),
+            ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:милликулон\w*|мкл)\b"#, 1e-3, "Кл"),
+            ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:кулон\w*|кл)\b"#, 1.0, "Кл"),
+            // Сопротивление
+            ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаом\w*|мом)\b"#, 1e6, "Ом"),
+            ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:килоом\w*|ком)\b"#, 1e3, "Ом"),
+            ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:ом(?:а|ов)?|ohm)\b"#, 1.0, "Ом"),
+            // Ток
+            ("current", #"\b(\d+(?:[.,]\d+)?)\s*(?:миллиампер\w*|ма)\b"#, 1e-3, "А"),
+            ("current", #"\b(\d+(?:[.,]\d+)?)\s*(?:ампер\w*|а|a)\b"#, 1.0, "А"),
+            // Напряжение
+            ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:киловольт\w*|кв)\b"#, 1e3, "В"),
+            ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:милливольт\w*|мв)\b"#, 1e-3, "В"),
+            ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:вольт\w*|в|v)\b"#, 1.0, "В"),
+            // Мощность
+            ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаватт\w*|мвт)\b"#, 1e6, "Вт"),
+            ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:киловатт\w*|квт|kw)\b"#, 1e3, "Вт"),
+            ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:ватт\w*|вт|w)\b"#, 1.0, "Вт"),
+            // Энергия / Теплота
+            ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаджоул\w*|мдж)\b"#, 1e6, "Дж"),
+            ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:килоджоул\w*|кдж)\b"#, 1e3, "Дж"),
+            ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:джоул\w*|дж)\b"#, 1.0, "Дж"),
+            // Время
+            ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:минут(?:а|ы)?|мин)\b"#, 60.0, "с"),
+            ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:час(?:ов|а)?|ч)\b"#, 3600.0, "с"),
+            ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:секунд(?:а|ы)?|с)\b"#, 1.0, "с"),
+            // Линейные размеры (только если не захвачены в составную длину)
+            ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:километр(?:ов|а|ы)?|км)\b"#, 1e3, "м"),
+            ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:сантиметр(?:ов|а|ы)?|см)\b"#, 1e-2, "м"),
+            ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:миллиметр(?:ов|а|ы)?|мм)\b"#, 1e-3, "м"),
+            ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:метр(?:ов|а|ы)?|м)\b"#, 1.0, "м")
+        ]
+
+        var consumedRanges: [NSRange] = []
+        let nsLower = lower as NSString
+
+        for spec in specs {
+            guard let rx = try? NSRegularExpression(pattern: spec.pattern, options: .caseInsensitive) else { continue }
+            let matches = rx.matches(in: lower, range: NSRange(location: 0, length: nsLower.length))
+            for m in matches {
+                let fullRange = m.range
+                let overlaps = consumedRanges.contains { NSIntersectionRange($0, fullRange).length > 0 }
+                if overlaps { continue }
+                if spec.key == "length" && items.contains(where: { $0.key == "length" && ($0.rawText.contains("см") || $0.rawText.contains("сантиметр")) }) {
+                    continue
+                }
+                consumedRanges.append(fullRange)
+                let numStr = nsLower.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: ".")
+                if let val = Double(numStr) {
+                    let raw = nsLower.substring(with: fullRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let siVal = val * spec.factor
+                    items.append(NormalizedMetricItem(
+                        key: spec.key,
+                        rawText: raw,
+                        siFormatted: formatSIClean(siVal, unit: spec.siUnit)
+                    ))
+                }
+            }
+        }
+
+        return items
+    }
+
     private func extractStructuredEntities(from text: String) -> [String: String] {
         var found: [String: String] = [:]
-        let lower = text.lowercased()
+        let normalizedText = replaceSpokenNumbersWithDigits(in: text)
+        let lower = normalizedText.lowercased()
 
         if let cableRange = lower.range(of: #"\b\d+\s*[xх×*]\s*\d+(?:[.,]\d+)?\b"#, options: .regularExpression) {
-            found["cable_spec"] = String(text[cableRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            found["cable_spec"] = String(normalizedText[cableRange]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        if let secRange = lower.range(of: #"(?:(?:сечен\w*|жил\w*|кабел\w*|провод\w*)\s*)?\b\d+(?:[.,]\d+)?\s*(?:мм2|мм²|кв\.?\s*мм)\b"#, options: .regularExpression) {
-            found["cross_section"] = String(text[secRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if let explicitSecRange = lower.range(of: #"\b(?:сечен\w*|жил\w*|кабел\w*|провод\w*)\s+\d+(?:[.,]\d+)?\s*мм\b"#, options: .regularExpression) {
-            found["cross_section"] = String(text[explicitSecRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        if let voltRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:кв|в|v)\b"#, options: .regularExpression) {
-            found["voltage"] = String(text[voltRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let ampRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:ма|а|a)\b"#, options: .regularExpression) {
-            found["current"] = String(text[ampRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let ohmRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:мом|ком|ом|ohm)\b"#, options: .regularExpression) {
-            found["resistance"] = String(text[ohmRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let wattRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:мвт|квт|вт|kw|w)\b"#, options: .regularExpression) {
-            found["power"] = String(text[wattRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        if let lenRange = lower.range(of: #"\b\d+(?:[.,]\d+)?\s*(?:км|метр(?:ов|а|ы)?|см|мм|м|m)\b"#, options: .regularExpression) {
-            let matchedStr = String(text[lenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let isAlreadyCrossSection = found["cross_section"]?.lowercased().contains(matchedStr.lowercased()) ?? false
-            let isAlreadyCableSpec = found["cable_spec"]?.lowercased().contains(matchedStr.lowercased()) ?? false
-            let isMm = matchedStr.lowercased().hasSuffix("мм")
-            if !isAlreadyCrossSection && !isAlreadyCableSpec && (!isMm || found["cross_section"] == nil) {
-                found["length"] = matchedStr
+        // Собираем все метрические величины без затирания вторых вхождений (например, q1 и q2, R1 и R2)
+        let metricItems = extractNormalizedMetricItems(from: text)
+        var keyCounts: [String: Int] = [:]
+        for item in metricItems {
+            let count = (keyCounts[item.key] ?? 0) + 1
+            keyCounts[item.key] = count
+            let finalKey = count == 1 ? item.key : "\(item.key)_\(count)"
+            if item.rawText.lowercased() == item.siFormatted.lowercased() {
+                found[finalKey] = item.siFormatted
+            } else {
+                found[finalKey] = "\(item.rawText) [СИ: \(item.siFormatted)]"
             }
         }
 
@@ -901,7 +1129,7 @@ final class PromptRouter {
             s[cat] = 0.05
         }
 
-        let hasDigit = query.rangeOfCharacter(from: .decimalDigits) != nil
+        let hasDigit = query.rangeOfCharacter(from: .decimalDigits) != nil || !entities.isEmpty
         let hasMathSym = query.contains("=") || query.contains("+") || query.contains("*") || query.contains("/") || query.contains("^") || query.contains("×") || query.contains("÷")
 
         let wordsCount = query.split(separator: " ").count
@@ -1080,7 +1308,7 @@ final class PromptRouter {
                 parts.append("Базовый контекст задачи: \(previousUserQuery)")
             }
             if let entitiesStr = formatEntities(patchedEntities, subject: subjectEntity), !entitiesStr.isEmpty {
-                parts.append("Актуальные параметры (с учётом замены): \(entitiesStr)")
+                parts.append("Проверенные величины и перевод в СИ: \(entitiesStr)")
             }
             parts.append("Текущий запрос: \(query)")
             return parts.joined(separator: "\n")
