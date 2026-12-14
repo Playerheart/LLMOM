@@ -1,5 +1,5 @@
 //
-//  SummaryIntent.swift
+//  LLMDocQueryIntent.swift
 //  LLMFarm
 //
 
