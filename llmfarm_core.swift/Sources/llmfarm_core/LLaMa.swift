@@ -120,9 +120,11 @@ public final class LLaMa {
         }
         vocab = nil
         nPast = 0
+        utf8CarryBuffer.removeAll(keepingCapacity: true)
     }
 
     public func rewindContext(toPos targetPos: Int32) {
+        utf8CarryBuffer.removeAll(keepingCapacity: true)
         let clampedPos = max(0, min(targetPos, nPast))
         if clampedPos == 0 {
             if let ctx = context {
@@ -559,7 +561,6 @@ public final class LLaMa {
             if formatted.contains("{{system_prompt}}") {
                 formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: sys)
             } else if formatted.contains("<|im_start|>user") {
-                // Оформляем системный промпт как корректный ChatML-блок `<|im_start|>system`
                 let cleanTail = formatted.hasPrefix("\n") ? String(formatted.dropFirst()) : formatted
                 formatted = "<|im_start|>system\n\(sys)<|im_end|>\n\(cleanTail)"
             } else if nPast == 0 {
@@ -693,7 +694,7 @@ public final class LLaMa {
         }
     }
 
-    /// Гарантированно закрывает прерванный ход ассистента в KV-кэше (включая незакрытый <think> и токен EOG),
+    /// Гарантированно закрывает прерванный ход ассистента в KV-кэше (включая незакрытый <think> и токен EOS),
     /// чтобы следующий запрос пользователя не обрывался мгновенно в 0 токенов.
     private func closeInterruptedAssistantTurnInCache(
         ctx: OpaquePointer,
@@ -701,24 +702,15 @@ public final class LLaMa {
         hasUnclosedThink: Bool,
         batch: inout llama_batch
     ) {
-        var closingSequence = ""
         if hasUnclosedThink {
-            closingSequence += "\n</think>\n"
-        }
-        if let stopStr = contextParams.reverse_prompt.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-            closingSequence += stopStr
-        }
-
-        if !closingSequence.isEmpty {
-            let closingTokens = tokenize(text: closingSequence, addBos: false, parseSpecial: true)
-            for tok in closingTokens {
+            let closeThinkTokens = tokenize(text: "\n</think>\n", addBos: false, parseSpecial: false)
+            for tok in closeThinkTokens {
                 decodeSingleTokenIntoCache(ctx: ctx, token: tok, pos: &nPast, batch: &batch)
             }
-        } else {
-            let eos = llama_vocab_eos(vocab)
-            if eos != LLAMA_TOKEN_NULL {
-                decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
-            }
+        }
+        let eos = llama_vocab_eos(vocab)
+        if eos != LLAMA_TOKEN_NULL {
+            decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
         }
     }
 
