@@ -75,7 +75,7 @@ final class PromptRouter {
         "объяснить", "показать", "проверить", "нужный", "нужен", "нужно", "какой", "какой-то",
         "текст", "контекст", "полностью", "весь", "формула", "процесс", "процес",
         "обсудить", "рассказать", "история", "создание", "начаться", "год", "тема",
-        "разжевать", "пояснить", "прикинуть", "запилить", "накидать", "сделать"
+        "разжевать", "пояснить", "прикинуть", "запилить", "накидать"
     ]
 
     private static let latexFormattingRule =
@@ -110,7 +110,7 @@ final class PromptRouter {
             """,
 
         .continuation:
-            "Продолжи ответ по текущей теме ровно с места остановки или раскрой её глубже и подробнее. Если тема техническая/физическая — приведи формулу с расшифровкой величин (в формате $$ ... $$ / $ ... $); если гуманитарная/историческая — раскрой ключевые этапы, причины, даты и действующих лиц без выдуманных формул и без наводящих вопросов.",
+            "Продолжи ответ по текущей теме ровно с места остановки или раскрой её глубже и подробнее. Приводи формулу и единицы измерения только если тема относится к точным наукам, технике, экономике или статистике; для гуманитарных, бытовых и исторических тем пиши без выдуманных формул и без наводящих вопросов.",
 
         .codeWrite:
             """
@@ -132,7 +132,7 @@ final class PromptRouter {
 
         .explanationConcept:
             """
-            Ты справочный ассистент и преподаватель. Если запрос касается закона, термина, препарата или исторического события — дай точную трактовку/определение и основную формулу (если применима) с расшифровкой величин и единиц измерения. Отвечай прямо по существу без наводящих вопросов и выдуманных задач.
+            Ты справочный ассистент и преподаватель. Дай точное определение или трактовку и ключевые факты по существу. Приводи математическую/физическую/химическую/экономическую формулу и единицы измерения только если у понятия есть точная количественная зависимость; для бытовых слов, абстрактных понятий, биологических описаний и исторических событий формулы и «единицы измерения» не выдумывай. Отвечай прямо по существу без наводящих вопросов и выдуманных задач.
             \(latexFormattingRule)
             """,
 
@@ -174,27 +174,27 @@ final class PromptRouter {
         switch category {
         case .calculationCheck:
             if isComplexCalculation {
-                return GenerationOverrides(temperature: 0.14, topP: 0.88, repeatPenalty: 1.05, maxTokens: 1450, requiresThinking: true)
+                return GenerationOverrides(temperature: 0.14, topP: 0.88, repeatPenalty: 1.09, maxTokens: 1450, requiresThinking: true)
             }
-            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.05, maxTokens: 600, requiresThinking: false)
+            return GenerationOverrides(temperature: 0.12, topP: 0.85, repeatPenalty: 1.08, maxTokens: 600, requiresThinking: false)
 
         case .detailedBreakdownYes:
-            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1400, requiresThinking: true)
+            return GenerationOverrides(temperature: 0.20, topP: 0.90, repeatPenalty: 1.09, maxTokens: 1400, requiresThinking: true)
 
         case .codeDebug:
-            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.05, maxTokens: 1600, requiresThinking: true)
+            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.08, maxTokens: 1600, requiresThinking: true)
 
         case .codeWrite, .codeReviewRefactor:
-            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.05, maxTokens: 1400, requiresThinking: false)
+            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.08, maxTokens: 1400, requiresThinking: false)
 
         case .ragDocumentQA, .factWebFresh:
-            return GenerationOverrides(temperature: 0.08, topP: 0.80, repeatPenalty: 1.05, maxTokens: 750, requiresThinking: false)
+            return GenerationOverrides(temperature: 0.08, topP: 0.80, repeatPenalty: 1.07, maxTokens: 750, requiresThinking: false)
 
         case .explanationConcept, .textRewriteEdit:
             return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 650, requiresThinking: false)
 
         case .multiPartComplex:
-            return GenerationOverrides(temperature: 0.30, topP: 0.90, repeatPenalty: 1.08, maxTokens: 1600, requiresThinking: true)
+            return GenerationOverrides(temperature: 0.30, topP: 0.90, repeatPenalty: 1.09, maxTokens: 1600, requiresThinking: true)
 
         case .comparisonTradeoffs, .planningSteps, .continuation:
             return GenerationOverrides(temperature: 0.32, topP: 0.90, repeatPenalty: 1.10, maxTokens: 1050, requiresThinking: false)
@@ -295,14 +295,15 @@ final class PromptRouter {
             let matchedStr = String(text[lenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
             let isAlreadyCrossSection = found["cross_section"]?.lowercased().contains(matchedStr.lowercased()) ?? false
             let isAlreadyCableSpec = found["cable_spec"]?.lowercased().contains(matchedStr.lowercased()) ?? false
-            if !isAlreadyCrossSection && !isAlreadyCableSpec {
+            let isMm = matchedStr.lowercased().hasSuffix("мм")
+            if !isAlreadyCrossSection && !isAlreadyCableSpec && (!isMm || found["cross_section"] == nil) {
                 found["length"] = matchedStr
             }
         }
 
-        if lower.contains("мед") {
+        if lower.range(of: #"\bмед[ьиюея]?\b|\bмедный\b|\bмедная\b|\bмедное\b|\bмедные\b"#, options: .regularExpression) != nil {
             found["material"] = "медь"
-        } else if lower.contains("алюмин") {
+        } else if lower.range(of: #"\bалюмин\w*\b"#, options: .regularExpression) != nil {
             found["material"] = "алюминий"
         }
 
@@ -422,7 +423,7 @@ final class PromptRouter {
             )
         }
 
-        // 3. Состояние continuation («далее», «продолжай», «дальше»)
+        // 3. Состояние continuation («далее», «продолжай», «дальше» для дописывания вывода)
         let safePrevUser = isExplicitAffirmation(previousUserQuery.lowercased()) ? "" : previousUserQuery
         let resolvedTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : safePrevUser
         if isContinuationQuery(lower) {
@@ -509,10 +510,18 @@ final class PromptRouter {
             )
         }
 
-        // 6. Эллиптические уточнения по уже начатой теме
+        // 6. Эллиптические уточнения и запросы углубления по уже начатой теме
         if !resolvedTopic.isEmpty && isEllipticalTopicContinuation(lower) {
             let targetCategory: PromptCategory = (lastActiveCategory == .calculationCheck) ? .calculationCheck : .explanationConcept
             if consumePendingStates {
+                updateEntityContext(
+                    finalCategory: targetCategory,
+                    trimmedQuery: trimmed,
+                    newLemmas: newLemmas,
+                    mergedEntities: mergedEntities.isEmpty ? (entityContext?.entities ?? [:]) : mergedEntities,
+                    activeSubject: activeSubject ?? entityContext?.subjectEntity,
+                    isContextFollowUp: true
+                )
                 lastActiveCategory = targetCategory
             }
             let sys = resolveSystemPrompt(category: targetCategory, custom: customSystemPrompt)
@@ -521,7 +530,7 @@ final class PromptRouter {
                 enrichedUserPrompt = """
                 Тема из диалога: \(resolvedTopic)
                 Уточнение пользователя: \(trimmed)
-                Раскрой тему полностью: дай точную формулировку и ключевые факты (а при необходимости — формулу с расшифровкой величин в формате $$ ... $$ / $ ... $) без лишней воды.
+                Раскрой тему подробно и по существу, без лишней воды и без выдуманных формул.
                 """
             } else {
                 enrichedUserPrompt = "Тема из диалога: \(resolvedTopic)\nУточнение пользователя: \(trimmed)"
@@ -534,7 +543,7 @@ final class PromptRouter {
                 immediateReplyText: nil,
                 scores: [targetCategory: 0.90],
                 offersDetailedBreakdown: false,
-                activeEntitiesSummary: formatEntities(mergedEntities, subject: activeSubject),
+                activeEntitiesSummary: formatEntities(mergedEntities.isEmpty ? entityContext?.entities : mergedEntities, subject: activeSubject ?? entityContext?.subjectEntity),
                 didResetTopicContext: false,
                 generationOverrides: Self.generationOverrides(for: targetCategory, query: trimmed, entityCount: mergedEntities.count)
             )
@@ -685,7 +694,7 @@ final class PromptRouter {
         }
         let actionMarkers = [
             "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "подбери", "какой",
-            "сколько", "выдержит", "объясни", "что такое", "проверь", "покажи", "напиши"
+            "сколько", "выдержит", "хватит", "объясни", "что такое", "проверь", "покажи", "напиши"
         ]
         return !actionMarkers.contains { lower.contains($0) }
     }
@@ -710,8 +719,8 @@ final class PromptRouter {
         }
 
         if pair == [.calculationCheck, .ragDocumentQA] {
-            let normMarkers = ["пуэ", "гост", "снип", "пункт", "таблиц", "допустим"]
-            return normMarkers.contains(where: { lower.contains($0) }) ? .ragDocumentQA : .calculationCheck
+            let docMarkers = ["документ", "файл", "пункт", "подпункт", "статья", "договор", "по тексту", "в отчете", "в отчёте", "таблиц"]
+            return docMarkers.contains(where: { lower.contains($0) }) ? .ragDocumentQA : .calculationCheck
         }
 
         if let activeDomain = entityContext?.domain, pair.contains(activeDomain) {
@@ -788,7 +797,7 @@ final class PromptRouter {
             return false
         }
         let topicLemmas = extractTopicLemmas(from: cleaned)
-        if !topicLemmas.isEmpty && cleaned.count > 34 {
+        if !topicLemmas.isEmpty && cleaned.count > 42 {
             return false
         }
         let continuationPatterns = [
@@ -850,9 +859,8 @@ final class PromptRouter {
         let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
         let markers = [
             "продолжай", "продолжи", "дальше", "далее", "не останавливайся", "не обрывай",
-            "допиши", "закончи", "раскрой подробнее", "расскажи подробнее", "поподробнее",
-            "весь закон целиком", "целиком", "ещё", "еще", "что дальше", "а дальше",
-            "жми дальше", "го дальше", "не стопай", "докрути", "раскрой глубже", "накинь ещё", "накинь еще",
+            "допиши", "закончи", "ещё", "еще", "что дальше", "а дальше",
+            "жми дальше", "го дальше", "не стопай", "докрути", "накинь ещё", "накинь еще",
             "continue", "go on", "more", "keep going"
         ]
         return markers.contains {
@@ -901,7 +909,8 @@ final class PromptRouter {
         let conceptMarkers = [
             "закон", "правило", "принцип", "теорема", "эффект", "явление", "формула",
             "определение", "понятие", "битва", "война", "препарат", "нация", "государство",
-            "революция", "эпоха", "культура", "традиция", "феномен", "термин", "каганат"
+            "революция", "эпоха", "культура", "традиция", "феномен", "термин", "каганат",
+            "пуэ", "гост", "снип", "кодекс"
         ]
         if isShortTermLookup && (conceptMarkers.contains(where: { lower.contains($0) }) || subjectEntity != nil) {
             s[.explanationConcept, default: 0] += 0.55
@@ -983,11 +992,10 @@ final class PromptRouter {
         let docAndLawWords = [
             "документ", "файл", "пункт", "подпункт", "статья", "договор", "по тексту", "в отчете", "в отчёте",
             "что сказано", "найди в тексте", "мелким шрифтом", "подводные камни", "неустойк", "пеня",
-            "форс-мажор", "расторжен", "пуэ", "гост", "снип", "санпин", "тр тс", "техрегламент",
-            "кодекс", "по закону", "имеет ли право", "обязан ли", "штраф", "ответственност", "срок действия"
+            "форс-мажор", "расторжен", "санпин", "тр тс", "техрегламент", "штраф", "ответственност", "срок действия"
         ]
         for w in docAndLawWords where lower.contains(w) {
-            s[.ragDocumentQA, default: 0] += 0.26
+            s[.ragDocumentQA, default: 0] += useRag ? 0.26 : 0.10
         }
 
         let compareWords = [
@@ -1085,13 +1093,13 @@ final class PromptRouter {
 
         case .continuation:
             let safeTopic = (previousUserQuery.isEmpty || isExplicitAffirmation(previousUserQuery.lowercased()))
-                ? "текущий расчёт"
+                ? "текущая тема"
                 : previousUserQuery
             let tail = String(previousAssistantAnswer.suffix(320))
                 .replacingOccurrences(of: "0000000000", with: "0...0")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !tail.isEmpty {
-                return "Тема: \(safeTopic)\nОборванный фрагмент: «\(tail)»\nЗаверши ответ и дай итоговый результат."
+                return "Тема: \(safeTopic)\nОборванный фрагмент: «\(tail)»\nПродолжи ответ и дай итоговый результат."
             }
             return "Тема: \(safeTopic)\nПродолжи и заверши ответ."
 
