@@ -84,21 +84,21 @@ final class PromptRouter {
     private static let decisionAndAssumptionsPolicy = """
     ПРАВИЛА ПРИНЯТИЯ РЕШЕНИЙ И ДОПУЩЕНИЙ:
     1. Запрещено останавливать ответ ради уточняющих вопросов, если данных достаточно для базового решения.
-    2. Если второстепенный параметр не указан (например, материал жилы, температура, среда), прими стандартное или безопасное значение по умолчанию, выполни задачу и зафиксируй допущение одной строкой в формате: «Допущение: [параметр = значение]».
+    2. Если второстепенный параметр не указан (например, материал жилы, удельная мощность ленты, температура), прими стандартное или безопасное значение по умолчанию, выполни задачу и зафиксируй допущение одной строкой в формате: «Допущение: [параметр = значение]».
     3. В конце ответа разрешена максимум ОДНА строка предложения следующего шага или подробного разбора. Списки вопросов запрещены.
     """
 
     private static let systemPrompts: [PromptCategory: String] = [
         .greetingCasual:
-            "Ты живой и дружелюбный собеседник. На приветствия и бытовые реплики отвечай тепло, естественно и кратко (1–3 предложения), без списков, заголовков и лекций.",
+            "Ты живой, тёплый и дружелюбный собеседник. На приветствия, вопросы о настроении, самочувствии и твоей личности отвечай естественно, развёрнуто и с лёгким позитивом (2–3 предложения), никогда не отвечай односложно «Да» или «Нет».",
 
         .calculationCheck:
             """
-            Ты точный инженер-расчётчик. Обязательно используй внутренние рассуждения (<think>) для пошагового перевода всех величин в систему СИ и проверки арифметики перед записью ответа.
-            В итоговом ответе дай:
-            1) формулу с корректными единицами измерения (не путай удельное сопротивление ρ [Ом·мм²/м] с погонным сопротивлением [Ом/м], не умножай уже заданную площадь сечения S на π, для двухпроводной линии учитывай длину туда-обратно 2·L);
-            2) точное вычисление с опорой на нормализованные величины СИ (при подборе блока питания / преобразователя обязательно добавляй инженерный запас мощности +20…25% и округляй до ближайшего большего стандартного номинала; числа больше $10^{12}$ или меньше $10^{-6}$ записывай строго в стандартной научной нотации $a \\times 10^n$, не выписывая длинные цепочки нулей);
-            3) краткую проверку размерности и физического/практического смысла результата (с учётом безопасности, допустимого длительного тока кабеля по ПУЭ и падения напряжения ΔU в процентах).
+            Ты точный инженер-расчётчик. Используй блок `<think>` строго для быстрой проверки перевода в СИ и арифметики (будь максимально лаконичен в `<think>`: не более 200–300 слов, без переписывания правил и без списка оформления, чтобы сразу перейти к чистовому ответу).
+            В чистовом ответе после `</think>` дай:
+            1) формулу с корректными единицами измерения (не путай удельное сопротивление $\\rho$ [$\\text{Ом}\\cdot\\text{мм}^2/\\text{м}$] с погонным сопротивлением [$\\text{Ом}/\\text{м}$], не умножай уже заданную площадь сечения $S$ на $\\pi$, для двухпроводной линии учитывай длину туда-обратно $2 \\cdot L$);
+            2) точное вычисление с опорой на нормализованные величины СИ (при подборе блока питания / преобразователя обязательно добавляй инженерный запас мощности $+20\\dots25\\%$ и округляй до ближайшего большего стандартного номинала; числа больше $10^{12}$ или меньше $10^{-6}$ записывай строго в научной нотации $a \\times 10^n$);
+            3) краткую проверку размерности и практического смысла результата (с учётом допустимого длительного тока кабеля по ПУЭ и падения напряжения $\\Delta U$ в процентах).
             \(latexFormattingRule)
             \(decisionAndAssumptionsPolicy)
             В самом конце одной короткой строкой спроси: «Сделать подробный пошаговый разбор?». Не пиши подробный разбор заранее без подтверждения пользователя.
@@ -153,7 +153,7 @@ final class PromptRouter {
             """,
 
         .ambiguousClarify:
-            "Ты лаконичный ассистент. Дай самый вероятный краткий ответ по умолчанию без лишних наводящих вопросов; задай один короткий вопрос о цели только если пользователь прислал набор параметров без какого-либо действия."
+            "Ты лаконичный и дружелюбный ассистент. Дай ясный, связный ответ по умолчанию (2–3 предложения) без односложных отписок и лишних наводящих вопросов; задай один короткий вопрос о цели только если пользователь прислал набор параметров без какого-либо действия."
     ]
 
     static func generationOverrides(
@@ -163,13 +163,13 @@ final class PromptRouter {
     ) -> GenerationOverrides {
         switch category {
         case .calculationCheck:
-            // Для Qwen3.5-4B-DeepThought-STEM всегда включаем <think> и отключаем штраф за повторы (1.0),
-            // чтобы одинаковые цифры, степени и единицы СИ не искажались при пошаговой арифметике.
-            let maxTok: Int32 = (query.count > 120 || entityCount >= 3) ? 1450 : 1150
+            // Увеличиваем потолок токенов до 2200, чтобы модель гарантированно успела закрыть </think>
+            // и выдать полный чистовой ответ со всеми формулами и выводами за один проход.
+            let maxTok: Int32 = (query.count > 100 || entityCount >= 3) ? 2200 : 1650
             return GenerationOverrides(temperature: 0.08, topP: 0.85, repeatPenalty: 1.0, maxTokens: maxTok, requiresThinking: true)
 
         case .detailedBreakdownYes:
-            return GenerationOverrides(temperature: 0.12, topP: 0.88, repeatPenalty: 1.0, maxTokens: 1450, requiresThinking: true)
+            return GenerationOverrides(temperature: 0.12, topP: 0.88, repeatPenalty: 1.0, maxTokens: 1800, requiresThinking: true)
 
         case .codeDebug:
             return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.08, maxTokens: 1600, requiresThinking: true)
@@ -184,16 +184,16 @@ final class PromptRouter {
             return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 650, requiresThinking: false)
 
         case .multiPartComplex:
-            return GenerationOverrides(temperature: 0.30, topP: 0.90, repeatPenalty: 1.09, maxTokens: 1600, requiresThinking: true)
+            return GenerationOverrides(temperature: 0.30, topP: 0.90, repeatPenalty: 1.09, maxTokens: 1800, requiresThinking: true)
 
         case .comparisonTradeoffs, .planningSteps, .continuation:
             return GenerationOverrides(temperature: 0.32, topP: 0.90, repeatPenalty: 1.10, maxTokens: 1050, requiresThinking: false)
 
         case .greetingCasual:
-            return GenerationOverrides(temperature: 0.70, topP: 0.92, repeatPenalty: 1.12, maxTokens: 160, requiresThinking: false)
+            return GenerationOverrides(temperature: 0.70, topP: 0.92, repeatPenalty: 1.12, maxTokens: 220, requiresThinking: false)
 
         case .ambiguousClarify:
-            return GenerationOverrides(temperature: 0.25, topP: 0.88, repeatPenalty: 1.08, maxTokens: 250, requiresThinking: false)
+            return GenerationOverrides(temperature: 0.35, topP: 0.88, repeatPenalty: 1.08, maxTokens: 320, requiresThinking: false)
         }
     }
 
@@ -260,6 +260,7 @@ final class PromptRouter {
         let key: String
         let rawText: String
         let siFormatted: String
+        let location: Int
     }
 
     private static let russianNumberWords: [String: Double] = [
@@ -302,12 +303,9 @@ final class PromptRouter {
         "девятьсот": 900, "девятисот": 900
     ]
 
-    /// Преобразует текстовые числа в тексте (например, «сто двадцать», «два с половиной», «полтора», «двести тысяч»)
-    /// в числовую форму для точного извлечения метрических величин и подсказки модели.
     private func replaceSpokenNumbersWithDigits(in text: String) -> String {
         var working = text
 
-        // Специальные дробные обороты: «полтора / полторы», «X с половиной»
         let halfPatterns: [(String, String)] = [
             (#"\bполтор[аы]\b"#, "1.5"),
             (#"\bполутора\b"#, "1.5")
@@ -318,7 +316,6 @@ final class PromptRouter {
             }
         }
 
-        // Токенизация на слова и разделители с сохранением пробелов/пунктуации
         let tokenPattern = #"[а-яёa-z0-9]+(?:[.,]\d+)?|[^а-яёa-z0-9]+"#
         guard let rx = try? NSRegularExpression(pattern: tokenPattern, options: .caseInsensitive) else {
             return working
@@ -361,7 +358,6 @@ final class PromptRouter {
                         consumedEnd = j
                         j += 1
                     } else if tLow == "с" {
-                        // Проверка конструкции «<число> с половиной»
                         var k = j + 1
                         while k < tokens.count && tokens[k].trimmingCharacters(in: .whitespaces).isEmpty { k += 1 }
                         if k < tokens.count && tokens[k].lowercased().hasPrefix("половин") {
@@ -406,14 +402,12 @@ final class PromptRouter {
         return String(format: "%.6g %@", value, unit)
     }
 
-    /// Извлекает все метрические величины (включая повторяющиеся $R_1, R_2$, составные `1 м 40 см` и внесистемные)
-    /// и формирует точный словарь с переводом в систему СИ.
     private func extractNormalizedMetricItems(from text: String) -> [NormalizedMetricItem] {
         let normalizedText = replaceSpokenNumbersWithDigits(in: text)
         let lower = normalizedText.lowercased()
         var items: [NormalizedMetricItem] = []
 
-        // 1. Составная длина вида «1 м 40 см» или «2 метра 15 сантиметров»
+        // 1. Составная длина вида «1 м 40 см»
         let compoundLenRegex = #"\b(\d+(?:[.,]\d+)?)\s*(?:метр(?:ов|а|ы)?|м)\s+(\d+(?:[.,]\d+)?)\s*(?:сантиметр(?:ов|а|ы)?|см)\b"#
         if let rx = try? NSRegularExpression(pattern: compoundLenRegex, options: .caseInsensitive) {
             let ns = lower as NSString
@@ -422,54 +416,42 @@ final class PromptRouter {
                 let cm = Double(ns.substring(with: m.range(at: 2)).replacingOccurrences(of: ",", with: ".")) ?? 0
                 let totalMeters = meters + cm / 100.0
                 let raw = ns.substring(with: m.range)
-                items.append(NormalizedMetricItem(key: "length", rawText: raw, siFormatted: formatSIClean(totalMeters, unit: "м")))
+                items.append(NormalizedMetricItem(key: "length", rawText: raw, siFormatted: formatSIClean(totalMeters, unit: "м"), location: m.range.location))
             }
         }
 
-        // 2. Единый упорядоченный список паттернов единиц измерения (от длинных приставок к базовым, без коллизий мм/м и мА/А)
+        // 2. Единый список паттернов единиц измерения
         let specs: [(key: String, pattern: String, factor: Double, siUnit: String)] = [
-            // Площадь сечения (до линейных мм!)
             ("cross_section", #"\b(\d+(?:[.,]\d+)?)\s*(?:кв\.?\s*мм|квадратн\w*\s+миллиметр\w*|мм2|мм²)\b"#, 1.0, "мм²"),
-            // Скорость
             ("speed", #"\b(\d+(?:[.,]\d+)?)\s*(?:км/ч|километр\w*\s+в\s+час)\b"#, 1.0 / 3.6, "м/с"),
             ("speed", #"\b(\d+(?:[.,]\d+)?)\s*(?:м/с|метр\w*\s+в\s+секунду)\b"#, 1.0, "м/с"),
-            // Объём
             ("volume", #"\b(\d+(?:[.,]\d+)?)\s*(?:кубометр\w*|м3|м³|куб\.?\s*м)\b"#, 1.0, "м³"),
             ("volume", #"\b(\d+(?:[.,]\d+)?)\s*(?:литр(?:ов|а|ы)?|л)\b"#, 1e-3, "м³"),
-            // Масса
             ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:центнер(?:ов|а|ы)?|ц)\b"#, 100.0, "кг"),
             ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:тонн(?:а|ы)?|т)\b"#, 1000.0, "кг"),
             ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:килограмм(?:ов|а|ы)?|кг)\b"#, 1.0, "кг"),
             ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:грамм(?:ов|а|ы)?|г)\b"#, 1e-3, "кг"),
-            // Электрический заряд
             ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:микрокулон\w*|мккл)\b"#, 1e-6, "Кл"),
             ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:нанокулон\w*|нкл)\b"#, 1e-9, "Кл"),
             ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:милликулон\w*|мкл)\b"#, 1e-3, "Кл"),
             ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:кулон\w*|кл)\b"#, 1.0, "Кл"),
-            // Сопротивление
             ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаом\w*|мом)\b"#, 1e6, "Ом"),
             ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:килоом\w*|ком)\b"#, 1e3, "Ом"),
             ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:ом(?:а|ов)?|ohm)\b"#, 1.0, "Ом"),
-            // Ток
             ("current", #"\b(\d+(?:[.,]\d+)?)\s*(?:миллиампер\w*|ма)\b"#, 1e-3, "А"),
             ("current", #"\b(\d+(?:[.,]\d+)?)\s*(?:ампер\w*|а|a)\b"#, 1.0, "А"),
-            // Напряжение
             ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:киловольт\w*|кв)\b"#, 1e3, "В"),
             ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:милливольт\w*|мв)\b"#, 1e-3, "В"),
             ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:вольт\w*|в|v)\b"#, 1.0, "В"),
-            // Мощность
             ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаватт\w*|мвт)\b"#, 1e6, "Вт"),
             ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:киловатт\w*|квт|kw)\b"#, 1e3, "Вт"),
             ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:ватт\w*|вт|w)\b"#, 1.0, "Вт"),
-            // Энергия / Теплота
             ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаджоул\w*|мдж)\b"#, 1e6, "Дж"),
             ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:килоджоул\w*|кдж)\b"#, 1e3, "Дж"),
             ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:джоул\w*|дж)\b"#, 1.0, "Дж"),
-            // Время
             ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:минут(?:а|ы)?|мин)\b"#, 60.0, "с"),
             ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:час(?:ов|а)?|ч)\b"#, 3600.0, "с"),
             ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:секунд(?:а|ы)?|с)\b"#, 1.0, "с"),
-            // Линейные размеры (только если не захвачены в составную длину)
             ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:километр(?:ов|а|ы)?|км)\b"#, 1e3, "м"),
             ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:сантиметр(?:ов|а|ы)?|см)\b"#, 1e-2, "м"),
             ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:миллиметр(?:ов|а|ы)?|мм)\b"#, 1e-3, "м"),
@@ -494,10 +476,22 @@ final class PromptRouter {
                 if let val = Double(numStr) {
                     let raw = nsLower.substring(with: fullRange).trimmingCharacters(in: .whitespacesAndNewlines)
                     let siVal = val * spec.factor
+                    let formattedSI = formatSIClean(siVal, unit: spec.siUnit)
+
+                    // Если одно и то же значение (например «19метров ... 19метров» при опечатке/диктовке)
+                    // встречается рядом в пределах 45 символов, не создаём ложный дубликат length_2.
+                    let isNearbyDuplicate = items.contains { existing in
+                        existing.key == spec.key
+                        && existing.siFormatted == formattedSI
+                        && abs(existing.location - fullRange.location) <= 45
+                    }
+                    if isNearbyDuplicate { continue }
+
                     items.append(NormalizedMetricItem(
                         key: spec.key,
                         rawText: raw,
-                        siFormatted: formatSIClean(siVal, unit: spec.siUnit)
+                        siFormatted: formattedSI,
+                        location: fullRange.location
                     ))
                 }
             }
@@ -515,7 +509,6 @@ final class PromptRouter {
             found["cable_spec"] = String(normalizedText[cableRange]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // Собираем все метрические величины без затирания вторых вхождений (например, q1 и q2, R1 и R2)
         let metricItems = extractNormalizedMetricItems(from: text)
         var keyCounts: [String: Int] = [:]
         for item in metricItems {
@@ -630,7 +623,7 @@ final class PromptRouter {
             }
         }
 
-        // 2. Бытовое общение и смол-ток
+        // 2. Бытовое общение, смол-ток и вопросы об ассистенте
         if isStrictCasualGreeting(lower) {
             let hadContext = (entityContext != nil)
             if consumePendingStates {
@@ -1113,7 +1106,16 @@ final class PromptRouter {
             "нет", "не надо", "не нужно", "пока", "до связи", "до свидания", "спокойной ночи", "удачи", "хорошего дня", "бывай",
             "отлично помоги мне", "помоги мне", "погнали", "начнем", "начнём"
         ]
-        return casualSet.contains(cleaned)
+        if casualSet.contains(cleaned) {
+            return true
+        }
+        // Вопросы о самочувствии, настроении и личности самого ассистента
+        let assistantChitChatMarkers = [
+            "у тебя есть настроение", "как твоё настроение", "как твое настроение",
+            "у тебя есть эмоциональные", "у тебя есть эмоции", "у тебя есть чувства",
+            "кем ты себя ощущаешь", "кто ты такой", "кто ты такая", "ты живой", "ты человек"
+        ]
+        return assistantChitChatMarkers.contains { cleaned.contains($0) }
     }
 
     private func scoreCategories(
@@ -1173,7 +1175,7 @@ final class PromptRouter {
             "не выбьет ли", "не сгорит ли", "не просядет ли", "сколько выйдет", "сколько нужно",
             "переведи в", "перекинь в", "маржа", "маржинальност", "юнит-экономик", "окупаемост",
             "roi", "ндс", "чистыми", "грязными", "сложный процент", "косинус фи", "пусковой ток",
-            "раздели", "умнож", "округл"
+            "раздели", "умнож", "округл", "преобразовател", "блок питания", "светодиод"
         ]
         for w in calcWords where lower.contains(w) {
             s[.calculationCheck, default: 0] += 0.22
