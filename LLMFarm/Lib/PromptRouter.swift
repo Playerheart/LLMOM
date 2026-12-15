@@ -521,10 +521,10 @@ final class PromptRouter {
         var i = 0
         while i < tokens.count {
             let low = tokens[i].lowercased()
-            let numericVal = Double(low.replacingOccurrences(of: ",", with: "."))
+            let numericVal: Double? = (low.count <= 18) ? Double(low.replacingOccurrences(of: ",", with: ".")) : nil
             let wordVal = Self.russianNumberWords[low]
 
-            if numericVal != nil || wordVal != nil {
+            if (numericVal != nil && numericVal!.isFinite) || wordVal != nil {
                 var total: Double = 0
                 var currentGroup: Double = numericVal ?? wordVal ?? 0
                 var j = i + 1
@@ -567,13 +567,15 @@ final class PromptRouter {
                 }
 
                 let finalVal = total + currentGroup
-                if consumedEnd > i || wordVal != nil {
+                if (consumedEnd > i || wordVal != nil), finalVal.isFinite, abs(finalVal) < 1e15 {
                     let formattedNum = (finalVal.rounded() == finalVal)
-                        ? String(Int(finalVal))
+                        ? String(Int64(finalVal))
                         : String(format: "%g", finalVal)
                     tokens[i] = formattedNum
-                    for clearIdx in (i + 1)...consumedEnd {
-                        tokens[clearIdx] = ""
+                    if consumedEnd > i {
+                        for clearIdx in (i + 1)...consumedEnd {
+                            tokens[clearIdx] = ""
+                        }
                     }
                     i = consumedEnd + 1
                     continue
