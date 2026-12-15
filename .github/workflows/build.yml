@@ -294,6 +294,8 @@ jobs:
         done
 
         PLIST="$APP_PATH/Info.plist"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${APP_VERSION}" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${APP_VERSION}" "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :CFBundleDevelopmentRegion en" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string en" "$PLIST"
         /usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$PLIST" 2>/dev/null || true
         /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$PLIST"
@@ -301,6 +303,10 @@ jobs:
         /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:1 string ru" "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
         /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
+
+        ACTUAL_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST" 2>/dev/null || echo "unknown")
+        ACTUAL_BUNDLE_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST" 2>/dev/null || echo "unknown")
+        echo "=== Итоговая версия в .app: CFBundleShortVersionString=${ACTUAL_SHORT_VER}, CFBundleVersion=${ACTUAL_BUNDLE_VER} ==="
 
     - name: Package into IPA
       run: |
