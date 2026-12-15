@@ -197,7 +197,7 @@ final class LocalizationBundle: Bundle, @unchecked Sendable {
         "prediction.clipMetal": "Metal для CLIP",
         "prediction.clipMetal.desc": "Аппаратное ускорение обработки изображений для мультимодальных моделей.",
         "prediction.flashAttn": "Flash Attention",
-        "prediction.flashAttn.desc": "Оптимизированный алгоритм внимания. Ускоряет длинные диалоги и экономит оперативную память.",
+        "prediction.flashAttn.desc": "Оптизированный алгоритм внимания. Ускоряет длинные диалоги и экономит оперативную память.",
         "prediction.mlock": "Блокировка в RAM (MLock)",
         "prediction.mlock.desc": "Запрещает выгрузку весов из памяти. На iOS автоматически отключено во избежание закрытия системой.",
         "prediction.mmap": "Потоковое чтение (MMap)",
@@ -648,6 +648,7 @@ final class InferenceDiagnosticsManager: ObservableObject {
     private var activeSystemPreview: String = ""
     private var activeUserPreview: String = ""
     private var generatedChunks: [String] = []
+    private var nGramStartIndex: Int = 0
     private var recentNGrams: [String: Int] = [:]
     private var loopTriggered: Bool = false
     private var detectedLoopPattern: String = ""
@@ -682,6 +683,19 @@ final class InferenceDiagnosticsManager: ObservableObject {
         activeSystemPreview = String((systemPrompt ?? "").prefix(300))
         activeUserPreview = String(promptText.prefix(500))
         generatedChunks.removeAll(keepingCapacity: true)
+        nGramStartIndex = 0
+        recentNGrams.removeAll(keepingCapacity: true)
+        loopTriggered = false
+        detectedLoopPattern = ""
+    }
+
+    /// Сбрасывает словарь 12-грамм при выходе из `<think>`, чтобы формулы и числа из рассуждений
+    /// не вызывали ложное срабатывание LoopGuard в чистовом ответе.
+    func resetLoopDetectorAfterThinking() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        nGramStartIndex = generatedChunks.count
         recentNGrams.removeAll(keepingCapacity: true)
         loopTriggered = false
         detectedLoopPattern = ""
@@ -692,7 +706,8 @@ final class InferenceDiagnosticsManager: ObservableObject {
         defer { lock.unlock() }
 
         generatedChunks.append(token)
-        if generatedChunks.count >= 24 {
+        let activeSpan = generatedChunks.count - nGramStartIndex
+        if activeSpan >= 24 {
             let tailWindow = generatedChunks.suffix(12).joined()
             if tailWindow.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12 {
                 let count = (recentNGrams[tailWindow] ?? 0) + 1
@@ -721,7 +736,12 @@ final class InferenceDiagnosticsManager: ObservableObject {
         let fullOutput = generatedChunks.joined()
         let firstPreview = String(fullOutput.prefix(160))
         let lastPreview = String(fullOutput.suffix(160))
-        let finalReason = loopTriggered ? "LoopGuard: \(reason)" : reason
+        let finalReason: String
+        if loopTriggered {
+            finalReason = reason.hasPrefix("LoopGuard:") ? reason : "LoopGuard: \(reason)"
+        } else {
+            finalReason = reason
+        }
 
         let record = InferenceDiagnosticRecord(
             id: UUID(),
