@@ -44,10 +44,39 @@ final class AIChatModel: ObservableObject {
 
     private var state_dump_path: String = ""
     private var title_backup = ""
-    private var messages_lock = NSLock()
+    private let messages_lock = NSLock()
+    private let state_lock = NSLock()
+
     private var activeGenerationID: UUID? = nil
-    private var abortRequestedForCurrentGeneration: Bool = false
-    private var loopGuardTriggeredForCurrentGeneration: Bool = false
+
+    private var _abortRequestedForCurrentGeneration: Bool = false
+    private var abortRequestedForCurrentGeneration: Bool {
+        get {
+            state_lock.lock()
+            defer { state_lock.unlock() }
+            return _abortRequestedForCurrentGeneration
+        }
+        set {
+            state_lock.lock()
+            _abortRequestedForCurrentGeneration = newValue
+            state_lock.unlock()
+        }
+    }
+
+    private var _loopGuardTriggeredForCurrentGeneration: Bool = false
+    private var loopGuardTriggeredForCurrentGeneration: Bool {
+        get {
+            state_lock.lock()
+            defer { state_lock.unlock() }
+            return _loopGuardTriggeredForCurrentGeneration
+        }
+        set {
+            state_lock.lock()
+            _loopGuardTriggeredForCurrentGeneration = newValue
+            state_lock.unlock()
+        }
+    }
+
     private var lastTerminationWasLoopOrAbort: Bool = false
 
     // Интеллектуальный маршрутизатор категорий и состояний
