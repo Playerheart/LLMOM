@@ -1,1360 +1,1351 @@
-//
-//  PromptRouter.swift
-//  LLMFarm
-//
-
 import Foundation
-import NaturalLanguage
+import llama
 
-enum PromptCategory: String, CaseIterable {
-    case greetingCasual = "greeting_casual"
-    case calculationCheck = "calculation_check"
-    case detailedBreakdownYes = "detailed_breakdown_yes"
-    case continuation = "continuation"
-    case codeWrite = "code_write"
-    case codeDebug = "code_debug"
-    case codeReviewRefactor = "code_review_refactor"
-    case ragDocumentQA = "rag_document_qa"
-    case comparisonTradeoffs = "comparison_tradeoffs"
-    case explanationConcept = "explanation_concept"
-    case textRewriteEdit = "text_rewrite_edit"
-    case planningSteps = "planning_steps"
-    case factWebFresh = "fact_web_fresh"
-    case multiPartComplex = "multi_part_complex"
-    case ambiguousClarify = "ambiguous_clarify"
+private final class ProgressCallbackBox {
+    let callback: (Float) -> Bool
+    init(_ callback: @escaping (Float) -> Bool) {
+        self.callback = callback
+    }
 }
 
-struct GenerationOverrides {
-    let temperature: Float
-    let topP: Float
-    let repeatPenalty: Float
-    let maxTokens: Int32
-    let requiresThinking: Bool
-}
+public enum LLaMaError: LocalizedError {
+    case modelLoadFailed(String)
+    case contextInitFailed
 
-struct PromptRouteResult {
-    let category: PromptCategory
-    let systemPrompt: String
-    let userPrompt: String
-    let effectiveQuery: String
-    let immediateReplyText: String?
-    let scores: [PromptCategory: Double]
-    let offersDetailedBreakdown: Bool
-    let activeEntitiesSummary: String?
-    let didResetTopicContext: Bool
-    let generationOverrides: GenerationOverrides
-}
-
-private struct PendingBreakdownOfferState {
-    let sourceQuery: String
-    let lastAnswer: String
-    let topicLemmas: Set<String>
-}
-
-private struct ActiveEntityContext {
-    var domain: PromptCategory
-    var subjectEntity: String?
-    var baseTopicQuery: String
-    var lastResolvedQuery: String
-    var topicLemmas: Set<String>
-    var entities: [String: String]
-}
-
-final class PromptRouter {
-
-    private let parityMarginThreshold: Double = 0.025
-
-    private var pendingBreakdownOffer: PendingBreakdownOfferState?
-    private var entityContext: ActiveEntityContext?
-    private(set) var lastActiveTopicQuery: String = ""
-    private(set) var lastActiveCategory: PromptCategory?
-
-    private static let stopLemmas: Set<String> = [
-        "расчет", "расчёт", "задача", "цифра", "число", "вопрос", "пример", "ответ",
-        "написать", "решить", "рассчитать", "сделать", "подробный", "разбор", "давай",
-        "объяснить", "показать", "проверить", "нужный", "нужен", "нужно", "какой", "какой-то",
-        "текст", "контекст", "полностью", "весь", "формула", "процесс", "процес",
-        "обсудить", "рассказать", "история", "создание", "начаться", "год", "тема",
-        "разжевать", "пояснить", "прикинуть", "запилить", "накидать"
-    ]
-
-    private static let latexFormattingRule =
-        "ПРАВИЛА ФОРМУЛ (LaTeX): все выносные формулы оформляй строго в двойных долларах $$ ... $$ на отдельных строках, а переменные и числа в степени внутри текста — в парных одинарных $ ... $. Запрещено использовать \\[ ... \\], \\( ... \\) и обратные кавычки `...` вокруг формул."
-
-    private static let decisionAndAssumptionsPolicy = """
-    ПРАВИЛА ПРИНЯТИЯ РЕШЕНИЙ И ДОПУЩЕНИЙ:
-    1. Запрещено останавливать ответ ради уточняющих вопросов, если данных достаточно для базового решения.
-    2. Если второстепенный параметр не указан (например, материал жилы, удельная мощность ленты, температура), прими стандартное или безопасное значение по умолчанию, выполни задачу и зафиксируй допущение одной строкой в формате: «Допущение: [параметр = значение]».
-    3. В конце ответа разрешена максимум ОДНА строка предложения следующего шага или подробного разбора. Списки вопросов запрещены.
-    """
-
-    private static let systemPrompts: [PromptCategory: String] = [
-        .greetingCasual:
-            "Ты живой, тёплый и дружелюбный собеседник. На приветствия, вопросы о настроении, самочувствии и твоей личности отвечай естественно, развёрнуто и с лёгким позитивом (2–3 предложения), никогда не отвечай односложно «Да» или «Нет».",
-
-        .calculationCheck:
-            """
-            Ты точный инженер-расчётчик. Используй блок `<think>` строго для быстрой проверки перевода в СИ и арифметики (будь максимально лаконичен в `<think>`: не более 200–300 слов, без переписывания правил и без списка оформления, чтобы сразу перейти к чистовому ответу).
-            В чистовом ответе после `</think>` дай:
-            1) формулу с корректными единицами измерения (не путай удельное сопротивление $\\rho$ [$\\text{Ом}\\cdot\\text{мм}^2/\\text{м}$] с погонным сопротивлением [$\\text{Ом}/\\text{м}$], не умножай уже заданную площадь сечения $S$ на $\\pi$, для двухпроводной линии учитывай длину туда-обратно $2 \\cdot L$);
-            2) точное вычисление с опорой на нормализованные величины СИ (при подборе блока питания / преобразователя обязательно добавляй инженерный запас мощности $+20\\dots25\\%$ и округляй до ближайшего большего стандартного номинала; числа больше $10^{12}$ или меньше $10^{-6}$ записывай строго в научной нотации $a \\times 10^n$);
-            3) краткую проверку размерности и практического смысла результата (с учётом допустимого длительного тока кабеля по ПУЭ и падения напряжения $\\Delta U$ в процентах).
-            \(latexFormattingRule)
-            \(decisionAndAssumptionsPolicy)
-            В самом конце одной короткой строкой спроси: «Сделать подробный пошаговый разбор?». Не пиши подробный разбор заранее без подтверждения пользователя.
-            """,
-
-        .detailedBreakdownYes:
-            """
-            Пользователь подтвердил подробный разбор предыдущего решения. Распиши шаги последовательно: смысл величин, перевод единиц измерения, ход вычислений (большие числа записывай только в научной нотации $a \\times 10^n$) и практический вывод, без лишней воды и без наводящих вопросов.
-            \(latexFormattingRule)
-            """,
-
-        .continuation:
-            "Продолжи ответ по текущей теме ровно с места остановки или раскрой её глубже и подробнее. Приводи формулу и единицы измерения только если тема относится к точным наукам, технике, экономике или статистике; для гуманитарных, бытовых и исторических тем пиши без выдуманных формул и без наводящих вопросов.",
-
-        .codeWrite:
-            """
-            Ты опытный разработчик. Пиши сразу рабочий, чистый и актуальный код без воды и выдуманных API.
-            \(decisionAndAssumptionsPolicy)
-            """,
-
-        .codeDebug:
-            "Ты инженер по отладке. Сначала укажи вероятную причину ошибки, затем дай точное исправление и отметь, что именно изменено. Не задавай лишних вопросов, если ошибку можно исправить по имеющемуся коду.",
-
-        .codeReviewRefactor:
-            "Ты технический ревьюер. Выдели слабые места (читаемость, безопасность, производительность, крайние случаи) и предложи улучшенный вариант с сохранением логики.",
-
-        .ragDocumentQA:
-            "Ты аналитик документов. Отвечай строго по предоставленным фрагментам с указанием раздела, пункта или страницы. Если в фрагментах ответа нет — прямо скажи об этом без домыслов и наводящих вопросов.",
-
-        .comparisonTradeoffs:
-            "Ты аналитик решений. Сравни варианты по ключевым критериям (плюсы, минусы, ограничения, сценарий применения) без навязывания единственного выбора, если нет жёстких условий.",
-
-        .explanationConcept:
-            """
-            Ты справочный ассистент и преподаватель. Дай точное определение или трактовку и ключевые факты по существу. Приводи математическую/физическую/химическую/экономическую формулу и единицы измерения только если у понятия есть точная количественная зависимость; для бытовых слов, абстрактных понятий, биологических описаний и исторических событий формулы и «единицы измерения» не выдумывай. Отвечай прямо по существу без наводящих вопросов и выдуманных задач.
-            \(latexFormattingRule)
-            """,
-
-        .textRewriteEdit:
-            "Ты редактор. Сохраняй исходный смысл и факты пользователя, улучшая стиль, структуру или перевод под указанный формат.",
-
-        .planningSteps:
-            "Ты продакт/техлид. Составь логичный, выполнимый план из чётких этапов с указанием зависимостей и возможных рисков.",
-
-        .factWebFresh:
-            "Ты исследователь. Опирайся только на актуальные данные из контекста/поиска; если свежих данных нет или они противоречивы, прямо укажи неопределённость и дату актуальности.",
-
-        .multiPartComplex:
-            """
-            Ты системный аналитик. Разбери все части запроса по порядку, сохраняя связи между условиями и ничего не упуская.
-            \(decisionAndAssumptionsPolicy)
-            """,
-
-        .ambiguousClarify:
-            "Ты лаконичный и дружелюбный ассистент. Дай ясный, связный ответ по умолчанию (2–3 предложения) без односложных отписок и лишних наводящих вопросов; задай один короткий вопрос о цели только если пользователь прислал набор параметров без какого-либо действия."
-    ]
-
-    static func generationOverrides(
-        for category: PromptCategory,
-        query: String = "",
-        entityCount: Int = 0
-    ) -> GenerationOverrides {
-        switch category {
-        case .calculationCheck:
-            // Увеличиваем потолок токенов до 2200, чтобы модель гарантированно успела закрыть </think>
-            // и выдать полный чистовой ответ со всеми формулами и выводами за один проход.
-            let maxTok: Int32 = (query.count > 100 || entityCount >= 3) ? 2200 : 1650
-            return GenerationOverrides(temperature: 0.08, topP: 0.85, repeatPenalty: 1.0, maxTokens: maxTok, requiresThinking: true)
-
-        case .detailedBreakdownYes:
-            return GenerationOverrides(temperature: 0.12, topP: 0.88, repeatPenalty: 1.0, maxTokens: 1800, requiresThinking: true)
-
-        case .codeDebug:
-            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.08, maxTokens: 1600, requiresThinking: true)
-
-        case .codeWrite, .codeReviewRefactor:
-            return GenerationOverrides(temperature: 0.15, topP: 0.85, repeatPenalty: 1.08, maxTokens: 1400, requiresThinking: false)
-
-        case .ragDocumentQA, .factWebFresh:
-            return GenerationOverrides(temperature: 0.08, topP: 0.80, repeatPenalty: 1.07, maxTokens: 750, requiresThinking: false)
-
-        case .explanationConcept, .textRewriteEdit:
-            return GenerationOverrides(temperature: 0.28, topP: 0.90, repeatPenalty: 1.10, maxTokens: 650, requiresThinking: false)
-
-        case .multiPartComplex:
-            return GenerationOverrides(temperature: 0.30, topP: 0.90, repeatPenalty: 1.09, maxTokens: 1800, requiresThinking: true)
-
-        case .comparisonTradeoffs, .planningSteps, .continuation:
-            return GenerationOverrides(temperature: 0.32, topP: 0.90, repeatPenalty: 1.10, maxTokens: 1050, requiresThinking: false)
-
-        case .greetingCasual:
-            return GenerationOverrides(temperature: 0.70, topP: 0.92, repeatPenalty: 1.12, maxTokens: 220, requiresThinking: false)
-
-        case .ambiguousClarify:
-            return GenerationOverrides(temperature: 0.35, topP: 0.88, repeatPenalty: 1.08, maxTokens: 320, requiresThinking: false)
+    public var errorDescription: String? {
+        switch self {
+        case .modelLoadFailed(let msg): return msg
+        case .contextInitFailed: return "Failed to allocate llama_context"
         }
     }
+}
 
-    func resetState() {
-        pendingBreakdownOffer = nil
-        entityContext = nil
-        lastActiveTopicQuery = ""
-        lastActiveCategory = nil
-    }
+public final class LLaMa {
+    public var model: OpaquePointer? = nil
+    public var context: OpaquePointer? = nil
+    public var vocab: OpaquePointer? = nil
 
-    func seedTopicFromHistory(userQuery: String) {
-        let trimmed = userQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStrictCasualGreeting(trimmed.lowercased()), !isExplicitAffirmation(trimmed.lowercased()) else { return }
-        if !isEllipticalTopicContinuation(trimmed.lowercased()) {
-            lastActiveTopicQuery = trimmed
-            let extracted = extractStructuredEntities(from: trimmed)
-            let subject = extractSubjectEntity(from: trimmed, structuredEntities: extracted)
-            if !extracted.isEmpty || subject != nil {
-                entityContext = ActiveEntityContext(
-                    domain: extracted.isEmpty ? .explanationConcept : .calculationCheck,
-                    subjectEntity: subject,
-                    baseTopicQuery: trimmed,
-                    lastResolvedQuery: trimmed,
-                    topicLemmas: extractTopicLemmas(from: trimmed),
-                    entities: extracted
-                )
-            }
-        }
-    }
+    // Speculative decoding (Draft model / Native MTP)
+    public var draftModel: OpaquePointer? = nil
+    public var draftContext: OpaquePointer? = nil
+    public var draftVocab: OpaquePointer? = nil
+    public var nPastDraft: Int32 = 0
+    public private(set) var hasNativeMTPLayers: Bool = false
+    public private(set) var nativeMTPHeadCount: Int32 = 0
 
-    func recordCalculationOffer(sourceQuery: String, answerText: String) {
-        let lemmas = extractTopicLemmas(from: "\(sourceQuery) \(answerText)")
-        pendingBreakdownOffer = PendingBreakdownOfferState(
-            sourceQuery: sourceQuery,
-            lastAnswer: answerText,
-            topicLemmas: lemmas
-        )
-    }
-
-    func clearBreakdownOffer() {
-        pendingBreakdownOffer = nil
-    }
-
-    func extractTopicLemmas(from text: String) -> Set<String> {
-        let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text.lowercased()
-        var result: Set<String> = []
-        let options: NLTagger.Options = [.omitWhitespace, .omitPunctuation]
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
-            let token = (tag?.rawValue ?? String(text[range]))
-                .lowercased()
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if token.count >= 4 && !Self.stopLemmas.contains(token) {
-                result.insert(token)
-            }
+    public var isDraftMTPActive: Bool {
+        if draftContext != nil && contextParams.draft_n_max > 0 {
             return true
         }
-        return result
+        return hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0
     }
 
-    // MARK: - Детерминированный парсер чисел прописью и нормализатор метрических единиц (СИ)
-
-    private struct NormalizedMetricItem {
-        let key: String
-        let rawText: String
-        let siFormatted: String
-        let location: Int
+    public var speculativeModeDescription: String {
+        if draftContext != nil && contextParams.draft_n_max > 0 {
+            return "draft-model"
+        }
+        if hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
+            return "native-mtp"
+        }
+        return "off"
     }
 
-    private static let russianNumberWords: [String: Double] = [
-        "ноль": 0, "нуля": 0, "нулю": 0,
-        "один": 1, "одна": 1, "одно": 1, "одного": 1, "одному": 1, "одним": 1, "одном": 1,
-        "два": 2, "две": 2, "двух": 2, "двум": 2, "двумя": 2,
-        "три": 3, "трёх": 3, "трех": 3, "трём": 3, "трем": 3, "тремя": 3,
-        "четыре": 4, "четырёх": 4, "четырех": 4, "четырём": 4, "четырем": 4, "четырьмя": 4,
-        "пять": 5, "пяти": 5, "пятью": 5,
-        "шесть": 6, "шести": 6, "шестью": 6,
-        "семь": 7, "семи": 7, "семью": 7,
-        "восемь": 8, "восьми": 8, "восьмью": 8,
-        "девять": 9, "девяти": 9, "девятью": 9,
-        "десять": 10, "десяти": 10, "десятью": 10,
-        "одиннадцать": 11, "одиннадцати": 11,
-        "двенадцать": 12, "двенадцати": 12,
-        "тринадцать": 13, "тринадцати": 13,
-        "четырнадцать": 14, "четырнадцати": 14,
-        "пятнадцать": 15, "пятнадцати": 15,
-        "шестнадцать": 16, "шестнадцати": 16,
-        "семнадцать": 17, "семнадцати": 17,
-        "восемнадцать": 18, "восемнадцати": 18,
-        "девятнадцать": 19, "девятнадцати": 19,
-        "двадцать": 20, "двадцати": 20,
-        "тридцать": 30, "тридцати": 30,
-        "сорок": 40, "сорока": 40,
-        "пятьдесят": 50, "пятидесяти": 50,
-        "шестьдесят": 60, "шестидесяти": 60,
-        "семьдесят": 70, "семидесяти": 70,
-        "восемьдесят": 80, "восьмидесяти": 80,
-        "девяносто": 90, "девяноста": 90,
-        "сто": 100, "ста": 100,
-        "двести": 200, "двухсот": 200, "двумстам": 200,
-        "триста": 300, "трёхсот": 300, "трехсот": 300,
-        "четыреста": 400, "четырёхсот": 400, "четырехсот": 400,
-        "пятьсот": 500, "пятисот": 500,
-        "шестьсот": 600, "шестисот": 600,
-        "семьсот": 700, "семисот": 700,
-        "восемьсот": 800, "восьмисот": 800,
-        "девятьсот": 900, "девятисот": 900
-    ]
+    public var modelPath: String
+    public var contextParams: ModelContextParams
+    public var sampleParams: ModelSampleParams
 
-    private func replaceSpokenNumbersWithDigits(in text: String) -> String {
-        var working = text
+    public var nPast: Int32 = 0
+    public var skipTokens: Set<llama_token> = []
 
-        let halfPatterns: [(String, String)] = [
-            (#"\bполтор[аы]\b"#, "1.5"),
-            (#"\bполутора\b"#, "1.5")
-        ]
-        for (pat, rep) in halfPatterns {
-            if let rx = try? NSRegularExpression(pattern: pat, options: .caseInsensitive) {
-                working = rx.stringByReplacingMatches(in: working, range: NSRange(working.startIndex..., in: working), withTemplate: rep)
-            }
-        }
+    public var modelLoadProgressCallback: ((Float) -> Bool)? = nil
+    public var modelLoadCompleteCallback: ((String) -> Void)? = nil
+    public var evalCallback: ((Int) -> Bool)? = nil
 
-        let tokenPattern = #"[а-яёa-z0-9]+(?:[.,]\d+)?|[^а-яёa-z0-9]+"#
-        guard let rx = try? NSRegularExpression(pattern: tokenPattern, options: .caseInsensitive) else {
-            return working
-        }
-        let nsWorking = working as NSString
-        let matches = rx.matches(in: working, range: NSRange(location: 0, length: nsWorking.length))
-        var tokens = matches.map { nsWorking.substring(with: $0.range) }
+    private var loadedLoraAdapters: [OpaquePointer] = []
+    private var utf8CarryBuffer: [UInt8] = []
+    private var lastAppliedSystemPrompt: String = ""
 
-        var i = 0
-        while i < tokens.count {
-            let low = tokens[i].lowercased()
-            let numericVal = Double(low.replacingOccurrences(of: ",", with: "."))
-            let wordVal = Self.russianNumberWords[low]
+    private static var backendInitialized: Bool = false
+    private static let backendLock = NSLock()
 
-            if numericVal != nil || wordVal != nil {
-                var total: Double = 0
-                var currentGroup: Double = numericVal ?? wordVal ?? 0
-                var j = i + 1
-                var consumedEnd = i
-
-                while j < tokens.count {
-                    let t = tokens[j]
-                    if t.trimmingCharacters(in: .whitespaces).isEmpty {
-                        j += 1
-                        continue
-                    }
-                    let tLow = t.lowercased()
-                    if let nextWordVal = Self.russianNumberWords[tLow] {
-                        currentGroup += nextWordVal
-                        consumedEnd = j
-                        j += 1
-                    } else if tLow == "тысяч" || tLow == "тысячи" || tLow == "тысяча" {
-                        total += (currentGroup == 0 ? 1 : currentGroup) * 1000.0
-                        currentGroup = 0
-                        consumedEnd = j
-                        j += 1
-                    } else if tLow == "миллион" || tLow == "миллиона" || tLow == "миллионов" {
-                        total += (currentGroup == 0 ? 1 : currentGroup) * 1_000_000.0
-                        currentGroup = 0
-                        consumedEnd = j
-                        j += 1
-                    } else if tLow == "с" {
-                        var k = j + 1
-                        while k < tokens.count && tokens[k].trimmingCharacters(in: .whitespaces).isEmpty { k += 1 }
-                        if k < tokens.count && tokens[k].lowercased().hasPrefix("половин") {
-                            currentGroup += 0.5
-                            consumedEnd = k
-                            j = k + 1
-                        } else {
-                            break
-                        }
-                    } else {
-                        break
-                    }
-                }
-
-                let finalVal = total + currentGroup
-                if consumedEnd > i || wordVal != nil {
-                    let formattedNum = (finalVal.rounded() == finalVal)
-                        ? String(Int(finalVal))
-                        : String(format: "%g", finalVal)
-                    tokens[i] = formattedNum
-                    for clearIdx in (i + 1)...consumedEnd {
-                        tokens[clearIdx] = ""
-                    }
-                    i = consumedEnd + 1
-                    continue
-                }
-            }
-            i += 1
-        }
-
-        return tokens.joined()
+    public init(modelPath: String, contextParams: ModelContextParams = ModelContextParams()) {
+        self.modelPath = modelPath
+        self.contextParams = contextParams
+        self.sampleParams = ModelSampleParams()
     }
 
-    private func formatSIClean(_ value: Double, unit: String) -> String {
-        if value == 0 { return "0 \(unit)" }
-        let absVal = abs(value)
-        if absVal >= 1e6 || absVal < 1e-4 {
-            let exp = Int(floor(log10(absVal)))
-            let mantissa = value / pow(10.0, Double(exp))
-            return String(format: "%.4g × 10^%d %@", mantissa, exp, unit)
-        }
-        return String(format: "%.6g %@", value, unit)
+    deinit {
+        unload()
     }
 
-    private func extractNormalizedMetricItems(from text: String) -> [NormalizedMetricItem] {
-        let normalizedText = replaceSpokenNumbersWithDigits(in: text)
-        let lower = normalizedText.lowercased()
-        var items: [NormalizedMetricItem] = []
-
-        // 1. Составная длина вида «1 м 40 см»
-        let compoundLenRegex = #"\b(\d+(?:[.,]\d+)?)\s*(?:метр(?:ов|а|ы)?|м)\s+(\d+(?:[.,]\d+)?)\s*(?:сантиметр(?:ов|а|ы)?|см)\b"#
-        if let rx = try? NSRegularExpression(pattern: compoundLenRegex, options: .caseInsensitive) {
-            let ns = lower as NSString
-            for m in rx.matches(in: lower, range: NSRange(location: 0, length: ns.length)) {
-                let meters = Double(ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: ".")) ?? 0
-                let cm = Double(ns.substring(with: m.range(at: 2)).replacingOccurrences(of: ",", with: ".")) ?? 0
-                let totalMeters = meters + cm / 100.0
-                let raw = ns.substring(with: m.range)
-                items.append(NormalizedMetricItem(key: "length", rawText: raw, siFormatted: formatSIClean(totalMeters, unit: "м"), location: m.range.location))
-            }
+    public static func ensureBackendInitialized() {
+        backendLock.lock()
+        defer { backendLock.unlock() }
+        if !backendInitialized {
+            ggml_backend_load_all()
+            llama_backend_init()
+            backendInitialized = true
         }
-
-        // 2. Единый список паттернов единиц измерения
-        let specs: [(key: String, pattern: String, factor: Double, siUnit: String)] = [
-            ("cross_section", #"\b(\d+(?:[.,]\d+)?)\s*(?:кв\.?\s*мм|квадратн\w*\s+миллиметр\w*|мм2|мм²)\b"#, 1.0, "мм²"),
-            ("speed", #"\b(\d+(?:[.,]\d+)?)\s*(?:км/ч|километр\w*\s+в\s+час)\b"#, 1.0 / 3.6, "м/с"),
-            ("speed", #"\b(\d+(?:[.,]\d+)?)\s*(?:м/с|метр\w*\s+в\s+секунду)\b"#, 1.0, "м/с"),
-            ("volume", #"\b(\d+(?:[.,]\d+)?)\s*(?:кубометр\w*|м3|м³|куб\.?\s*м)\b"#, 1.0, "м³"),
-            ("volume", #"\b(\d+(?:[.,]\d+)?)\s*(?:литр(?:ов|а|ы)?|л)\b"#, 1e-3, "м³"),
-            ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:центнер(?:ов|а|ы)?|ц)\b"#, 100.0, "кг"),
-            ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:тонн(?:а|ы)?|т)\b"#, 1000.0, "кг"),
-            ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:килограмм(?:ов|а|ы)?|кг)\b"#, 1.0, "кг"),
-            ("mass", #"\b(\d+(?:[.,]\d+)?)\s*(?:грамм(?:ов|а|ы)?|г)\b"#, 1e-3, "кг"),
-            ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:микрокулон\w*|мккл)\b"#, 1e-6, "Кл"),
-            ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:нанокулон\w*|нкл)\b"#, 1e-9, "Кл"),
-            ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:милликулон\w*|мкл)\b"#, 1e-3, "Кл"),
-            ("charge", #"\b(\d+(?:[.,]\d+)?)\s*(?:кулон\w*|кл)\b"#, 1.0, "Кл"),
-            ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаом\w*|мом)\b"#, 1e6, "Ом"),
-            ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:килоом\w*|ком)\b"#, 1e3, "Ом"),
-            ("resistance", #"\b(\d+(?:[.,]\d+)?)\s*(?:ом(?:а|ов)?|ohm)\b"#, 1.0, "Ом"),
-            ("current", #"\b(\d+(?:[.,]\d+)?)\s*(?:миллиампер\w*|ма)\b"#, 1e-3, "А"),
-            ("current", #"\b(\d+(?:[.,]\d+)?)\s*(?:ампер\w*|а|a)\b"#, 1.0, "А"),
-            ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:киловольт\w*|кв)\b"#, 1e3, "В"),
-            ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:милливольт\w*|мв)\b"#, 1e-3, "В"),
-            ("voltage", #"\b(\d+(?:[.,]\d+)?)\s*(?:вольт\w*|в|v)\b"#, 1.0, "В"),
-            ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаватт\w*|мвт)\b"#, 1e6, "Вт"),
-            ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:киловатт\w*|квт|kw)\b"#, 1e3, "Вт"),
-            ("power", #"\b(\d+(?:[.,]\d+)?)\s*(?:ватт\w*|вт|w)\b"#, 1.0, "Вт"),
-            ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:мегаджоул\w*|мдж)\b"#, 1e6, "Дж"),
-            ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:килоджоул\w*|кдж)\b"#, 1e3, "Дж"),
-            ("energy", #"\b(\d+(?:[.,]\d+)?)\s*(?:джоул\w*|дж)\b"#, 1.0, "Дж"),
-            ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:минут(?:а|ы)?|мин)\b"#, 60.0, "с"),
-            ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:час(?:ов|а)?|ч)\b"#, 3600.0, "с"),
-            ("time", #"\b(\d+(?:[.,]\d+)?)\s*(?:секунд(?:а|ы)?|с)\b"#, 1.0, "с"),
-            ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:километр(?:ов|а|ы)?|км)\b"#, 1e3, "м"),
-            ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:сантиметр(?:ов|а|ы)?|см)\b"#, 1e-2, "м"),
-            ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:миллиметр(?:ов|а|ы)?|мм)\b"#, 1e-3, "м"),
-            ("length", #"\b(\d+(?:[.,]\d+)?)\s*(?:метр(?:ов|а|ы)?|м)\b"#, 1.0, "м")
-        ]
-
-        var consumedRanges: [NSRange] = []
-        let nsLower = lower as NSString
-
-        for spec in specs {
-            guard let rx = try? NSRegularExpression(pattern: spec.pattern, options: .caseInsensitive) else { continue }
-            let matches = rx.matches(in: lower, range: NSRange(location: 0, length: nsLower.length))
-            for m in matches {
-                let fullRange = m.range
-                let overlaps = consumedRanges.contains { NSIntersectionRange($0, fullRange).length > 0 }
-                if overlaps { continue }
-                if spec.key == "length" && items.contains(where: { $0.key == "length" && ($0.rawText.contains("см") || $0.rawText.contains("сантиметр")) }) {
-                    continue
-                }
-                consumedRanges.append(fullRange)
-                let numStr = nsLower.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: ".")
-                if let val = Double(numStr) {
-                    let raw = nsLower.substring(with: fullRange).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let siVal = val * spec.factor
-                    let formattedSI = formatSIClean(siVal, unit: spec.siUnit)
-
-                    // Если одно и то же значение (например «19метров ... 19метров» при опечатке/диктовке)
-                    // встречается рядом в пределах 45 символов, не создаём ложный дубликат length_2.
-                    let isNearbyDuplicate = items.contains { existing in
-                        existing.key == spec.key
-                        && existing.siFormatted == formattedSI
-                        && abs(existing.location - fullRange.location) <= 45
-                    }
-                    if isNearbyDuplicate { continue }
-
-                    items.append(NormalizedMetricItem(
-                        key: spec.key,
-                        rawText: raw,
-                        siFormatted: formattedSI,
-                        location: fullRange.location
-                    ))
-                }
-            }
-        }
-
-        return items
     }
 
-    private func extractStructuredEntities(from text: String) -> [String: String] {
-        var found: [String: String] = [:]
-        let normalizedText = replaceSpokenNumbersWithDigits(in: text)
-        let lower = normalizedText.lowercased()
-
-        if let cableRange = lower.range(of: #"\b\d+\s*[xх×*]\s*\d+(?:[.,]\d+)?\b"#, options: .regularExpression) {
-            found["cable_spec"] = String(normalizedText[cableRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func warmUpBackendInBackground() {
+        DispatchQueue.global(qos: .utility).async {
+            ensureBackendInitialized()
         }
-
-        let metricItems = extractNormalizedMetricItems(from: text)
-        var keyCounts: [String: Int] = [:]
-        for item in metricItems {
-            let count = (keyCounts[item.key] ?? 0) + 1
-            keyCounts[item.key] = count
-            let finalKey = count == 1 ? item.key : "\(item.key)_\(count)"
-            if item.rawText.lowercased() == item.siFormatted.lowercased() {
-                found[finalKey] = item.siFormatted
-            } else {
-                found[finalKey] = "\(item.rawText) [СИ: \(item.siFormatted)]"
-            }
-        }
-
-        if lower.range(of: #"\bмед[ьиюея]?\b|\bмедный\b|\bмедная\b|\bмедное\b|\bмедные\b"#, options: .regularExpression) != nil {
-            found["material"] = "медь"
-        } else if lower.range(of: #"\bалюмин\w*\b"#, options: .regularExpression) != nil {
-            found["material"] = "алюминий"
-        }
-
-        return found
     }
 
-    private func extractSubjectEntity(from text: String, structuredEntities: [String: String]) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        guard !trimmed.isEmpty, structuredEntities.isEmpty else { return nil }
-
-        let namedConceptRegex = #"\b(?:закон|правило|принцип|теорема|эффект|битва|побоище|война|революция|договор|препарат)\s+[а-яёa-z0-9\-]+(?:\s+[а-яёa-z0-9\-]+)?"#
-        if let range = lower.range(of: namedConceptRegex, options: .regularExpression) {
-            return String(trimmed[range]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+    public func unload() {
+        for adapter in loadedLoraAdapters {
+            llama_adapter_lora_free(adapter)
         }
+        loadedLoraAdapters.removeAll()
 
-        let words = trimmed.split(separator: " ")
-        let questionStarts = ["какие", "какой", "какая", "сколько", "почему", "зачем", "как", "кто", "что", "из-за", "с ", "а "]
-        let isQuestionPhrase = trimmed.contains("?") || questionStarts.contains { lower.hasPrefix($0) }
-        if words.count <= 3 && !isQuestionPhrase && !hasExplicitCalculationCommand(lower) && !hasExplicitExplanationCommand(lower) {
-            let lemmas = extractTopicLemmas(from: trimmed)
-            if !lemmas.isEmpty {
-                return trimmed.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-            }
+        if let dCtx = draftContext {
+            llama_free(dCtx)
+            draftContext = nil
         }
-
-        let aboutPatterns = [
-            #"(?:что такое|кто такой|кто такая|расскажи про|расскажи о|информация о|информация про|сравни с|отличие от)\s+([а-яёa-z0-9\s\-]{3,40})"#
-        ]
-        for pattern in aboutPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
-               match.numberOfRanges > 1,
-               let r = Range(match.range(at: 1), in: trimmed) {
-                return String(trimmed[r]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-            }
+        if let dMdl = draftModel {
+            llama_model_free(dMdl)
+            draftModel = nil
         }
+        draftVocab = nil
+        nPastDraft = 0
+        hasNativeMTPLayers = false
+        nativeMTPHeadCount = 0
 
-        return nil
+        if let ctx = context {
+            llama_free(ctx)
+            context = nil
+        }
+        if let mdl = model {
+            llama_model_free(mdl)
+            model = nil
+        }
+        vocab = nil
+        nPast = 0
+        lastAppliedSystemPrompt = ""
+        utf8CarryBuffer.removeAll(keepingCapacity: true)
     }
 
-    func route(
-        query: String,
-        previousUserQuery: String,
-        previousAssistantAnswer: String,
-        supplementalContext: String,
-        customSystemPrompt: String?,
-        useRag: Bool,
-        consumePendingStates: Bool = true
-    ) -> PromptRouteResult {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-
-        // 1. Состояние confirmedDetailedBreakdown
-        if let offer = pendingBreakdownOffer {
-            let currentLemmas = extractTopicLemmas(from: trimmed)
-            let shiftedTopic = !offer.topicLemmas.isEmpty
-                && !currentLemmas.isEmpty
-                && offer.topicLemmas.isDisjoint(with: currentLemmas)
-
-            if isExplicitAffirmation(lower) && !shiftedTopic {
-                if consumePendingStates {
-                    pendingBreakdownOffer = nil
-                    lastActiveCategory = .detailedBreakdownYes
-                    if !offer.sourceQuery.isEmpty {
-                        lastActiveTopicQuery = offer.sourceQuery
-                    }
-                }
-                let sys = resolveSystemPrompt(category: .detailedBreakdownYes, custom: customSystemPrompt)
-                let combinedCtx = """
-                Исходная задача: \(offer.sourceQuery)
-                Краткий результат: \(offer.lastAnswer)
-                \(supplementalContext)
-                """.trimmingCharacters(in: .whitespacesAndNewlines)
-                let usr = buildUserPrompt(
-                    category: .detailedBreakdownYes,
-                    query: trimmed,
-                    context: combinedCtx,
-                    previousUserQuery: offer.sourceQuery,
-                    previousAssistantAnswer: previousAssistantAnswer
-                )
-                return PromptRouteResult(
-                    category: .detailedBreakdownYes,
-                    systemPrompt: sys,
-                    userPrompt: usr,
-                    effectiveQuery: offer.sourceQuery,
-                    immediateReplyText: nil,
-                    scores: [.detailedBreakdownYes: 1.0],
-                    offersDetailedBreakdown: false,
-                    activeEntitiesSummary: formatEntities(entityContext?.entities, subject: entityContext?.subjectEntity),
-                    didResetTopicContext: false,
-                    generationOverrides: Self.generationOverrides(for: .detailedBreakdownYes, query: offer.sourceQuery)
-                )
-            } else if consumePendingStates {
-                pendingBreakdownOffer = nil
+    public func rewindContext(toPos targetPos: Int32) {
+        utf8CarryBuffer.removeAll(keepingCapacity: true)
+        let clampedPos = max(0, min(targetPos, nPast))
+        if clampedPos == 0 {
+            if let ctx = context {
+                let mem = llama_get_memory(ctx)
+                llama_memory_clear(mem, true)
             }
-        }
-
-        // 2. Бытовое общение, смол-ток и вопросы об ассистенте
-        if isStrictCasualGreeting(lower) {
-            let hadContext = (entityContext != nil)
-            if consumePendingStates {
-                entityContext = nil
+            nPast = 0
+            lastAppliedSystemPrompt = ""
+            if let dCtx = draftContext {
+                let dMem = llama_get_memory(dCtx)
+                llama_memory_clear(dMem, true)
             }
-            let sys = resolveSystemPrompt(category: .greetingCasual, custom: customSystemPrompt)
-            return PromptRouteResult(
-                category: .greetingCasual,
-                systemPrompt: sys,
-                userPrompt: trimmed,
-                effectiveQuery: trimmed,
-                immediateReplyText: nil,
-                scores: [.greetingCasual: 0.95],
-                offersDetailedBreakdown: false,
-                activeEntitiesSummary: nil,
-                didResetTopicContext: hadContext,
-                generationOverrides: Self.generationOverrides(for: .greetingCasual, query: trimmed)
-            )
-        }
-
-        // 3. Состояние continuation («далее», «продолжай», «дальше» для дописывания вывода)
-        let safePrevUser = isExplicitAffirmation(previousUserQuery.lowercased()) ? "" : previousUserQuery
-        let resolvedTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : safePrevUser
-        if isContinuationQuery(lower) {
-            let sys = resolveSystemPrompt(category: .continuation, custom: customSystemPrompt)
-            let usr = buildUserPrompt(
-                category: .continuation,
-                query: trimmed,
-                context: supplementalContext,
-                previousUserQuery: resolvedTopic,
-                previousAssistantAnswer: previousAssistantAnswer
-            )
-            return PromptRouteResult(
-                category: .continuation,
-                systemPrompt: sys,
-                userPrompt: usr,
-                effectiveQuery: resolvedTopic.isEmpty ? trimmed : resolvedTopic,
-                immediateReplyText: nil,
-                scores: [.continuation: 0.95],
-                offersDetailedBreakdown: false,
-                activeEntitiesSummary: formatEntities(entityContext?.entities, subject: entityContext?.subjectEntity),
-                didResetTopicContext: false,
-                generationOverrides: Self.generationOverrides(for: .continuation, query: trimmed)
-            )
-        }
-
-        // 4. Анализ сущностей, объекта разговора и Context Patching
-        let newEntities = extractStructuredEntities(from: trimmed)
-        let newSubject = extractSubjectEntity(from: trimmed, structuredEntities: newEntities)
-        let newLemmas = extractTopicLemmas(from: trimmed)
-        let isContextFollowUp = detectContextFollowUp(
-            trimmed: trimmed,
-            lower: lower,
-            newEntities: newEntities,
-            newSubject: newSubject,
-            newLemmas: newLemmas,
-            previousAssistantAnswer: previousAssistantAnswer
-        )
-
-        var mergedEntities: [String: String] = [:]
-        var activeSubject: String? = newSubject
-        if isContextFollowUp, let existing = entityContext {
-            mergedEntities = existing.entities
-            for (k, v) in newEntities {
-                mergedEntities[k] = v
-            }
-            if let oldSubj = existing.subjectEntity {
-                if let freshSubj = newSubject, freshSubj.lowercased() != oldSubj.lowercased() {
-                    activeSubject = "\(oldSubj) vs \(freshSubj)"
-                } else {
-                    activeSubject = oldSubj
-                }
-            }
-        } else {
-            mergedEntities = newEntities
-        }
-
-        // 5. Спец-правило для «голых вводных» без цели
-        if isBareParametersWithoutGoal(trimmed: trimmed, lower: lower, entities: newEntities) && !isContextFollowUp {
-            let hadPrevious = (entityContext != nil)
-            if consumePendingStates {
-                lastActiveTopicQuery = trimmed
-                lastActiveCategory = .ambiguousClarify
-                entityContext = ActiveEntityContext(
-                    domain: .calculationCheck,
-                    subjectEntity: nil,
-                    baseTopicQuery: trimmed,
-                    lastResolvedQuery: trimmed,
-                    topicLemmas: newLemmas,
-                    entities: newEntities
-                )
-            }
-            let promptText = "Параметры приняты (\(formatEntities(newEntities) ?? trimmed)). Уточните цель: подобрать номинал автомата, рассчитать допустимый ток/падение напряжения или проверить по ПУЭ?"
-            return PromptRouteResult(
-                category: .ambiguousClarify,
-                systemPrompt: resolveSystemPrompt(category: .ambiguousClarify, custom: customSystemPrompt),
-                userPrompt: trimmed,
-                effectiveQuery: trimmed,
-                immediateReplyText: promptText,
-                scores: [.ambiguousClarify: 0.85],
-                offersDetailedBreakdown: false,
-                activeEntitiesSummary: formatEntities(newEntities, subject: nil),
-                didResetTopicContext: hadPrevious,
-                generationOverrides: Self.generationOverrides(for: .ambiguousClarify, query: trimmed, entityCount: newEntities.count)
-            )
-        }
-
-        // 6. Эллиптические уточнения и запросы углубления по уже начатой теме
-        if !resolvedTopic.isEmpty && isEllipticalTopicContinuation(lower) {
-            let targetCategory: PromptCategory = (lastActiveCategory == .calculationCheck) ? .calculationCheck : .explanationConcept
-            if consumePendingStates {
-                updateEntityContext(
-                    finalCategory: targetCategory,
-                    trimmedQuery: trimmed,
-                    newLemmas: newLemmas,
-                    mergedEntities: mergedEntities.isEmpty ? (entityContext?.entities ?? [:]) : mergedEntities,
-                    activeSubject: activeSubject ?? entityContext?.subjectEntity,
-                    isContextFollowUp: true
-                )
-                lastActiveCategory = targetCategory
-            }
-            let sys = resolveSystemPrompt(category: targetCategory, custom: customSystemPrompt)
-            let enrichedUserPrompt: String
-            if targetCategory == .explanationConcept {
-                enrichedUserPrompt = """
-                Тема из диалога: \(resolvedTopic)
-                Уточнение пользователя: \(trimmed)
-                Раскрой тему подробно и по существу, без лишней воды и без выдуманных формул.
-                """
-            } else {
-                enrichedUserPrompt = "Тема из диалога: \(resolvedTopic)\nУточнение пользователя: \(trimmed)"
-            }
-            return PromptRouteResult(
-                category: targetCategory,
-                systemPrompt: sys,
-                userPrompt: enrichedUserPrompt,
-                effectiveQuery: resolvedTopic,
-                immediateReplyText: nil,
-                scores: [targetCategory: 0.90],
-                offersDetailedBreakdown: false,
-                activeEntitiesSummary: formatEntities(mergedEntities.isEmpty ? entityContext?.entities : mergedEntities, subject: activeSubject ?? entityContext?.subjectEntity),
-                didResetTopicContext: false,
-                generationOverrides: Self.generationOverrides(for: targetCategory, query: trimmed, entityCount: mergedEntities.count)
-            )
-        }
-
-        // 7. Контекстный скоринг категорий
-        var scores = scoreCategories(
-            query: trimmed,
-            lower: lower,
-            useRag: useRag,
-            entities: mergedEntities,
-            subjectEntity: activeSubject,
-            isContextFollowUp: isContextFollowUp
-        )
-
-        // 8. Разрешение паритета
-        let sorted = scores.sorted { $0.value > $1.value }
-        var bestCategory = sorted.first?.key ?? .ambiguousClarify
-        var bestScore = sorted.first?.value ?? 0.0
-
-        if sorted.count >= 2 {
-            let second = sorted[1]
-            if (bestScore - second.value) <= parityMarginThreshold && bestScore >= 0.20 {
-                bestCategory = resolveContextTieBreaker(
-                    first: bestCategory,
-                    second: second.key,
-                    lower: lower,
-                    entities: mergedEntities,
-                    subjectEntity: activeSubject
-                )
-                scores[bestCategory] = bestScore + 0.03
-                bestScore += 0.03
-            }
-        }
-
-        let finalCategory: PromptCategory = bestScore < 0.16 ? .ambiguousClarify : bestCategory
-        scores[finalCategory] = max(bestScore, 0.25)
-
-        let didResetTopicContext = (!isContextFollowUp && entityContext != nil)
-
-        // 9. Обновление контекста сущностей
-        if consumePendingStates {
-            updateEntityContext(
-                finalCategory: finalCategory,
-                trimmedQuery: trimmed,
-                newLemmas: newLemmas,
-                mergedEntities: mergedEntities,
-                activeSubject: activeSubject,
-                isContextFollowUp: isContextFollowUp
-            )
-            if !isExplicitAffirmation(lower) {
-                lastActiveTopicQuery = isContextFollowUp ? (entityContext?.baseTopicQuery ?? trimmed) : trimmed
-            }
-            lastActiveCategory = finalCategory
-        }
-
-        let sys = resolveSystemPrompt(category: finalCategory, custom: customSystemPrompt)
-        let effectiveTopic: String
-        if isContextFollowUp {
-            if lower.hasPrefix("что такое ") || lower.hasPrefix("кто такой ") {
-                effectiveTopic = trimmed
-            } else {
-                effectiveTopic = entityContext?.baseTopicQuery ?? trimmed
-            }
-        } else {
-            effectiveTopic = trimmed
-        }
-
-        let usr = buildUserPrompt(
-            category: finalCategory,
-            query: trimmed,
-            context: supplementalContext,
-            previousUserQuery: effectiveTopic,
-            previousAssistantAnswer: previousAssistantAnswer,
-            patchedEntities: mergedEntities.isEmpty ? nil : mergedEntities,
-            subjectEntity: activeSubject
-        )
-
-        return PromptRouteResult(
-            category: finalCategory,
-            systemPrompt: sys,
-            userPrompt: usr,
-            effectiveQuery: effectiveTopic,
-            immediateReplyText: nil,
-            scores: scores,
-            offersDetailedBreakdown: finalCategory == .calculationCheck && shouldOfferDetailedBreakdown(for: trimmed),
-            activeEntitiesSummary: formatEntities(mergedEntities, subject: activeSubject),
-            didResetTopicContext: didResetTopicContext,
-            generationOverrides: Self.generationOverrides(for: finalCategory, query: effectiveTopic, entityCount: mergedEntities.count)
-        )
-    }
-
-    private func detectContextFollowUp(
-        trimmed: String,
-        lower: String,
-        newEntities: [String: String],
-        newSubject: String?,
-        newLemmas: Set<String>,
-        previousAssistantAnswer: String
-    ) -> Bool {
-        guard let existing = entityContext, !previousAssistantAnswer.isEmpty else {
-            return false
-        }
-
-        let codeOrDocMarkers = ["swift", "python", "c++", "xcode", "ошибк", "баг", "краш", "код", "функц", "класс", "документ", "договор", "напиши скрипт"]
-        if codeOrDocMarkers.contains(where: { lower.contains($0) }) && existing.domain != .codeWrite && existing.domain != .codeDebug {
-            return false
-        }
-
-        if let freshSubj = newSubject, let oldSubj = existing.subjectEntity {
-            let freshLemmas = extractTopicLemmas(from: freshSubj)
-            let oldLemmas = extractTopicLemmas(from: oldSubj)
-            let isComparison = lower.contains("сравни") || lower.contains("отличи") || lower.contains("разниц")
-            if !freshLemmas.isEmpty && !oldLemmas.isEmpty && freshLemmas.isDisjoint(with: oldLemmas) && !isComparison {
-                return false
-            }
-        }
-
-        if existing.subjectEntity != nil && existing.entities.isEmpty && !newEntities.isEmpty {
-            return false
-        }
-
-        let followUpPrefixes = ["а если", "а при", "если ", "при ", "а для", "для ", "а по", "а с ", "а без ", "теперь ", "тогда ", "из-за чего", "какие ", "сколько ", "кто ", "как ", "с какими", "сравни"]
-        let hasFollowUpMarker = followUpPrefixes.contains { lower.hasPrefix($0) || lower.contains(" " + $0) }
-
-        if existing.subjectEntity != nil && (newSubject == nil || hasFollowUpMarker) {
-            let hasPronounOrEllipsis = lower.contains(" он") || lower.contains(" она") || lower.contains(" его") || lower.contains(" её") || lower.contains(" них") || trimmed.contains("?") || hasFollowUpMarker
-            if hasPronounOrEllipsis && trimmed.count <= 105 {
-                return true
-            }
-        }
-
-        let sameDomainEntities = !newEntities.isEmpty && !Set(newEntities.keys).isDisjoint(with: Set(existing.entities.keys).union(["length", "material", "voltage", "resistance", "current", "power", "cable_spec", "cross_section"]))
-        let topicOverlap = !existing.topicLemmas.isDisjoint(with: newLemmas) || newLemmas.isEmpty
-
-        return (hasFollowUpMarker && (sameDomainEntities || topicOverlap)) || (sameDomainEntities && lower.count < 60 && !hasExplicitExplanationCommand(lower))
-    }
-
-    private func isBareParametersWithoutGoal(trimmed: String, lower: String, entities: [String: String]) -> Bool {
-        guard !entities.isEmpty else { return false }
-        let itLogMarkers = ["мс", "ms", "fps", "мб", "гб", "ram", "cpu", "gpu", "токен"]
-        if itLogMarkers.contains(where: { lower.contains($0) }) {
-            return false
-        }
-        let wordsCount = trimmed.split(separator: " ").count
-        if wordsCount > 6 || trimmed.contains("?") || trimmed.contains("=") {
-            return false
-        }
-        let actionMarkers = [
-            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "подбери", "какой",
-            "сколько", "выдержит", "хватит", "объясни", "что такое", "проверь", "покажи", "напиши"
-        ]
-        return !actionMarkers.contains { lower.contains($0) }
-    }
-
-    private func resolveContextTieBreaker(
-        first: PromptCategory,
-        second: PromptCategory,
-        lower: String,
-        entities: [String: String],
-        subjectEntity: String?
-    ) -> PromptCategory {
-        let pair: Set<PromptCategory> = [first, second]
-
-        if pair == [.calculationCheck, .explanationConcept] {
-            if !entities.isEmpty || hasExplicitCalculationCommand(lower) {
-                return .calculationCheck
-            }
-            if subjectEntity != nil {
-                return .explanationConcept
-            }
-            return .explanationConcept
-        }
-
-        if pair == [.calculationCheck, .ragDocumentQA] {
-            let docMarkers = ["документ", "файл", "пункт", "подпункт", "статья", "договор", "по тексту", "в отчете", "в отчёте", "таблиц"]
-            return docMarkers.contains(where: { lower.contains($0) }) ? .ragDocumentQA : .calculationCheck
-        }
-
-        if let activeDomain = entityContext?.domain, pair.contains(activeDomain) {
-            return activeDomain
-        }
-
-        return first
-    }
-
-    private func updateEntityContext(
-        finalCategory: PromptCategory,
-        trimmedQuery: String,
-        newLemmas: Set<String>,
-        mergedEntities: [String: String],
-        activeSubject: String?,
-        isContextFollowUp: Bool
-    ) {
-        let trackableDomains: Set<PromptCategory> = [.calculationCheck, .explanationConcept, .ragDocumentQA, .comparisonTradeoffs, .codeWrite, .codeDebug]
-        guard trackableDomains.contains(finalCategory) else {
-            entityContext = nil
+            nPastDraft = 0
             return
         }
 
-        if isContextFollowUp, var existing = entityContext {
-            existing.lastResolvedQuery = trimmedQuery
-            existing.entities = mergedEntities
-            if let subj = activeSubject {
-                existing.subjectEntity = subj
+        guard clampedPos < nPast else { return }
+        if let ctx = context {
+            let mem = llama_get_memory(ctx)
+            _ = llama_memory_seq_rm(mem, 0, clampedPos, nPast)
+        }
+        nPast = clampedPos
+        if let dCtx = draftContext {
+            let dMem = llama_get_memory(dCtx)
+            if clampedPos < nPastDraft {
+                _ = llama_memory_seq_rm(dMem, 0, clampedPos, nPastDraft)
+                nPastDraft = clampedPos
             }
-            existing.topicLemmas.formUnion(newLemmas)
-            if finalCategory == .calculationCheck {
-                existing.domain = .calculationCheck
-            }
-            entityContext = existing
+        }
+    }
+
+    private func resolveGGMLCacheType(_ str: String) -> ggml_type {
+        switch str.uppercased() {
+        case "F16":
+            return GGML_TYPE_F16
+        case "Q4_0":
+            return GGML_TYPE_Q4_0
+        case "Q8_0":
+            return GGML_TYPE_Q8_0
+        default:
+            return GGML_TYPE_Q8_0
+        }
+    }
+
+    private func optimalThreadCount() -> Int32 {
+        if contextParams.numberOfThreads > 0 {
+            return contextParams.numberOfThreads
+        }
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        return Int32(max(2, min(cores - 1, 6)))
+    }
+
+    private func resolveLoadMode() -> llama_load_mode {
+        #if os(iOS)
+        return contextParams.mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE
+        #else
+        if contextParams.mmap && contextParams.mlock {
+            return LLAMA_LOAD_MODE_MMAP_MLOCK
+        } else if contextParams.mlock {
+            return LLAMA_LOAD_MODE_MLOCK
+        } else if contextParams.mmap {
+            return LLAMA_LOAD_MODE_MMAP
         } else {
-            entityContext = ActiveEntityContext(
-                domain: finalCategory,
-                subjectEntity: activeSubject,
-                baseTopicQuery: trimmedQuery,
-                lastResolvedQuery: trimmedQuery,
-                topicLemmas: newLemmas,
-                entities: mergedEntities
+            return LLAMA_LOAD_MODE_NONE
+        }
+        #endif
+    }
+
+    /// Определяет наличие встроенных MTP-слоёв (nextn_predict_layers) и число голов предсказания
+    private func detectNativeMTPInLoadedModel(_ mdl: OpaquePointer) -> (supported: Bool, heads: Int32) {
+        let metaCount = llama_model_meta_count(mdl)
+        var keyBuf = [CChar](repeating: 0, count: 256)
+        var valBuf = [CChar](repeating: 0, count: 256)
+        var foundHeads: Int32 = 0
+        var hasMTPKey = false
+
+        for i in 0..<metaCount {
+            if llama_model_meta_key_by_index(mdl, i, &keyBuf, keyBuf.count) > 0 {
+                let key = String(cString: keyBuf).lowercased()
+                if key.contains("nextn_predict_layers") || key.contains("num_nextn_predict_layers") || key.contains("mtp") {
+                    hasMTPKey = true
+                    if llama_model_meta_val_str_by_index(mdl, i, &valBuf, valBuf.count) > 0 {
+                        let val = String(cString: valBuf).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let layers = Int32(val), layers > 0 {
+                            foundHeads = max(foundHeads, layers)
+                        }
+                    }
+                }
+            }
+        }
+
+        if hasMTPKey {
+            return (true, foundHeads > 0 ? foundHeads : 1)
+        }
+
+        let lowerPath = modelPath.lowercased()
+        if lowerPath.contains("-mtp") || lowerPath.contains("_mtp") || lowerPath.contains(".mtp") {
+            return (true, 1)
+        }
+
+        return (false, 0)
+    }
+
+    private func resolveDraftModelFullPath() -> String? {
+        guard let raw = contextParams.draft_model_path, !raw.isEmpty else { return nil }
+        if FileManager.default.fileExists(atPath: raw) {
+            return raw
+        }
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let candidate = docs.appendingPathComponent("models").appendingPathComponent(raw).path
+            if FileManager.default.fileExists(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func loadDraftModelIfConfigured() {
+        guard let draftPath = resolveDraftModelFullPath() else { return }
+
+        var dmparams = llama_model_default_params()
+        dmparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
+        dmparams.load_mode = resolveLoadMode()
+
+        guard let loadedDraft = llama_model_load_from_file(draftPath, dmparams) else {
+            return
+        }
+
+        var dcparams = llama_context_default_params()
+        let threads = optimalThreadCount()
+        dcparams.n_ctx = UInt32(max(contextParams.context, 512))
+        dcparams.n_batch = UInt32(max(contextParams.n_batch, 32))
+        dcparams.n_ubatch = UInt32(max(min(contextParams.n_ubatch, 256), 32))
+        dcparams.n_threads = threads
+        dcparams.n_threads_batch = threads
+        dcparams.flash_attn_type = contextParams.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
+        dcparams.type_k = GGML_TYPE_Q8_0
+        dcparams.type_v = GGML_TYPE_Q8_0
+
+        guard let loadedDraftCtx = llama_init_from_model(loadedDraft, dcparams) else {
+            llama_model_free(loadedDraft)
+            return
+        }
+
+        self.draftModel = loadedDraft
+        self.draftContext = loadedDraftCtx
+        self.draftVocab = llama_model_get_vocab(loadedDraft)
+        self.nPastDraft = 0
+    }
+
+    public func loadModelSync() throws {
+        Self.ensureBackendInitialized()
+        unload()
+
+        var mparams = llama_model_default_params()
+        mparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
+        mparams.load_mode = resolveLoadMode()
+        // Явно разрешаем или отключаем загрузку встроенных MTP-слоёв в GGUF (llama.cpp v1.1.1)
+        mparams.load_mtp = contextParams.use_mtp
+
+        var progressBoxPtr: UnsafeMutableRawPointer? = nil
+        if let cb = modelLoadProgressCallback {
+            let box = ProgressCallbackBox(cb)
+            progressBoxPtr = Unmanaged.passRetained(box).toOpaque()
+            mparams.progress_callback = { progress, userData -> Bool in
+                guard let userData = userData else { return true }
+                let box = Unmanaged<ProgressCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+                return box.callback(progress)
+            }
+            mparams.progress_callback_user_data = progressBoxPtr
+        }
+
+        defer {
+            if let ptr = progressBoxPtr {
+                Unmanaged<ProgressCallbackBox>.fromOpaque(ptr).release()
+            }
+        }
+
+        guard let loadedModel = llama_model_load_from_file(modelPath, mparams) else {
+            let errMsg = "Failed to load GGUF model at \(modelPath)"
+            modelLoadCompleteCallback?(errMsg)
+            throw LLaMaError.modelLoadFailed(errMsg)
+        }
+        self.model = loadedModel
+        self.vocab = llama_model_get_vocab(loadedModel)
+
+        let mtpInfo = detectNativeMTPInLoadedModel(loadedModel)
+        self.hasNativeMTPLayers = mtpInfo.supported && contextParams.use_mtp
+        self.nativeMTPHeadCount = self.hasNativeMTPLayers ? mtpInfo.heads : 0
+
+        var cparams = llama_context_default_params()
+        let threads = optimalThreadCount()
+        cparams.n_ctx = UInt32(max(contextParams.context, 512))
+        cparams.n_batch = UInt32(max(contextParams.n_batch, 32))
+        // На iOS ограничиваем n_ubatch до 256 для снижения пиковых scratch-буферов Metal без потери скорости генерации
+        #if os(iOS)
+        let resolvedUbatch = min(contextParams.n_ubatch, 256)
+        #else
+        let resolvedUbatch = contextParams.n_ubatch
+        #endif
+        cparams.n_ubatch = UInt32(max(resolvedUbatch, 32))
+        cparams.n_threads = threads
+        cparams.n_threads_batch = threads
+        cparams.flash_attn_type = contextParams.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
+
+        let cacheType = resolveGGMLCacheType(contextParams.kv_cache_type)
+        cparams.type_k = cacheType
+        cparams.type_v = cacheType
+
+        guard let loadedCtx = llama_init_from_model(loadedModel, cparams) else {
+            llama_model_free(loadedModel)
+            self.model = nil
+            modelLoadCompleteCallback?("Failed to allocate llama_context")
+            throw LLaMaError.contextInitFailed
+        }
+        self.context = loadedCtx
+        self.nPast = 0
+
+        loadDraftModelIfConfigured()
+        applyLoraAdapters()
+        restoreStateIfNeeded()
+
+        modelLoadCompleteCallback?("[Done]")
+    }
+
+    public func loadModel() {
+        _ = try? loadModelSync()
+    }
+
+    private func applyLoraAdapters() {
+        guard let mdl = model, let ctx = context, !contextParams.lora_adapters.isEmpty else { return }
+
+        var adaptersToApply: [OpaquePointer?] = []
+        var scales: [Float] = []
+
+        for item in contextParams.lora_adapters {
+            guard let path = item["adapter"] as? String ?? item["path"] as? String,
+                  FileManager.default.fileExists(atPath: path) else { continue }
+            let scale = (item["scale"] as? Float) ?? Float((item["scale"] as? Double) ?? 1.0)
+            if let adapter = llama_adapter_lora_init(mdl, path) {
+                loadedLoraAdapters.append(adapter)
+                adaptersToApply.append(adapter)
+                scales.append(scale)
+            }
+        }
+
+        if !adaptersToApply.isEmpty {
+            adaptersToApply.withUnsafeMutableBufferPointer { adaptersBuf in
+                scales.withUnsafeMutableBufferPointer { scalesBuf in
+                    _ = llama_set_adapters_lora(
+                        ctx,
+                        adaptersBuf.baseAddress,
+                        adaptersBuf.count,
+                        scalesBuf.baseAddress
+                    )
+                }
+            }
+        }
+    }
+
+    public func save_state() {
+        guard contextParams.save_load_state,
+              !contextParams.state_dump_path.isEmpty,
+              let ctx = context,
+              nPast > 0 else { return }
+
+        let dirURL = URL(fileURLWithPath: contextParams.state_dump_path).deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        var dummyTokens: [llama_token] = [0]
+        _ = llama_state_save_file(ctx, contextParams.state_dump_path, &dummyTokens, 0)
+    }
+
+    private func restoreStateIfNeeded() {
+        guard contextParams.save_load_state,
+              !contextParams.state_dump_path.isEmpty,
+              FileManager.default.fileExists(atPath: contextParams.state_dump_path),
+              let ctx = context else { return }
+
+        var tokensOut = [llama_token](repeating: 0, count: Int(contextParams.context))
+        var nTokenCountOut: Int = 0
+        let ok = llama_state_load_file(
+            ctx,
+            contextParams.state_dump_path,
+            &tokensOut,
+            tokensOut.count,
+            &nTokenCountOut
+        )
+        if ok && nTokenCountOut > 0 {
+            self.nPast = Int32(nTokenCountOut)
+        }
+    }
+
+    public func parse_skip_tokens() {
+        skipTokens.removeAll()
+        guard vocab != nil else { return }
+
+        var rawItems = contextParams.skip_tokens
+        if !contextParams.skip_tokens_str.isEmpty {
+            let split = contextParams.skip_tokens_str
+                .components(separatedBy: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            rawItems.append(contentsOf: split)
+        }
+
+        for item in rawItems {
+            if let numericId = Int32(item) {
+                skipTokens.insert(numericId)
+            } else {
+                let toks = tokenize(text: item, addBos: false, parseSpecial: true)
+                if toks.count == 1 {
+                    skipTokens.insert(toks[0])
+                }
+            }
+        }
+    }
+
+    public func tokenize(text: String, addBos: Bool, parseSpecial: Bool) -> [llama_token] {
+        guard let vocab = vocab else { return [] }
+        let utf8Count = text.utf8.count
+        let maxTokens = utf8Count + (addBos ? 2 : 1)
+        var tokens = [llama_token](repeating: 0, count: max(maxTokens, 8))
+
+        let nTokens = text.withCString { cStr in
+            llama_tokenize(
+                vocab,
+                cStr,
+                Int32(utf8Count),
+                &tokens,
+                Int32(tokens.count),
+                addBos,
+                parseSpecial
             )
         }
-    }
 
-    private func formatEntities(_ entities: [String: String]?, subject: String? = nil) -> String? {
-        var items: [String] = []
-        if let subj = subject, !subj.isEmpty {
-            items.append("subject: \(subj)")
-        }
-        if let entities = entities, !entities.isEmpty {
-            items.append(contentsOf: entities.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" })
-        }
-        return items.isEmpty ? nil : items.joined(separator: ", ")
-    }
-
-    private func shouldOfferDetailedBreakdown(for query: String) -> Bool {
-        let lower = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if lower.hasSuffix("?") && lower.count < 42 && !hasExplicitCalculationCommand(lower) {
-            return false
-        }
-        let hasMathSym = lower.contains("=") || lower.contains("+") || lower.contains("*") || lower.contains("/") || lower.contains("^")
-        let calcActionTokens = [
-            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "чему равно", "чему равна",
-            "сколько будет", "какая будет", "сколько выдержит", "чему равен", "подбери", "раздели", "умнож"
-        ]
-        return hasMathSym || calcActionTokens.contains { lower.contains($0) }
-    }
-
-    private func isEllipticalTopicContinuation(_ lower: String) -> Bool {
-        let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        if isExplicitAffirmation(cleaned) || isStrictCasualGreeting(cleaned) {
-            return false
-        }
-        let topicLemmas = extractTopicLemmas(from: cleaned)
-        if !topicLemmas.isEmpty && cleaned.count > 42 {
-            return false
-        }
-        let continuationPatterns = [
-            "все полностью", "всё полностью", "полностью", "целиком", "весь закон",
-            "от текста до контекста", "в тексте и формулой", "текстом и формулой",
-            "и текстом и формулой", "с формулой", "словами и формулой",
-            "объясни", "расскажи", "распиши", "поподробнее", "подробнее",
-            "расскажи подробнее", "раскрой подробнее", "раскрой тему",
-            "что ещё", "что еще", "и что дальше", "а дальше", "разверни",
-            "детальнее", "глубже", "по полочкам", "в деталях"
-        ]
-        if continuationPatterns.contains(where: { cleaned == $0 || cleaned.contains($0) }) {
-            return true
-        }
-        return topicLemmas.isEmpty && cleaned.split(separator: " ").count <= 3
-    }
-
-    private func hasExplicitCalculationCommand(_ lower: String) -> Bool {
-        let cmds = [
-            "реши ", "решить ", "рассчитай", "расчитай", "вычисли", "посчитай",
-            "прикинь", "найди ", "сколько будет", "сколько выйдет", "сколько нужно",
-            "чему равен", "чему равна", "подбери", "хватит ли", "потянет ли", "выдержит ли",
-            "вывезет ли", "не выбьет ли", "не сгорит ли", "не просядет ли", "перекинь в",
-            "накинь ндс", "вытащи налог", "пересчитай", "раздели", "умнож"
-        ]
-        return cmds.contains { lower.hasPrefix($0) || lower.contains(" " + $0) }
-    }
-
-    private func hasExplicitExplanationCommand(_ lower: String) -> Bool {
-        let cmds = [
-            "объясни", "что такое", "кто такой", "кто такая", "в чем смысл", "в чём смысл",
-            "в чем суть", "в чём суть", "в чём соль", "в чем соль", "формулиров",
-            "как это работает", "простыми словами", "на пальцах", "для чайников",
-            "разжуй", "поясни за", "ликбез", "трактовк", "давай обсудим", "обсудим",
-            "поговорим о", "расскажи о", "расскажи про", "что за зверь"
-        ]
-        return cmds.contains { lower.contains($0) }
-    }
-
-    private func isExplicitAffirmation(_ lower: String) -> Bool {
-        let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        let exact: Set<String> = [
-            "да", "давай", "валяй", "жги", "погнали", "ага", "угу", "конечно", "разумеется",
-            "хочу", "нужно", "надо", "сделай", "распиши", "разбери", "покажи", "показывай",
-            "да сделай", "давай подробно", "хочу подробнее", "интересно распиши",
-            "разложи по полочкам", "подробный разбор", "сделай подробный разбор",
-            "распиши подробно", "разбери подробно", "ок давай", "хорошо давай",
-            "го подробно", "давай со всеми выкладками", "хочу видеть расчёт", "хочу видеть расчет",
-            "yes", "yeah", "sure", "please", "do it"
-        ]
-        if exact.contains(cleaned) {
-            return true
-        }
-        let prefixes = ["да,", "да ", "давай,", "давай ", "конечно,", "конечно ", "сделай ", "распиши ", "разбери ", "ок, давай", "хорошо, давай", "го "]
-        return prefixes.contains { cleaned.hasPrefix($0) } && cleaned.count <= 48
-    }
-
-    private func isContinuationQuery(_ lower: String) -> Bool {
-        let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        let markers = [
-            "продолжай", "продолжи", "дальше", "далее", "не останавливайся", "не обрывай",
-            "допиши", "закончи", "ещё", "еще", "что дальше", "а дальше",
-            "жми дальше", "го дальше", "не стопай", "докрути", "накинь ещё", "накинь еще",
-            "continue", "go on", "more", "keep going"
-        ]
-        return markers.contains {
-            cleaned == $0
-            || cleaned.hasPrefix($0 + " ")
-            || cleaned.hasPrefix($0 + ",")
-        }
-    }
-
-    private func isStrictCasualGreeting(_ lower: String) -> Bool {
-        let cleaned = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-        let casualSet: Set<String> = [
-            "привет", "приветик", "прив", "здравствуй", "здравствуйте", "доброе утро", "добрый день",
-            "добрый вечер", "доброй ночи", "хай", "хелло", "hi", "hello", "hey", "yo", "ку", "салют",
-            "здарова", "здорово", "доброго", "живой",
-            "как дела", "как ты", "как сам", "как жизнь", "что нового", "как настроение", "чем занят",
-            "ты тут", "ты здесь", "на связи", "работаешь",
-            "спасибо", "спс", "благодарю", "спасибо большое", "от души", "благодарочка",
-            "понял", "понятно", "ясно", "принято", "ок", "окей", "okay", "добро",
-            "ладно", "хорошо", "отлично", "супер", "класс", "круто", "крутяк", "огонь", "пушка",
-            "топ", "имба", "чётко", "четко", "красава", "замечательно", "шикарно", "норм", "нормально",
-            "нет", "не надо", "не нужно", "пока", "до связи", "до свидания", "спокойной ночи", "удачи", "хорошего дня", "бывай",
-            "отлично помоги мне", "помоги мне", "погнали", "начнем", "начнём"
-        ]
-        if casualSet.contains(cleaned) {
-            return true
-        }
-        // Вопросы о самочувствии, настроении и личности самого ассистента
-        let assistantChitChatMarkers = [
-            "у тебя есть настроение", "как твоё настроение", "как твое настроение",
-            "у тебя есть эмоциональные", "у тебя есть эмоции", "у тебя есть чувства",
-            "кем ты себя ощущаешь", "кто ты такой", "кто ты такая", "ты живой", "ты человек"
-        ]
-        return assistantChitChatMarkers.contains { cleaned.contains($0) }
-    }
-
-    private func scoreCategories(
-        query: String,
-        lower: String,
-        useRag: Bool,
-        entities: [String: String],
-        subjectEntity: String?,
-        isContextFollowUp: Bool
-    ) -> [PromptCategory: Double] {
-        var s: [PromptCategory: Double] = [:]
-        for cat in PromptCategory.allCases {
-            s[cat] = 0.05
-        }
-
-        let hasDigit = query.rangeOfCharacter(from: .decimalDigits) != nil || !entities.isEmpty
-        let hasMathSym = query.contains("=") || query.contains("+") || query.contains("*") || query.contains("/") || query.contains("^") || query.contains("×") || query.contains("÷")
-
-        let wordsCount = query.split(separator: " ").count
-        let isShortTermLookup = wordsCount <= 4 && !hasDigit && !hasMathSym && !hasExplicitCalculationCommand(lower)
-        let conceptMarkers = [
-            "закон", "правило", "принцип", "теорема", "эффект", "явление", "формула",
-            "определение", "понятие", "битва", "война", "препарат", "нация", "государство",
-            "революция", "эпоха", "культура", "традиция", "феномен", "термин", "каганат",
-            "пуэ", "гост", "снип", "кодекс"
-        ]
-        if isShortTermLookup && (conceptMarkers.contains(where: { lower.contains($0) }) || subjectEntity != nil) {
-            s[.explanationConcept, default: 0] += 0.55
-        }
-
-        if isContextFollowUp && subjectEntity != nil && entities.isEmpty {
-            s[.explanationConcept, default: 0] += 0.42
-        }
-
-        let explainWords = [
-            "объясн", "что такое", "кто такой", "кто такая", "в чем смысл", "в чём смысл",
-            "в чем суть", "в чём суть", "в чём соль", "в чем соль", "формулиров",
-            "как работает", "как устроен", "почему", "зачем", "откуда", "простыми словами",
-            "на пальцах", "для чайников", "разжуй", "поясни за", "ликбез", "что за зверь",
-            "учебник", "определен", "трактовк", "дозировк", "совместим", "побочк",
-            "противопоказан", "механизм действия", "последстви", "причин", "предпосыл",
-            "итог", "значен", "роль ", "давай обсудим", "обсудим", "поговорим",
-            "расскажи", "истор", "создан", "формирован", "возникновен", "становлен",
-            "в каком году", "когда начался", "с чего начался", "какие были",
-            "составь список", "список событий", "хронолог", "от появления", "до исчезновения"
-        ]
-        for w in explainWords where lower.contains(w) {
-            s[.explanationConcept, default: 0] += 0.26
-        }
-
-        let calcWords = [
-            "реши", "рассчитай", "расчитай", "вычисли", "посчитай", "прикинь", "уравнен",
-            "ток", "напряжен", "напруг", "просадк", "сопротивлен", "мощност", "сечен",
-            "провод", "кабел", "медях", "люмин", "мм²", "мм2", "вольт", "ампер", "ватт",
-            "квт", "корень", "дроб", "процент", "автомат", "номинал", "уставк", "падение",
-            "потер", "нагрузк", "кпд", "хватит ли", "потянет ли", "выдержит ли", "вывезет ли",
-            "не выбьет ли", "не сгорит ли", "не просядет ли", "сколько выйдет", "сколько нужно",
-            "переведи в", "перекинь в", "маржа", "маржинальност", "юнит-экономик", "окупаемост",
-            "roi", "ндс", "чистыми", "грязными", "сложный процент", "косинус фи", "пусковой ток",
-            "раздели", "умнож", "округл", "преобразовател", "блок питания", "светодиод"
-        ]
-        for w in calcWords where lower.contains(w) {
-            s[.calculationCheck, default: 0] += 0.22
-        }
-        if hasDigit && hasMathSym {
-            s[.calculationCheck, default: 0] += 0.36
-        } else if hasDigit {
-            s[.calculationCheck, default: 0] += 0.16
-        }
-        if isContextFollowUp && !entities.isEmpty {
-            s[.calculationCheck, default: 0] += 0.38
-        }
-
-        let codeGeneral = [
-            "код", "swift", "python", "c++", "xcode", "javascript", "typescript", "sql",
-            "функц", "класс", "метод", "скрипт", "компил", "запрос", "реализуй", "имплементируй",
-            "алгоритм на", "запили", "накидай код", "набросай скрипт", "бойлерплейт", "сниппет",
-            "парсер", "мидлвар", "эндпоинт", "миграц", "юнит-тест", "мок", "регулярк", "```"
-        ]
-        for w in codeGeneral where lower.contains(w) {
-            s[.codeWrite, default: 0] += 0.24
-        }
-        let debugWords = [
-            "ошибк", "баг", "краш", "упал", "не компилир", "не собирает", "не работает",
-            "вылетает", "падает", "ложится", "отваливает", "ругается", "крашится", "exception",
-            "error", "исправь", "почини", "пофикси", "разрули баг", "поправь", "утечк",
-            "течёт память", "стектрейс", "трейсбек", "сегфолт", "дедлок", "таймаут", "сломался билд"
-        ]
-        for w in debugWords where lower.contains(w) {
-            s[.codeDebug, default: 0] += 0.32
-        }
-        let refactorWords = [
-            "рефактор", "отрефактор", "оптимизир", "ускор", "ревью", "почисть код",
-            "улучши код", "сделай красиво", "причеши код", "костыл", "велосипед",
-            "спагетти", "ботлнек", "узкое место", "техдолг", "тормозит", "тупит", "фризит"
-        ]
-        for w in refactorWords where lower.contains(w) {
-            s[.codeReviewRefactor, default: 0] += 0.32
-        }
-
-        if useRag {
-            s[.ragDocumentQA, default: 0] += 0.45
-        }
-        let docAndLawWords = [
-            "документ", "файл", "пункт", "подпункт", "статья", "договор", "по тексту", "в отчете", "в отчёте",
-            "что сказано", "найди в тексте", "мелким шрифтом", "подводные камни", "неустойк", "пеня",
-            "форс-мажор", "расторжен", "санпин", "тр тс", "техрегламент", "штраф", "ответственност", "срок действия"
-        ]
-        for w in docAndLawWords where lower.contains(w) {
-            s[.ragDocumentQA, default: 0] += useRag ? 0.26 : 0.10
-        }
-
-        let compareWords = [
-            "сравни", "сравнить", "отличи", "разниц", "что лучше", "что выбрать",
-            "плюсы и минусы", "за и против", "стоит ли брать", "стоит ли переплачивать",
-            "или лучше", "по сравнению", "что профитнее", "что живучее", "что надёжнее",
-            "бенчмарк", "versus", "vs", "на чаше весов"
-        ]
-        for w in compareWords where lower.contains(w) {
-            s[.comparisonTradeoffs, default: 0] += 0.28
-        }
-
-        let editWords = [
-            "переведи", "перевод", "сократи", "перепиши", "перефразир", "отредактир",
-            "исправь текст", "оформи", "выжми суть", "выжми воду", "убери воду",
-            "сделай короче", "саммари", "tl;dr", "напиши письмо", "рыбу письма",
-            "составь заявление", "составь претензию", "резюмируй", "причеши текст", "инфостиль"
-        ]
-        for w in editWords where lower.contains(w) {
-            s[.textRewriteEdit, default: 0] += 0.28
-        }
-
-        let planWords = [
-            "план", "пошагов", "с чего начать", "с чего вообще заходить", "этап", "чек-лист",
-            "инструкц", "гайд", "мануал", "дорожная карта", "roadmap", "роадмап",
-            "порядок действий", "алгоритм действий", "пайплайн", "порядок запуска",
-            "как подготовиться", "как настроить", "разбей на спринт"
-        ]
-        for w in planWords where lower.contains(w) {
-            s[.planningSteps, default: 0] += 0.24
-        }
-
-        let freshWords = [
-            "сегодня", "сейчас", "вчера", "курс ", "нынче курс", "почём сейчас", "почем сейчас",
-            "цена", "стоимость", "погода", "новости", "2026", "релиз", "версия",
-            "актуальн", "свежи", "свежак", "последн", "апдейт", "когда выйдет", "пробей в сети", "загугли"
-        ]
-        for w in freshWords where lower.contains(w) {
-            s[.factWebFresh, default: 0] += 0.25
-        }
-
-        let qMarks = query.filter { $0 == "?" }.count
-        let lines = query.filter { $0 == "\n" }.count
-        if qMarks >= 2 || lines >= 2 || query.count >= 220 {
-            s[.multiPartComplex, default: 0] += 0.34
-        }
-
-        for key in s.keys {
-            s[key] = min(max(s[key] ?? 0.0, 0.0), 1.0)
-        }
-        return s
-    }
-
-    private func resolveSystemPrompt(category: PromptCategory, custom: String?) -> String {
-        if let customTrimmed = custom?.trimmingCharacters(in: .whitespacesAndNewlines), !customTrimmed.isEmpty {
-            return customTrimmed
-        }
-        return Self.systemPrompts[category] ?? Self.systemPrompts[.ambiguousClarify]!
-    }
-
-    private func buildUserPrompt(
-        category: PromptCategory,
-        query: String,
-        context: String,
-        previousUserQuery: String,
-        previousAssistantAnswer: String,
-        patchedEntities: [String: String]? = nil,
-        subjectEntity: String? = nil
-    ) -> String {
-        let trimmedCtx = context.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        switch category {
-        case .greetingCasual:
-            return query
-
-        case .calculationCheck:
-            var parts: [String] = []
-            if !trimmedCtx.isEmpty {
-                parts.append(trimmedCtx)
+        if nTokens < 0 {
+            let needed = Int(-nTokens)
+            tokens = [llama_token](repeating: 0, count: needed)
+            let retry = text.withCString { cStr in
+                llama_tokenize(
+                    vocab,
+                    cStr,
+                    Int32(utf8Count),
+                    &tokens,
+                    Int32(tokens.count),
+                    addBos,
+                    parseSpecial
+                )
             }
-            if !previousUserQuery.isEmpty && previousUserQuery != query {
-                parts.append("Базовый контекст задачи: \(previousUserQuery)")
-            }
-            if let entitiesStr = formatEntities(patchedEntities, subject: subjectEntity), !entitiesStr.isEmpty {
-                parts.append("Проверенные величины и перевод в СИ: \(entitiesStr)")
-            }
-            parts.append("Текущий запрос: \(query)")
-            return parts.joined(separator: "\n")
-
-        case .detailedBreakdownYes:
-            if !trimmedCtx.isEmpty {
-                return "\(trimmedCtx)\n\nВыполни подробный пошаговый разбор этой задачи."
-            }
-            return "Краткий результат:\n\(previousAssistantAnswer)\n\nВыполни подробный пошаговый разбор."
-
-        case .continuation:
-            let safeTopic = (previousUserQuery.isEmpty || isExplicitAffirmation(previousUserQuery.lowercased()))
-                ? "текущая тема"
-                : previousUserQuery
-            let tail = String(previousAssistantAnswer.suffix(320))
-                .replacingOccurrences(of: "0000000000", with: "0...0")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty {
-                return "Тема: \(safeTopic)\nОборванный фрагмент: «\(tail)»\nПродолжи ответ и дай итоговый результат."
-            }
-            return "Тема: \(safeTopic)\nПродолжи и заверши ответ."
-
-        case .ragDocumentQA, .factWebFresh:
-            if !trimmedCtx.isEmpty {
-                return "Контекст:\n\(trimmedCtx)\n\nВопрос: \(query)"
-            }
-            return query
-
-        case .explanationConcept, .comparisonTradeoffs:
-            var parts: [String] = []
-            if !trimmedCtx.isEmpty {
-                parts.append(trimmedCtx)
-            }
-            if let subj = subjectEntity, !subj.isEmpty, !query.lowercased().contains(subj.lowercased()) {
-                parts.append("Объект/тема диалога: \(subj)")
-            }
-            parts.append("Вопрос: \(query)")
-            return parts.joined(separator: "\n")
-
-        case .codeWrite, .codeDebug, .codeReviewRefactor, .textRewriteEdit, .planningSteps, .multiPartComplex, .ambiguousClarify:
-            if !trimmedCtx.isEmpty {
-                return "\(trimmedCtx)\n\nЗапрос: \(query)"
-            }
-            return query
+            return retry > 0 ? Array(tokens.prefix(Int(retry))) : []
         }
+
+        return Array(tokens.prefix(Int(nTokens)))
+    }
+
+    public func tokenToString(_ token: llama_token) -> String {
+        guard let vocab = vocab else { return "" }
+        var buf = [CChar](repeating: 0, count: 64)
+        let len = llama_token_to_piece(vocab, token, &buf, Int32(buf.count), 0, false)
+
+        var bytes: [UInt8] = []
+        if len < 0 {
+            let needed = Int(-len)
+            var bigBuf = [CChar](repeating: 0, count: needed + 1)
+            let retry = llama_token_to_piece(vocab, token, &bigBuf, Int32(bigBuf.count), 0, false)
+            if retry > 0 {
+                bytes = bigBuf.prefix(Int(retry)).map { UInt8(bitPattern: $0) }
+            }
+        } else if len > 0 {
+            bytes = buf.prefix(Int(len)).map { UInt8(bitPattern: $0) }
+        }
+
+        utf8CarryBuffer.append(contentsOf: bytes)
+        if let decoded = String(bytes: utf8CarryBuffer, encoding: .utf8) {
+            utf8CarryBuffer.removeAll(keepingCapacity: true)
+            return decoded
+        }
+        if utf8CarryBuffer.count > 6 {
+            let lossy = String(decoding: utf8CarryBuffer, as: UTF8.self)
+            utf8CarryBuffer.removeAll(keepingCapacity: true)
+            return lossy
+        }
+        return ""
+    }
+
+    public func formatPrompt(userPrompt: String, systemPrompt: String?) -> String {
+        if contextParams.auto_chat_template, let mdl = model {
+            if let tmplPtr = llama_model_chat_template(mdl, nil) {
+                var cMessages: [llama_chat_message] = []
+                var allocatedStrings: [UnsafeMutablePointer<CChar>] = []
+                defer {
+                    for ptr in allocatedStrings { free(ptr) }
+                }
+
+                func makeCString(_ str: String) -> UnsafePointer<CChar> {
+                    let dup = strdup(str)!
+                    allocatedStrings.append(dup)
+                    return UnsafePointer(dup)
+                }
+
+                if nPast == 0, let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
+                    lastAppliedSystemPrompt = sys
+                    cMessages.append(llama_chat_message(
+                        role: makeCString("system"),
+                        content: makeCString(sys)
+                    ))
+                } else if nPast > 0,
+                          let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !sys.isEmpty,
+                          sys != lastAppliedSystemPrompt {
+                    // Если роутер переключил роль ассистента посреди диалога (например, со смол-тока на инженера-расчётчика),
+                    // передаём актуальную системную инструкцию для текущего хода, чтобы она не игнорировалась.
+                    lastAppliedSystemPrompt = sys
+                    cMessages.append(llama_chat_message(
+                        role: makeCString("system"),
+                        content: makeCString(sys)
+                    ))
+                }
+                cMessages.append(llama_chat_message(
+                    role: makeCString("user"),
+                    content: makeCString(userPrompt)
+                ))
+
+                let initialCap = max(2048, (userPrompt.utf8.count + (systemPrompt?.utf8.count ?? 0)) * 2 + 512)
+                var outBuf = [CChar](repeating: 0, count: initialCap)
+                let written = cMessages.withUnsafeBufferPointer { msgBuf in
+                    llama_chat_apply_template(
+                        tmplPtr,
+                        msgBuf.baseAddress,
+                        msgBuf.count,
+                        true,
+                        &outBuf,
+                        Int32(outBuf.count)
+                    )
+                }
+
+                if written > 0 {
+                    if Int(written) >= outBuf.count {
+                        outBuf = [CChar](repeating: 0, count: Int(written) + 32)
+                        let retry = cMessages.withUnsafeBufferPointer { msgBuf in
+                            llama_chat_apply_template(
+                                tmplPtr,
+                                msgBuf.baseAddress,
+                                msgBuf.count,
+                                true,
+                                &outBuf,
+                                Int32(outBuf.count)
+                            )
+                        }
+                        if retry > 0 {
+                            return String(cString: outBuf)
+                        }
+                    } else {
+                        return String(cString: outBuf)
+                    }
+                }
+            }
+        }
+
+        var formatted = contextParams.prompt_format
+        if formatted.isEmpty {
+            formatted = "{{prompt}}"
+        }
+        formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
+
+        if let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
+            if formatted.contains("{{system_prompt}}") {
+                formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: sys)
+                lastAppliedSystemPrompt = sys
+            } else if formatted.contains("<|im_start|>user") && (nPast == 0 || sys != lastAppliedSystemPrompt) {
+                lastAppliedSystemPrompt = sys
+                let cleanTail = formatted.hasPrefix("\n") ? String(formatted.dropFirst()) : formatted
+                formatted = "<|im_start|>system\n\(sys)<|im_end|>\n\(cleanTail)"
+            } else if nPast == 0 {
+                lastAppliedSystemPrompt = sys
+                formatted = sys + "\n" + formatted
+            }
+        } else {
+            formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: "")
+        }
+
+        return formatted
+    }
+
+    private func buildSamplerChain() -> UnsafeMutablePointer<llama_sampler>? {
+        let sparams = llama_sampler_chain_default_params()
+        guard let chain = llama_sampler_chain_init(sparams) else { return nil }
+
+        if let grammarPath = contextParams.grammar_path,
+           !grammarPath.isEmpty,
+           let grammarStr = try? String(contentsOfFile: grammarPath, encoding: .utf8),
+           !grammarStr.isEmpty,
+           let v = vocab {
+            if let grammarSampler = llama_sampler_init_grammar(v, grammarStr, "root") {
+                llama_sampler_chain_add(chain, grammarSampler)
+            }
+        }
+
+        if let v = vocab,
+           (sampleParams.repeat_penalty != 1.0 || sampleParams.frequency_penalty != 0.0 || sampleParams.presence_penalty != 0.0) {
+            let nVocab = llama_vocab_n_tokens(v)
+            llama_sampler_chain_add(
+                chain,
+                llama_sampler_init_penalties(
+                    nVocab,
+                    sampleParams.repeat_last_n,
+                    sampleParams.repeat_penalty,
+                    sampleParams.frequency_penalty,
+                    sampleParams.presence_penalty
+                )
+            )
+        }
+
+        if sampleParams.temp <= 0.0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_greedy())
+            return chain
+        }
+
+        if sampleParams.mirostat == 1, let v = vocab {
+            let nVocab = llama_vocab_n_tokens(v)
+            llama_sampler_chain_add(
+                chain,
+                llama_sampler_init_mirostat(
+                    nVocab,
+                    sampleParams.seed,
+                    sampleParams.mirostat_tau,
+                    sampleParams.mirostat_eta,
+                    100
+                )
+            )
+            return chain
+        } else if sampleParams.mirostat == 2 {
+            llama_sampler_chain_add(
+                chain,
+                llama_sampler_init_mirostat_v2(
+                    sampleParams.seed,
+                    sampleParams.mirostat_tau,
+                    sampleParams.mirostat_eta
+                )
+            )
+            return chain
+        }
+
+        if sampleParams.top_k > 0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(sampleParams.top_k))
+        }
+        if sampleParams.typical_p < 1.0 && sampleParams.typical_p > 0.0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_typical(sampleParams.typical_p, 1))
+        }
+        if sampleParams.top_p < 1.0 && sampleParams.top_p > 0.0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_top_p(sampleParams.top_p, 1))
+        }
+        if sampleParams.min_p > 0.0 && sampleParams.min_p < 1.0 {
+            llama_sampler_chain_add(chain, llama_sampler_init_min_p(sampleParams.min_p, 1))
+        }
+
+        llama_sampler_chain_add(chain, llama_sampler_init_temp(sampleParams.temp))
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(sampleParams.seed))
+        return chain
+    }
+
+    private func shiftContextIfNeeded(incomingTokensCount: Int32) {
+        guard let ctx = context else { return }
+        let nCtx = Int32(llama_n_ctx(ctx))
+        let safetyMargin: Int32 = 384
+
+        if nPast + incomingTokensCount + safetyMargin >= nCtx {
+            let keepPrefix: Int32 = min(256, nPast / 4)
+            let discardCount = max(incomingTokensCount + safetyMargin, (nPast - keepPrefix) / 2)
+            let mem = llama_get_memory(ctx)
+
+            if discardCount > 0 && keepPrefix + discardCount < nPast {
+                _ = llama_memory_seq_rm(mem, 0, keepPrefix, keepPrefix + discardCount)
+                llama_memory_seq_add(mem, 0, keepPrefix + discardCount, nPast, -discardCount)
+                nPast -= discardCount
+            } else {
+                llama_memory_clear(mem, true)
+                nPast = 0
+            }
+        }
+
+        if let dCtx = draftContext {
+            let dCtxLen = Int32(llama_n_ctx(dCtx))
+            if nPastDraft + incomingTokensCount + safetyMargin >= dCtxLen {
+                let dMem = llama_get_memory(dCtx)
+                llama_memory_clear(dMem, true)
+                nPastDraft = 0
+            }
+        }
+    }
+
+    private func decodeSingleTokenIntoCache(ctx: OpaquePointer, token: llama_token, pos: inout Int32, batch: inout llama_batch) {
+        let nCtx = Int32(llama_n_ctx(ctx))
+        guard pos < nCtx - 2 else { return }
+        batch.n_tokens = 1
+        batch.token[0] = token
+        batch.pos[0] = pos
+        batch.n_seq_id[0] = 1
+        batch.seq_id[0]![0] = 0
+        batch.logits[0] = 0
+        if llama_decode(ctx, batch) == 0 {
+            pos += 1
+        }
+    }
+
+    /// Гарантированно закрывает прерванный ход ассистента в KV-кэше (включая незакрытый <think> и токен EOS),
+    /// чтобы следующий запрос пользователя не обрывался мгновенно в 0 токенов.
+    private func closeInterruptedAssistantTurnInCache(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        hasUnclosedThink: Bool,
+        batch: inout llama_batch
+    ) {
+        if hasUnclosedThink {
+            let closeThinkTokens = tokenize(text: "\n</think>\n", addBos: false, parseSpecial: false)
+            for tok in closeThinkTokens {
+                decodeSingleTokenIntoCache(ctx: ctx, token: tok, pos: &nPast, batch: &batch)
+            }
+        }
+        let eos = llama_vocab_eos(vocab)
+        if eos != LLAMA_TOKEN_NULL {
+            decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
+        }
+    }
+
+    private func decodeTokensChunked(
+        ctx: OpaquePointer,
+        tokens: [llama_token],
+        startPos: inout Int32,
+        batch: inout llama_batch,
+        batchSize: Int,
+        logitsOnLastOnly: Bool,
+        shouldExit: () -> Bool
+    ) -> Bool {
+        var idx = 0
+        while idx < tokens.count {
+            if shouldExit() { return false }
+            let chunkEnd = min(idx + batchSize, tokens.count)
+            batch.n_tokens = 0
+            for i in idx..<chunkEnd {
+                let pos = Int(batch.n_tokens)
+                batch.token[pos] = tokens[i]
+                batch.pos[pos] = startPos + Int32(i - idx)
+                batch.n_seq_id[pos] = 1
+                batch.seq_id[pos]![0] = 0
+                batch.logits[pos] = (!logitsOnLastOnly || i == tokens.count - 1) ? 1 : 0
+                batch.n_tokens += 1
+            }
+            if llama_decode(ctx, batch) != 0 {
+                return false
+            }
+            startPos += Int32(chunkEnd - idx)
+            idx = chunkEnd
+        }
+        return true
+    }
+
+    /// Извлекает черновые токены из встроенных MTP-голов (nextn_predict_layers) после прохода основной модели.
+    /// В llama.cpp при активном MTP дополнительные логиты голов располагаются в срезах logits_ith(ctx, headIdx)
+    /// и фильтруются по порогу уверенности draft_p_min.
+    private func extractNativeMTPDraftTokens(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        baseLogitIndex: Int32,
+        maxHeads: Int,
+        minProb: Float
+    ) -> [llama_token] {
+        let nVocab = Int(llama_vocab_n_tokens(vocab))
+        guard nVocab > 0, maxHeads > 0 else { return [] }
+
+        var drafts: [llama_token] = []
+        for head in 1...maxHeads {
+            guard let logitsPtr = llama_get_logits_ith(ctx, baseLogitIndex + Int32(head)) else {
+                break
+            }
+
+            var bestId: llama_token = 0
+            var maxLogit: Float = -Float.infinity
+            for tid in 0..<nVocab {
+                let v = logitsPtr[tid]
+                if v > maxLogit {
+                    maxLogit = v
+                    bestId = llama_token(tid)
+                }
+            }
+
+            if llama_vocab_is_eog(vocab, bestId) {
+                break
+            }
+
+            // Оценка вероятности softmax для отсечения неуверенных черновых токенов (draft_p_min)
+            if minProb > 0.0 {
+                var sumExp: Float = 0.0
+                for tid in 0..<nVocab {
+                    sumExp += expf(logitsPtr[tid] - maxLogit)
+                }
+                let topProb = sumExp > 0.0 ? (1.0 / sumExp) : 0.0
+                if topProb < minProb {
+                    break
+                }
+            }
+
+            drafts.append(bestId)
+        }
+        return drafts
+    }
+
+    /// Спекулятивный цикл декодирования для встроенных MTP-слоёв (без внешнего draft_model_path).
+    /// Проверяет черновые токены MTP-голов за один батч основного трансформера и откатывает KV-кэш для отклонённых хвостов.
+    private func runNativeMTPLoop(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        sampler: UnsafeMutablePointer<llama_sampler>,
+        batch: inout llama_batch,
+        batchSize: Int,
+        maxTokensLimit: Int32,
+        shouldExit: () -> Bool,
+        onToken: (String, Double) -> Void,
+        onComplete: (String) -> Void
+    ) {
+        let nCtx = Int32(llama_n_ctx(ctx))
+        let maxDrafts = min(
+            Int(max(contextParams.draft_n_max, 1)),
+            min(Int(max(nativeMTPHeadCount, 1)), max(1, batchSize - 2))
+        )
+        let minDraftProb = max(0.0, min(contextParams.draft_p_min, 0.99))
+
+        var fullResponse = ""
+        var generatedTokensCount: Int32 = 0
+        var hitTokenLimit = false
+        var stepStart = DispatchTime.now()
+
+        var curToken = llama_sampler_sample(sampler, ctx, -1)
+        llama_sampler_accept(sampler, curToken)
+        var lastAcceptedLogitIdx: Int32 = 0
+
+        while nPast < nCtx - Int32(maxDrafts) - 4 {
+            if shouldExit() { break }
+            if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                hitTokenLimit = true
+                break
+            }
+
+            if llama_vocab_is_eog(vocab, curToken) {
+                decodeSingleTokenIntoCache(ctx: ctx, token: curToken, pos: &nPast, batch: &batch)
+                break
+            }
+
+            generatedTokensCount += 1
+            if !skipTokens.contains(curToken) {
+                let piece = tokenToString(curToken)
+                if !piece.isEmpty {
+                    let now = DispatchTime.now()
+                    let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                    stepStart = now
+                    fullResponse += piece
+                    onToken(piece, dt)
+                }
+            }
+
+            if shouldExit() { break }
+            if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                hitTokenLimit = true
+                break
+            }
+
+            // Извлекаем предсказания MTP-голов с текущей принятой позиции
+            let draftTokens = extractNativeMTPDraftTokens(
+                ctx: ctx,
+                vocab: vocab,
+                baseLogitIndex: lastAcceptedLogitIdx,
+                maxHeads: maxDrafts,
+                minProb: minDraftProb
+            )
+
+            // Верифицируем [curToken] + draftTokens за один прямой проход модели
+            let verifyTokens = [curToken] + draftTokens
+            let basePos = nPast
+            batch.n_tokens = 0
+            for (idx, tok) in verifyTokens.enumerated() {
+                batch.token[idx] = tok
+                batch.pos[idx] = basePos + Int32(idx)
+                batch.n_seq_id[idx] = 1
+                batch.seq_id[idx]![0] = 0
+                batch.logits[idx] = 1
+                batch.n_tokens += 1
+            }
+
+            if llama_decode(ctx, batch) != 0 {
+                break
+            }
+
+            var nAccepted = 0
+            var nextToken: llama_token = LLAMA_TOKEN_NULL
+
+            for i in 0..<verifyTokens.count {
+                let sampled = llama_sampler_sample(sampler, ctx, Int32(i))
+                llama_sampler_accept(sampler, sampled)
+
+                if i < draftTokens.count && sampled == draftTokens[i] {
+                    if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                        hitTokenLimit = true
+                        break
+                    }
+                    nAccepted += 1
+                    if llama_vocab_is_eog(vocab, sampled) {
+                        nextToken = sampled
+                        lastAcceptedLogitIdx = Int32(i)
+                        break
+                    }
+                    generatedTokensCount += 1
+                    if !skipTokens.contains(sampled) {
+                        let piece = tokenToString(sampled)
+                        if !piece.isEmpty {
+                            let now = DispatchTime.now()
+                            let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                            stepStart = now
+                            fullResponse += piece
+                            onToken(piece, dt)
+                        }
+                    }
+                    if shouldExit() { break }
+                } else {
+                    nextToken = sampled
+                    lastAcceptedLogitIdx = Int32(i)
+                    break
+                }
+            }
+
+            // Откатываем KV-кэш для непринятых черновых токенов
+            let validPast = basePos + Int32(nAccepted + 1)
+            let decodedPast = basePos + Int32(verifyTokens.count)
+            if validPast < decodedPast {
+                let mem = llama_get_memory(ctx)
+                _ = llama_memory_seq_rm(mem, 0, validPast, decodedPast)
+            }
+            nPast = validPast
+
+            if hitTokenLimit || nextToken == LLAMA_TOKEN_NULL {
+                break
+            }
+            curToken = nextToken
+        }
+
+        if shouldExit() || hitTokenLimit {
+            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            closeInterruptedAssistantTurnInCache(
+                ctx: ctx,
+                vocab: vocab,
+                hasUnclosedThink: hasUnclosedThink,
+                batch: &batch
+            )
+        }
+
+        onComplete(fullResponse)
+    }
+
+    private func runSpeculativeLoop(
+        ctx: OpaquePointer,
+        vocab: OpaquePointer,
+        dCtx: OpaquePointer,
+        dVocab: OpaquePointer,
+        sampler: UnsafeMutablePointer<llama_sampler>,
+        batch: inout llama_batch,
+        batchSize: Int,
+        maxTokensLimit: Int32,
+        shouldExit: () -> Bool,
+        onToken: (String, Double) -> Void,
+        onComplete: (String) -> Void
+    ) {
+        let nCtx = Int32(llama_n_ctx(ctx))
+        let dCtxLen = Int32(llama_n_ctx(dCtx))
+        let nDraftMax = min(Int(max(contextParams.draft_n_max, 1)), max(1, batchSize - 2))
+
+        var fullResponse = ""
+        var generatedTokensCount: Int32 = 0
+        var hitTokenLimit = false
+        var stepStart = DispatchTime.now()
+
+        var curToken = llama_sampler_sample(sampler, ctx, -1)
+        llama_sampler_accept(sampler, curToken)
+
+        while nPast < nCtx - Int32(nDraftMax) - 4 && nPastDraft < dCtxLen - Int32(nDraftMax) - 4 {
+            if shouldExit() { break }
+            if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                hitTokenLimit = true
+                break
+            }
+
+            if llama_vocab_is_eog(vocab, curToken) {
+                decodeSingleTokenIntoCache(ctx: ctx, token: curToken, pos: &nPast, batch: &batch)
+                break
+            }
+
+            generatedTokensCount += 1
+            if !skipTokens.contains(curToken) {
+                let piece = tokenToString(curToken)
+                if !piece.isEmpty {
+                    let now = DispatchTime.now()
+                    let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                    stepStart = now
+                    fullResponse += piece
+                    onToken(piece, dt)
+                }
+            }
+
+            if shouldExit() { break }
+            if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                hitTokenLimit = true
+                break
+            }
+
+            var draftTokens: [llama_token] = []
+            var dLastToken = curToken
+
+            for _ in 0..<nDraftMax {
+                batch.n_tokens = 1
+                batch.token[0] = dLastToken
+                batch.pos[0] = nPastDraft
+                batch.n_seq_id[0] = 1
+                batch.seq_id[0]![0] = 0
+                batch.logits[0] = 1
+
+                if llama_decode(dCtx, batch) != 0 { break }
+                nPastDraft += 1
+
+                guard let dLogits = llama_get_logits_ith(dCtx, 0) else { break }
+                let dVocabSize = Int(llama_vocab_n_tokens(dVocab))
+                var bestId: llama_token = 0
+                var bestLogit: Float = -Float.infinity
+                for tid in 0..<dVocabSize {
+                    let val = dLogits[tid]
+                    if val > bestLogit {
+                        bestLogit = val
+                        bestId = llama_token(tid)
+                    }
+                }
+
+                if llama_vocab_is_eog(dVocab, bestId) { break }
+                draftTokens.append(bestId)
+                dLastToken = bestId
+            }
+
+            let verifyTokens = [curToken] + draftTokens
+            let baseTargetPos = nPast
+            batch.n_tokens = 0
+            for (idx, tok) in verifyTokens.enumerated() {
+                batch.token[idx] = tok
+                batch.pos[idx] = baseTargetPos + Int32(idx)
+                batch.n_seq_id[idx] = 1
+                batch.seq_id[idx]![0] = 0
+                batch.logits[idx] = 1
+                batch.n_tokens += 1
+            }
+
+            if llama_decode(ctx, batch) != 0 { break }
+
+            var nAccepted = 0
+            var nextTargetToken: llama_token = LLAMA_TOKEN_NULL
+
+            for i in 0..<verifyTokens.count {
+                let sampled = llama_sampler_sample(sampler, ctx, Int32(i))
+                llama_sampler_accept(sampler, sampled)
+
+                if i < draftTokens.count && sampled == draftTokens[i] {
+                    if maxTokensLimit > 0 && generatedTokensCount >= maxTokensLimit {
+                        hitTokenLimit = true
+                        break
+                    }
+                    nAccepted += 1
+                    if llama_vocab_is_eog(vocab, sampled) {
+                        nextTargetToken = sampled
+                        break
+                    }
+                    generatedTokensCount += 1
+                    if !skipTokens.contains(sampled) {
+                        let piece = tokenToString(sampled)
+                        if !piece.isEmpty {
+                            let now = DispatchTime.now()
+                            let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                            stepStart = now
+                            fullResponse += piece
+                            onToken(piece, dt)
+                        }
+                    }
+                    if shouldExit() { break }
+                } else {
+                    nextTargetToken = sampled
+                    break
+                }
+            }
+
+            let validTargetPast = baseTargetPos + Int32(nAccepted + 1)
+            let totalDecodedTargetPast = baseTargetPos + Int32(verifyTokens.count)
+            if validTargetPast < totalDecodedTargetPast {
+                let mem = llama_get_memory(ctx)
+                _ = llama_memory_seq_rm(mem, 0, validTargetPast, totalDecodedTargetPast)
+            }
+            nPast = validTargetPast
+
+            let unacceptedDrafts = draftTokens.count - nAccepted
+            if unacceptedDrafts > 0 {
+                let dMem = llama_get_memory(dCtx)
+                let newDraftPast = max(0, nPastDraft - Int32(unacceptedDrafts))
+                _ = llama_memory_seq_rm(dMem, 0, newDraftPast, nPastDraft)
+                nPastDraft = newDraftPast
+            }
+
+            if hitTokenLimit || nextTargetToken == LLAMA_TOKEN_NULL { break }
+            curToken = nextTargetToken
+        }
+
+        if shouldExit() || hitTokenLimit {
+            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            closeInterruptedAssistantTurnInCache(
+                ctx: ctx,
+                vocab: vocab,
+                hasUnclosedThink: hasUnclosedThink,
+                batch: &batch
+            )
+        }
+
+        onComplete(fullResponse)
+    }
+
+    @discardableResult
+    public func Predict(
+        _ prompt: String,
+        _ tokenCallback: @escaping (String, Double) -> Bool,
+        system_prompt: String? = nil,
+        img_path: String? = nil,
+        max_tokens: Int32? = nil
+    ) throws -> String {
+        var stoppedByCallback = false
+        var collected = ""
+        generate(
+            prompt: prompt,
+            systemPrompt: system_prompt,
+            maxTokens: max_tokens,
+            shouldExit: { stoppedByCallback },
+            onToken: { str, dt in
+                collected += str
+                if tokenCallback(str, dt) {
+                    stoppedByCallback = true
+                }
+            },
+            onComplete: { _ in }
+        )
+        return collected
+    }
+
+    public func generate(
+        prompt: String,
+        systemPrompt: String?,
+        maxTokens: Int32? = nil,
+        shouldExit: @escaping () -> Bool,
+        onToken: @escaping (String, Double) -> Void,
+        onComplete: @escaping (String) -> Void
+    ) {
+        guard let ctx = context, let vocab = vocab else {
+            onComplete("")
+            return
+        }
+
+        let resolvedMaxTokens = maxTokens ?? contextParams.n_predict
+        utf8CarryBuffer.removeAll(keepingCapacity: true)
+        let formattedPrompt = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
+        let addBos = (nPast == 0) && contextParams.add_bos_token
+        let promptTokens = tokenize(
+            text: formattedPrompt,
+            addBos: addBos,
+            parseSpecial: contextParams.parse_special_tokens
+        )
+
+        guard !promptTokens.isEmpty else {
+            onComplete("")
+            return
+        }
+
+        shiftContextIfNeeded(incomingTokensCount: Int32(promptTokens.count))
+
+        let batchSize = Int(max(contextParams.n_batch, 32))
+        var batch = llama_batch_init(Int32(batchSize), 0, 1)
+        defer { llama_batch_free(batch) }
+
+        if !decodeTokensChunked(
+            ctx: ctx,
+            tokens: promptTokens,
+            startPos: &nPast,
+            batch: &batch,
+            batchSize: batchSize,
+            logitsOnLastOnly: true,
+            shouldExit: shouldExit
+        ) {
+            onComplete("")
+            return
+        }
+        _ = evalCallback?(0)
+
+        guard let sampler = buildSamplerChain() else {
+            onComplete("")
+            return
+        }
+        defer { llama_sampler_free(sampler) }
+
+        // 1. Speculative Decoding (External Draft model path)
+        if let dCtx = draftContext, let dVocab = draftVocab, contextParams.draft_n_max > 0 {
+            let dMem = llama_get_memory(dCtx)
+            llama_memory_clear(dMem, true)
+            nPastDraft = 0
+
+            if decodeTokensChunked(
+                ctx: dCtx,
+                tokens: promptTokens,
+                startPos: &nPastDraft,
+                batch: &batch,
+                batchSize: batchSize,
+                logitsOnLastOnly: true,
+                shouldExit: shouldExit
+            ) {
+                runSpeculativeLoop(
+                    ctx: ctx,
+                    vocab: vocab,
+                    dCtx: dCtx,
+                    dVocab: dVocab,
+                    sampler: sampler,
+                    batch: &batch,
+                    batchSize: batchSize,
+                    maxTokensLimit: resolvedMaxTokens,
+                    shouldExit: shouldExit,
+                    onToken: onToken,
+                    onComplete: onComplete
+                )
+                return
+            }
+        }
+
+        // 2. Native Multi-Token Prediction (встроенные MTP-слои внутри GGUF без внешнего draft-файла)
+        // Внимание: для Qwen3.5-4B-DeepThought-STEM при точных расчётах используем стандартный авторегрессионный цикл,
+        // пока MTP-слоты логитов не настроены на уровне графа llama_context, чтобы исключить чтение смещённых логитов.
+        if false && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
+            runNativeMTPLoop(
+                ctx: ctx,
+                vocab: vocab,
+                sampler: sampler,
+                batch: &batch,
+                batchSize: batchSize,
+                maxTokensLimit: resolvedMaxTokens,
+                shouldExit: shouldExit,
+                onToken: onToken,
+                onComplete: onComplete
+            )
+            return
+        }
+
+        // 3. Standard autoregressive decoding loop
+        let nCtx = Int32(llama_n_ctx(ctx))
+        var fullResponse = ""
+        var generatedTokensCount: Int32 = 0
+        var hitTokenLimit = false
+        var stepStart = DispatchTime.now()
+
+        while nPast < nCtx - 4 {
+            if shouldExit() { break }
+            if resolvedMaxTokens > 0 && generatedTokensCount >= resolvedMaxTokens {
+                hitTokenLimit = true
+                break
+            }
+
+            let newTokenId = llama_sampler_sample(sampler, ctx, -1)
+            llama_sampler_accept(sampler, newTokenId)
+
+            if llama_vocab_is_eog(vocab, newTokenId) {
+                decodeSingleTokenIntoCache(ctx: ctx, token: newTokenId, pos: &nPast, batch: &batch)
+                break
+            }
+
+            generatedTokensCount += 1
+            if !skipTokens.contains(newTokenId) {
+                let piece = tokenToString(newTokenId)
+                if !piece.isEmpty {
+                    let now = DispatchTime.now()
+                    let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
+                    stepStart = now
+                    fullResponse += piece
+                    onToken(piece, dt)
+                }
+            }
+
+            if shouldExit() { break }
+            if resolvedMaxTokens > 0 && generatedTokensCount >= resolvedMaxTokens {
+                hitTokenLimit = true
+                break
+            }
+
+            batch.n_tokens = 1
+            batch.token[0] = newTokenId
+            batch.pos[0] = nPast
+            batch.n_seq_id[0] = 1
+            batch.seq_id[0]![0] = 0
+            batch.logits[0] = 1
+
+            if llama_decode(ctx, batch) != 0 { break }
+            nPast += 1
+        }
+
+        if shouldExit() || hitTokenLimit {
+            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            closeInterruptedAssistantTurnInCache(
+                ctx: ctx,
+                vocab: vocab,
+                hasUnclosedThink: hasUnclosedThink,
+                batch: &batch
+            )
+        }
+
+        onComplete(fullResponse)
     }
 }
