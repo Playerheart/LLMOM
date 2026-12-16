@@ -50,16 +50,55 @@ struct ChatListView: View {
         if is_first_run() {
             create_demo_chat()
         }
-        self.chats_previews = get_chats_list() ?? []
+        let previousEditingFile = editingChatFile
+        let updatedList = get_chats_list() ?? []
+        self.chats_previews = updatedList
+
+        if !previousEditingFile.isEmpty,
+           !updatedList.contains(where: { $0["chat"] == previousEditingFile }),
+           let currentChat = chat_selection?["chat"],
+           !currentChat.isEmpty,
+           currentChat != previousEditingFile {
+            ChatMemoryManager.shared.renameMemory(from: previousEditingFile, to: currentChat)
+        }
+
+        if let selectedChatFile = chat_selection?["chat"],
+           let updatedSelected = updatedList.first(where: { $0["chat"] == selectedChatFile }) {
+            self.chat_selection = updatedSelected
+            if let updatedTitle = updatedSelected["title"], !updatedTitle.isEmpty {
+                self.title = updatedTitle
+            }
+            if let updatedModel = updatedSelected["model"], !updatedModel.isEmpty {
+                self.model_name = updatedModel
+            }
+            aiChatModel.updateChatTarget(chatName: selectedChatFile)
+        }
+    }
+
+    private func cleanupDeletedChats(_ chats: [Dictionary<String, String>]) {
+        var closedActiveChat = false
+        for chat in chats {
+            guard let chatFile = chat["chat"], !chatFile.isEmpty else { continue }
+            ChatMemoryManager.shared.deleteMemory(for: chatFile)
+            if chat_selection?["chat"] == chatFile || aiChatModel.chat_name == chatFile {
+                chat_selection = nil
+                closedActiveChat = true
+            }
+        }
+        if closedActiveChat {
+            close_chat()
+        }
     }
 
     func Delete(at offsets: IndexSet) {
         let chatsToDelete = offsets.map { self.filteredChats[$0] }
+        cleanupDeletedChats(chatsToDelete)
         _ = deleteChats(chatsToDelete)
         refresh_chat_list()
     }
 
     func Delete(at elem: Dictionary<String, String>) {
+        cleanupDeletedChats([elem])
         _ = deleteChats([elem])
         self.chats_previews.removeAll(where: { $0 == elem })
         refresh_chat_list()
@@ -79,54 +118,9 @@ struct ChatListView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            List(selection: $chat_selection) {
-                ForEach(filteredChats, id: \.self) { chat_preview in
-                    NavigationLink(value: chat_preview) {
-                        ChatItem(
-                            chatImage: chat_preview["icon"] ?? "bubble.left.and.bubble.right.fill",
-                            chatTitle: chat_preview["title"] ?? "",
-                            message: chat_preview["message"] ?? "",
-                            time: chat_preview["time"] ?? "",
-                            model: chat_preview["model"] ?? "",
-                            chat: chat_preview["chat"] ?? "",
-                            model_size: chat_preview["model_size"] ?? "",
-                            model_name: $model_name,
-                            title: $title,
-                            close_chat: close_chat
-                        )
-                        .contextMenu {
-                            if let chatFile = chat_preview["chat"] {
-                                Button {
-                                    openChatSettings(for: chatFile)
-                                } label: {
-                                    Label("settingsHeader.title.edit", systemImage: "slider.horizontal.3")
-                                }
-                            }
-                            Button {
-                                Duplicate(at: chat_preview)
-                            } label: {
-                                Label("chat.list.duplicate", systemImage: "doc.on.doc")
-                            }
-                            Button(role: .destructive) {
-                                Delete(at: chat_preview)
-                            } label: {
-                                Label("chat.list.remove", systemImage: "trash")
-                            }
-                        }
-                    }
-                }
-                .onDelete(perform: Delete)
-            }
-            .frame(maxHeight: .infinity)
-            .searchable(text: $searchText)
-#if os(macOS)
-            .listStyle(.sidebar)
-#else
-            .listStyle(InsetListStyle())
-#endif
-
             if chats_previews.isEmpty {
-                VStack(spacing: 10) {
+                Spacer()
+                VStack(spacing: 12) {
                     Button {
                         editingChatFile = ""
                         toggleAddChat = true
@@ -141,16 +135,75 @@ struct ChatListView: View {
                     .controlSize(.large)
                     Text("chat.list.startNew")
                         .font(.title3)
-                        .frame(maxWidth: .infinity)
+                        .multilineTextAlignment(.center)
                 }
-                .opacity(0.5)
+                .opacity(0.6)
                 .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.bottom, 40)
+                .padding(.horizontal, 24)
+                Spacer()
+            } else {
+                List(selection: $chat_selection) {
+                    ForEach(filteredChats, id: \.self) { chat_preview in
+                        NavigationLink(value: chat_preview) {
+                            ChatItem(
+                                chatImage: chat_preview["icon"] ?? "bubble.left.and.bubble.right.fill",
+                                chatTitle: chat_preview["title"] ?? "",
+                                message: chat_preview["message"] ?? "",
+                                time: chat_preview["time"] ?? "",
+                                model: chat_preview["model"] ?? "",
+                                chat: chat_preview["chat"] ?? "",
+                                model_size: chat_preview["model_size"] ?? "",
+                                model_name: $model_name,
+                                title: $title,
+                                close_chat: close_chat
+                            )
+                            .contextMenu {
+                                if let chatFile = chat_preview["chat"] {
+                                    Button {
+                                        openChatSettings(for: chatFile)
+                                    } label: {
+                                        Label("settingsHeader.title.edit", systemImage: "slider.horizontal.3")
+                                    }
+                                }
+                                Button {
+                                    Duplicate(at: chat_preview)
+                                } label: {
+                                    Label("chat.list.duplicate", systemImage: "doc.on.doc")
+                                }
+                                Button(role: .destructive) {
+                                    Delete(at: chat_preview)
+                                } label: {
+                                    Label("chat.list.remove", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                    .onDelete(perform: Delete)
+                }
+                .frame(maxHeight: .infinity)
+                .searchable(text: $searchText)
+#if os(macOS)
+                .listStyle(.sidebar)
+#else
+                .listStyle(InsetListStyle())
+#endif
             }
         }
-        .task {
+        .onAppear {
             after_chat_edit = refresh_chat_list
             refresh_chat_list()
+        }
+        .onChange(of: chat_selection) { newSelection in
+            guard let newChat = newSelection?["chat"], !newChat.isEmpty else { return }
+            if aiChatModel.chat_name != newChat {
+                aiChatModel.updateChatTarget(chatName: newChat)
+            }
+            if let matchedModel = newSelection?["model"], !matchedModel.isEmpty {
+                self.model_name = matchedModel
+            }
+            if let matchedTitle = newSelection?["title"], !matchedTitle.isEmpty {
+                self.title = matchedTitle
+            }
         }
         .onChange(of: aiChatModel.chat_name) { newChatName in
             guard !newChatName.isEmpty, newChatName != "Not selected" else { return }
@@ -196,7 +249,9 @@ struct ChatListView: View {
                 .frame(minWidth: 420, minHeight: 620)
 #endif
         }
-        .sheet(isPresented: $toggleAddChat) {
+        .sheet(isPresented: $toggleAddChat, onDismiss: {
+            editingChatFile = ""
+        }) {
             if edit_chat_dialog {
                 ChatSettingsView(
                     add_chat_dialog: $toggleAddChat,
