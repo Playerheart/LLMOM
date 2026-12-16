@@ -1,3 +1,8 @@
+//
+//  LLaMa.swift
+//  LLMFarm
+//
+
 import Foundation
 import Darwin
 import llama
@@ -58,6 +63,9 @@ public final class LLaMa {
 
     public var nPast: Int32 = 0
     public var skipTokens: Set<llama_token> = []
+
+    /// Подпись для сохранения системного KV-префикса на первом ходе (до декодирования сообщений пользователя)
+    public var pendingPrefixSnapshotSignature: String = ""
 
     public var modelLoadProgressCallback: ((Float) -> Bool)? = nil
     public var modelLoadCompleteCallback: ((String) -> Void)? = nil
@@ -133,6 +141,7 @@ public final class LLaMa {
         vocab = nil
         nPast = 0
         lastAppliedSystemPrompt = ""
+        pendingPrefixSnapshotSignature = ""
         turnStartPositions.removeAll()
         utf8CarryBuffer.removeAll(keepingCapacity: true)
     }
@@ -269,6 +278,10 @@ public final class LLaMa {
     }
 
     private func resolveDraftModelFullPath() -> String? {
+        guard contextParams.use_mtp else {
+            return nil
+        }
+
         if let raw = contextParams.draft_model_path, !raw.isEmpty {
             if FileManager.default.fileExists(atPath: raw) {
                 return raw
@@ -282,8 +295,7 @@ public final class LLaMa {
         }
 
         // Автоподбор локальной Draft-модели на устройствах с 12 ГБ RAM (iPhone Air / Pro)
-        guard contextParams.use_mtp,
-              ProcessInfo.processInfo.physicalMemory >= 10_500_000_000 else {
+        guard ProcessInfo.processInfo.physicalMemory >= 10_500_000_000 else {
             return nil
         }
         let mainURL = URL(fileURLWithPath: modelPath)
@@ -504,7 +516,7 @@ public final class LLaMa {
         }
     }
 
-    // MARK: - NVMe KV-кэш снимки для статического префикса (System Prompt + RAG-паспорта)
+    // MARK: - NVMe KV-кэш снимки для статического системного префикса (без утечки истории ходов)
 
     private func prefixSnapshotURL(for signature: String) -> URL? {
         guard !signature.isEmpty,
@@ -514,7 +526,7 @@ public final class LLaMa {
         let dir = cachesDir.appendingPathComponent("LLMFarmPrefixCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let modelTag = URL(fileURLWithPath: modelPath).deletingPathExtension().lastPathComponent
-        let safeName = "\(modelTag)_\(signature).kvbin"
+        let safeName = "\(modelTag)_sys_\(signature).kvbin"
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
         return dir.appendingPathComponent(safeName)
@@ -557,7 +569,7 @@ public final class LLaMa {
 
         guard activePrefixCacheSignature != signature,
               let ctx = context,
-              nPast >= 32,
+              nPast >= 16,
               nPast <= Int32(contextParams.context) / 2,
               let fileURL = prefixSnapshotURL(for: signature) else {
             return
@@ -771,6 +783,18 @@ public final class LLaMa {
                     lastAppliedSystemPrompt = sys
                     let cleanTail = formatted.hasPrefix("\n") ? String(formatted.dropFirst()) : formatted
                     formatted = "<|im_start|>system\n\(sys)<|im_end|>\n\(cleanTail)"
+                }
+            } else if formatted.contains("<|start_header_id|>user<|end_header_id|>") {
+                formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
+                if nPast == 0 || sys != lastAppliedSystemPrompt {
+                    lastAppliedSystemPrompt = sys
+                    let sysBlock = "<|start_header_id|>system<|end_header_id|>\n\n\(sys)<|eot_id|>"
+                    if formatted.hasPrefix("<|begin_of_text|>") {
+                        let tail = String(formatted.dropFirst("<|begin_of_text|>".count))
+                        formatted = "<|begin_of_text|>\(sysBlock)\(tail)"
+                    } else {
+                        formatted = "\(sysBlock)\(formatted)"
+                    }
                 }
             } else if formatted.contains("<｜User｜>") || formatted.contains("<|User|>") {
                 let effectiveUser = (nPast == 0 || sys != lastAppliedSystemPrompt)
@@ -1092,6 +1116,7 @@ public final class LLaMa {
         batch: inout llama_batch,
         batchSize: Int,
         maxTokensLimit: Int32,
+        promptStartsInThink: Bool,
         shouldExit: () -> Bool,
         onToken: (String, Double) -> Void,
         onComplete: (String) -> Void
@@ -1229,7 +1254,7 @@ public final class LLaMa {
         }
 
         if shouldExit() || hitTokenLimit {
-            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            let hasUnclosedThink = (fullResponse.contains("<think>") || promptStartsInThink) && !fullResponse.contains("</think>")
             closeInterruptedAssistantTurnInCache(
                 ctx: ctx,
                 vocab: vocab,
@@ -1250,6 +1275,7 @@ public final class LLaMa {
         batch: inout llama_batch,
         batchSize: Int,
         maxTokensLimit: Int32,
+        promptStartsInThink: Bool,
         shouldExit: () -> Bool,
         onToken: (String, Double) -> Void,
         onComplete: (String) -> Void
@@ -1257,6 +1283,7 @@ public final class LLaMa {
         let nCtx = Int32(llama_n_ctx(ctx))
         let dCtxLen = Int32(llama_n_ctx(dCtx))
         let nDraftMax = min(Int(max(contextParams.draft_n_max, 1)), max(1, batchSize - 2))
+        let minDraftProb = max(0.0, min(contextParams.draft_p_min, 0.99))
 
         var fullResponse = ""
         var generatedTokensCount: Int32 = 0
@@ -1331,6 +1358,18 @@ public final class LLaMa {
                 }
 
                 if llama_vocab_is_eog(dVocab, bestId) { break }
+
+                if minDraftProb > 0.0 {
+                    var sumExp: Float = 0.0
+                    for tid in 0..<dVocabSize {
+                        sumExp += expf(dLogits[tid] - bestLogit)
+                    }
+                    let topProb = sumExp > 0.0 ? (1.0 / sumExp) : 0.0
+                    if topProb < minDraftProb {
+                        break
+                    }
+                }
+
                 draftTokens.append(bestId)
                 dLastToken = bestId
             }
@@ -1415,7 +1454,7 @@ public final class LLaMa {
         }
 
         if shouldExit() || hitTokenLimit {
-            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            let hasUnclosedThink = (fullResponse.contains("<think>") || promptStartsInThink) && !fullResponse.contains("</think>")
             closeInterruptedAssistantTurnInCache(
                 ctx: ctx,
                 vocab: vocab,
@@ -1469,11 +1508,52 @@ public final class LLaMa {
         let resolvedMaxTokens = maxTokens ?? contextParams.n_predict
         utf8CarryBuffer.removeAll(keepingCapacity: true)
 
+        let batchSize = Int(max(contextParams.n_batch, 32))
+        var batch = llama_batch_init(Int32(batchSize), 0, 1)
+        defer { llama_batch_free(batch) }
+
+        // Если это первый ход (nPast == 0) и задана подпись префикса, прогреваем и сохраняем
+        // на NVMe ТОЛЬКО токены системного промпта (без пользовательских сообщений и истории).
+        let pendingSig = pendingPrefixSnapshotSignature
+        pendingPrefixSnapshotSignature = ""
+        if nPast == 0,
+           !pendingSig.isEmpty,
+           let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sys.isEmpty {
+            let fullFirstTurn = formatPrompt(userPrompt: prompt, systemPrompt: sys)
+            nPast = 1
+            let userOnlyTurn = formatPrompt(userPrompt: prompt, systemPrompt: sys)
+            nPast = 0
+            lastAppliedSystemPrompt = ""
+
+            if fullFirstTurn.count > userOnlyTurn.count && fullFirstTurn.hasSuffix(userOnlyTurn) {
+                let systemOnlyText = String(fullFirstTurn.dropLast(userOnlyTurn.count))
+                let sysTokens = tokenize(
+                    text: systemOnlyText,
+                    addBos: contextParams.add_bos_token,
+                    parseSpecial: contextParams.parse_special_tokens
+                )
+                if !sysTokens.isEmpty && decodeTokensChunked(
+                    ctx: ctx,
+                    tokens: sysTokens,
+                    startPos: &nPast,
+                    batch: &batch,
+                    batchSize: batchSize,
+                    logitsOnLastOnly: false,
+                    shouldExit: shouldExit
+                ) {
+                    lastAppliedSystemPrompt = sys
+                    turnStartPositions = [0, nPast]
+                    savePrefixSnapshot(signature: pendingSig)
+                }
+            }
+        }
+
         // Оцениваем длину промпта и при необходимости выполняем выровненный по границам реплик сдвиг KV-кэша
         // до форматирования, чтобы при вытеснении старых сообщений заново подставился актуальный systemPrompt.
-        let preliminaryFormatted = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
+        var effectiveFormatted = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
         let preliminaryTokens = tokenize(
-            text: preliminaryFormatted,
+            text: effectiveFormatted,
             addBos: (nPast == 0) && contextParams.add_bos_token,
             parseSpecial: contextParams.parse_special_tokens
         )
@@ -1491,9 +1571,9 @@ public final class LLaMa {
 
         let promptTokens: [llama_token]
         if lastAppliedSystemPrompt != prevApplied && !prevApplied.isEmpty {
-            let refreshedFormatted = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
+            effectiveFormatted = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
             promptTokens = tokenize(
-                text: refreshedFormatted,
+                text: effectiveFormatted,
                 addBos: (nPast == 0) && contextParams.add_bos_token,
                 parseSpecial: contextParams.parse_special_tokens
             )
@@ -1506,16 +1586,15 @@ public final class LLaMa {
             return
         }
 
+        let trimmedFormatted = effectiveFormatted.trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptStartsInThink = trimmedFormatted.hasSuffix("<think>")
+
         contextLock.lock()
         let nPastBeforeTurn = nPast
         if turnStartPositions.last != nPastBeforeTurn {
             turnStartPositions.append(nPastBeforeTurn)
         }
         contextLock.unlock()
-
-        let batchSize = Int(max(contextParams.n_batch, 32))
-        var batch = llama_batch_init(Int32(batchSize), 0, 1)
-        defer { llama_batch_free(batch) }
 
         if !decodeTokensChunked(
             ctx: ctx,
@@ -1565,6 +1644,7 @@ public final class LLaMa {
                     batch: &batch,
                     batchSize: batchSize,
                     maxTokensLimit: resolvedMaxTokens,
+                    promptStartsInThink: promptStartsInThink,
                     shouldExit: shouldExit,
                     onToken: onToken,
                     onComplete: onComplete
@@ -1582,6 +1662,7 @@ public final class LLaMa {
                 batch: &batch,
                 batchSize: batchSize,
                 maxTokensLimit: resolvedMaxTokens,
+                promptStartsInThink: promptStartsInThink,
                 shouldExit: shouldExit,
                 onToken: onToken,
                 onComplete: onComplete
@@ -1657,7 +1738,7 @@ public final class LLaMa {
         }
 
         if shouldExit() || hitTokenLimit {
-            let hasUnclosedThink = fullResponse.contains("<think>") && !fullResponse.contains("</think>")
+            let hasUnclosedThink = (fullResponse.contains("<think>") || promptStartsInThink) && !fullResponse.contains("</think>")
             closeInterruptedAssistantTurnInCache(
                 ctx: ctx,
                 vocab: vocab,
