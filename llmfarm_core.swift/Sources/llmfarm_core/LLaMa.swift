@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import llama
 
 private final class ProgressCallbackBox {
@@ -32,19 +33,20 @@ public final class LLaMa {
     public var nPastDraft: Int32 = 0
     public private(set) var hasNativeMTPLayers: Bool = false
     public private(set) var nativeMTPHeadCount: Int32 = 0
+    private let isNativeMTPEnabled: Bool = false
 
     public var isDraftMTPActive: Bool {
         if draftContext != nil && contextParams.draft_n_max > 0 {
             return true
         }
-        return hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0
+        return isNativeMTPEnabled && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0
     }
 
     public var speculativeModeDescription: String {
         if draftContext != nil && contextParams.draft_n_max > 0 {
             return "draft-model"
         }
-        if hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
+        if isNativeMTPEnabled && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
             return "native-mtp"
         }
         return "off"
@@ -64,6 +66,10 @@ public final class LLaMa {
     private var loadedLoraAdapters: [OpaquePointer] = []
     private var utf8CarryBuffer: [UInt8] = []
     private var lastAppliedSystemPrompt: String = ""
+    private var activePrefixCacheSignature: String = ""
+    /// Точные позиции начала каждого хода в KV-кэше для сдвига контекста без разрезания сообщений пополам
+    private var turnStartPositions: [Int32] = []
+    private let contextLock = NSRecursiveLock()
 
     private static var backendInitialized: Bool = false
     private static let backendLock = NSLock()
@@ -95,6 +101,9 @@ public final class LLaMa {
     }
 
     public func unload() {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
         for adapter in loadedLoraAdapters {
             llama_adapter_lora_free(adapter)
         }
@@ -124,10 +133,14 @@ public final class LLaMa {
         vocab = nil
         nPast = 0
         lastAppliedSystemPrompt = ""
+        turnStartPositions.removeAll()
         utf8CarryBuffer.removeAll(keepingCapacity: true)
     }
 
     public func rewindContext(toPos targetPos: Int32) {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
         utf8CarryBuffer.removeAll(keepingCapacity: true)
         let clampedPos = max(0, min(targetPos, nPast))
         if clampedPos == 0 {
@@ -137,6 +150,7 @@ public final class LLaMa {
             }
             nPast = 0
             lastAppliedSystemPrompt = ""
+            turnStartPositions.removeAll()
             if let dCtx = draftContext {
                 let dMem = llama_get_memory(dCtx)
                 llama_memory_clear(dMem, true)
@@ -151,6 +165,7 @@ public final class LLaMa {
             _ = llama_memory_seq_rm(mem, 0, clampedPos, nPast)
         }
         nPast = clampedPos
+        turnStartPositions.removeAll { $0 >= clampedPos }
         if let dCtx = draftContext {
             let dMem = llama_get_memory(dCtx)
             if clampedPos < nPastDraft {
@@ -173,7 +188,29 @@ public final class LLaMa {
         }
     }
 
-    private func optimalThreadCount() -> Int32 {
+    /// Определяет количество физических производительных P-ядер Apple Silicon через sysctl
+    private func physicalPerformanceCoreCount() -> Int {
+        var perfCores: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &perfCores, &size, nil, 0) == 0 && perfCores > 0 {
+            return Int(perfCores)
+        }
+        let total = ProcessInfo.processInfo.activeProcessorCount
+        return max(2, min(total / 2, 4))
+    }
+
+    /// Потоки для фазы пошаговой генерации (Decode): упирается в шину памяти, поэтому оптимально использовать P-ядра
+    /// без синхронизационных барьеров с медленными E-ядрами.
+    private func optimalDecodeThreadCount() -> Int32 {
+        if contextParams.numberOfThreads > 0 {
+            return contextParams.numberOfThreads
+        }
+        let perfCores = physicalPerformanceCoreCount()
+        return Int32(max(2, min(perfCores, 4)))
+    }
+
+    /// Потоки для пакетной обработки промпта и RAG-контекста (Prefill): использует максимум доступных ядер.
+    private func optimalBatchThreadCount() -> Int32 {
         if contextParams.numberOfThreads > 0 {
             return contextParams.numberOfThreads
         }
@@ -197,7 +234,6 @@ public final class LLaMa {
         #endif
     }
 
-    /// Определяет наличие встроенных MTP-слоёв (nextn_predict_layers) и число голов предсказания
     private func detectNativeMTPInLoadedModel(_ mdl: OpaquePointer) -> (supported: Bool, heads: Int32) {
         let metaCount = llama_model_meta_count(mdl)
         var keyBuf = [CChar](repeating: 0, count: 256)
@@ -233,17 +269,45 @@ public final class LLaMa {
     }
 
     private func resolveDraftModelFullPath() -> String? {
-        guard let raw = contextParams.draft_model_path, !raw.isEmpty else { return nil }
-        if FileManager.default.fileExists(atPath: raw) {
-            return raw
-        }
-        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            let candidate = docs.appendingPathComponent("models").appendingPathComponent(raw).path
-            if FileManager.default.fileExists(atPath: candidate) {
-                return candidate
+        if let raw = contextParams.draft_model_path, !raw.isEmpty {
+            if FileManager.default.fileExists(atPath: raw) {
+                return raw
+            }
+            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let candidate = docs.appendingPathComponent("models").appendingPathComponent(raw).path
+                if FileManager.default.fileExists(atPath: candidate) {
+                    return candidate
+                }
             }
         }
-        return nil
+
+        // Автоподбор локальной Draft-модели на устройствах с 12 ГБ RAM (iPhone Air / Pro)
+        guard contextParams.use_mtp,
+              ProcessInfo.processInfo.physicalMemory >= 10_500_000_000 else {
+            return nil
+        }
+        let mainURL = URL(fileURLWithPath: modelPath)
+        let mainLower = mainURL.lastPathComponent.lowercased()
+        let folderURL = mainURL.deletingLastPathComponent()
+        let sizeMarkers = ["0.5b", "0.6b", "1b", "1.5b", "draft"]
+        guard !sizeMarkers.contains(where: { mainLower.contains($0) }),
+              let files = try? FileManager.default.contentsOfDirectory(atPath: folderURL.path) else {
+            return nil
+        }
+        let families = ["qwen3", "qwen2.5", "qwen2", "llama-3", "llama3", "gemma-3", "gemma3", "deepseek"]
+        let family = families.first { mainLower.contains($0) }
+
+        let match = files.sorted().first { item in
+            let lower = item.lowercased()
+            guard lower.hasSuffix(".gguf"),
+                  lower != mainLower,
+                  !lower.contains("mmproj"),
+                  sizeMarkers.contains(where: { lower.contains($0) }) else {
+                return false
+            }
+            return family == nil || lower.contains(family!)
+        }
+        return match.map { folderURL.appendingPathComponent($0).path }
     }
 
     private func loadDraftModelIfConfigured() {
@@ -258,12 +322,13 @@ public final class LLaMa {
         }
 
         var dcparams = llama_context_default_params()
-        let threads = optimalThreadCount()
+        let decodeThreads = optimalDecodeThreadCount()
+        let batchThreads = optimalBatchThreadCount()
         dcparams.n_ctx = UInt32(max(contextParams.context, 512))
         dcparams.n_batch = UInt32(max(contextParams.n_batch, 32))
         dcparams.n_ubatch = UInt32(max(min(contextParams.n_ubatch, 256), 32))
-        dcparams.n_threads = threads
-        dcparams.n_threads_batch = threads
+        dcparams.n_threads = decodeThreads
+        dcparams.n_threads_batch = batchThreads
         dcparams.flash_attn_type = contextParams.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
         dcparams.type_k = GGML_TYPE_Q8_0
         dcparams.type_v = GGML_TYPE_Q8_0
@@ -286,7 +351,6 @@ public final class LLaMa {
         var mparams = llama_model_default_params()
         mparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
         mparams.load_mode = resolveLoadMode()
-        // Явно разрешаем или отключаем загрузку встроенных MTP-слоёв в GGUF (llama.cpp v1.1.1)
         mparams.load_mtp = contextParams.use_mtp
 
         var progressBoxPtr: UnsafeMutableRawPointer? = nil
@@ -320,18 +384,18 @@ public final class LLaMa {
         self.nativeMTPHeadCount = self.hasNativeMTPLayers ? mtpInfo.heads : 0
 
         var cparams = llama_context_default_params()
-        let threads = optimalThreadCount()
+        let decodeThreads = optimalDecodeThreadCount()
+        let batchThreads = optimalBatchThreadCount()
         cparams.n_ctx = UInt32(max(contextParams.context, 512))
         cparams.n_batch = UInt32(max(contextParams.n_batch, 32))
-        // На iOS ограничиваем n_ubatch до 256 для снижения пиковых scratch-буферов Metal без потери скорости генерации
         #if os(iOS)
         let resolvedUbatch = min(contextParams.n_ubatch, 256)
         #else
         let resolvedUbatch = contextParams.n_ubatch
         #endif
         cparams.n_ubatch = UInt32(max(resolvedUbatch, 32))
-        cparams.n_threads = threads
-        cparams.n_threads_batch = threads
+        cparams.n_threads = decodeThreads
+        cparams.n_threads_batch = batchThreads
         cparams.flash_attn_type = contextParams.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
 
         let cacheType = resolveGGMLCacheType(contextParams.kv_cache_type)
@@ -346,6 +410,7 @@ public final class LLaMa {
         }
         self.context = loadedCtx
         self.nPast = 0
+        self.turnStartPositions.removeAll()
 
         loadDraftModelIfConfigured()
         applyLoraAdapters()
@@ -390,6 +455,9 @@ public final class LLaMa {
     }
 
     public func save_state() {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
         guard contextParams.save_load_state,
               !contextParams.state_dump_path.isEmpty,
               let ctx = context,
@@ -403,6 +471,9 @@ public final class LLaMa {
     }
 
     private func restoreStateIfNeeded() {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
         guard contextParams.save_load_state,
               !contextParams.state_dump_path.isEmpty,
               FileManager.default.fileExists(atPath: contextParams.state_dump_path),
@@ -419,6 +490,92 @@ public final class LLaMa {
         )
         if ok && nTokenCountOut > 0 {
             self.nPast = Int32(nTokenCountOut)
+            self.turnStartPositions = [0, self.nPast]
+        }
+    }
+
+    // MARK: - NVMe KV-кэш снимки для статического префикса (System Prompt + RAG-паспорта)
+
+    private func prefixSnapshotURL(for signature: String) -> URL? {
+        guard !signature.isEmpty,
+              let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = cachesDir.appendingPathComponent("LLMFarmPrefixCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let modelTag = URL(fileURLWithPath: modelPath).deletingPathExtension().lastPathComponent
+        let safeName = "\(modelTag)_\(signature).kvbin"
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        return dir.appendingPathComponent(safeName)
+    }
+
+    @discardableResult
+    public func restorePrefixSnapshot(signature: String, systemPrompt: String) -> Bool {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
+        guard nPast == 0,
+              let ctx = context,
+              let fileURL = prefixSnapshotURL(for: signature),
+              FileManager.default.fileExists(atPath: fileURL.path) else {
+            return false
+        }
+
+        var tokensOut = [llama_token](repeating: 0, count: Int(contextParams.context))
+        var nTokenCountOut: Int = 0
+        let ok = llama_state_load_file(
+            ctx,
+            fileURL.path,
+            &tokensOut,
+            tokensOut.count,
+            &nTokenCountOut
+        )
+        if ok && nTokenCountOut > 0 && Int32(nTokenCountOut) < Int32(contextParams.context) - 256 {
+            self.nPast = Int32(nTokenCountOut)
+            self.turnStartPositions = [0, self.nPast]
+            self.lastAppliedSystemPrompt = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.activePrefixCacheSignature = signature
+            return true
+        }
+        return false
+    }
+
+    public func savePrefixSnapshot(signature: String) {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
+        guard activePrefixCacheSignature != signature,
+              let ctx = context,
+              nPast >= 32,
+              nPast <= Int32(contextParams.context) / 2,
+              let fileURL = prefixSnapshotURL(for: signature) else {
+            return
+        }
+
+        var dummyTokens: [llama_token] = [0]
+        if llama_state_save_file(ctx, fileURL.path, &dummyTokens, 0) {
+            activePrefixCacheSignature = signature
+            pruneOldPrefixSnapshots(keepingMax: 6)
+        }
+    }
+
+    private func pruneOldPrefixSnapshots(keepingMax: Int) {
+        guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let dir = cachesDir.appendingPathComponent("LLMFarmPrefixCache", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), items.count > keepingMax else { return }
+
+        let sorted = items.sorted { a, b in
+            let dA = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let dB = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return dA > dB
+        }
+        for stale in sorted.dropFirst(keepingMax) {
+            try? FileManager.default.removeItem(at: stale)
         }
     }
 
@@ -488,13 +645,14 @@ public final class LLaMa {
     public func tokenToString(_ token: llama_token) -> String {
         guard let vocab = vocab else { return "" }
         var buf = [CChar](repeating: 0, count: 64)
-        let len = llama_token_to_piece(vocab, token, &buf, Int32(buf.count), 0, false)
+        let renderSpecial = contextParams.parse_special_tokens
+        let len = llama_token_to_piece(vocab, token, &buf, Int32(buf.count), 0, renderSpecial)
 
         var bytes: [UInt8] = []
         if len < 0 {
             let needed = Int(-len)
             var bigBuf = [CChar](repeating: 0, count: needed + 1)
-            let retry = llama_token_to_piece(vocab, token, &bigBuf, Int32(bigBuf.count), 0, false)
+            let retry = llama_token_to_piece(vocab, token, &bigBuf, Int32(bigBuf.count), 0, renderSpecial)
             if retry > 0 {
                 bytes = bigBuf.prefix(Int(retry)).map { UInt8(bitPattern: $0) }
             }
@@ -540,8 +698,6 @@ public final class LLaMa {
                           let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !sys.isEmpty,
                           sys != lastAppliedSystemPrompt {
-                    // Если роутер переключил роль ассистента посреди диалога (например, со смол-тока на инженера-расчётчика),
-                    // передаём актуальную системную инструкцию для текущего хода, чтобы она не игнорировалась.
                     lastAppliedSystemPrompt = sys
                     cMessages.append(llama_chat_message(
                         role: makeCString("system"),
@@ -593,22 +749,35 @@ public final class LLaMa {
         if formatted.isEmpty {
             formatted = "{{prompt}}"
         }
-        formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
 
         if let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
             if formatted.contains("{{system_prompt}}") {
                 formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: sys)
+                formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
                 lastAppliedSystemPrompt = sys
-            } else if formatted.contains("<|im_start|>user") && (nPast == 0 || sys != lastAppliedSystemPrompt) {
+            } else if formatted.contains("<|im_start|>user") {
+                formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
+                if nPast == 0 || sys != lastAppliedSystemPrompt {
+                    lastAppliedSystemPrompt = sys
+                    let cleanTail = formatted.hasPrefix("\n") ? String(formatted.dropFirst()) : formatted
+                    formatted = "<|im_start|>system\n\(sys)<|im_end|>\n\(cleanTail)"
+                }
+            } else if formatted.contains("<｜User｜>") || formatted.contains("<|User|>") {
+                let effectiveUser = (nPast == 0 || sys != lastAppliedSystemPrompt)
+                    ? "\(sys)\n\n\(userPrompt)"
+                    : userPrompt
                 lastAppliedSystemPrompt = sys
-                let cleanTail = formatted.hasPrefix("\n") ? String(formatted.dropFirst()) : formatted
-                formatted = "<|im_start|>system\n\(sys)<|im_end|>\n\(cleanTail)"
-            } else if nPast == 0 {
+                formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: effectiveUser)
+            } else if nPast == 0 || sys != lastAppliedSystemPrompt {
                 lastAppliedSystemPrompt = sys
+                formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
                 formatted = sys + "\n" + formatted
+            } else {
+                formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
             }
         } else {
             formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: "")
+            formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
         }
 
         return formatted
@@ -618,12 +787,18 @@ public final class LLaMa {
         let sparams = llama_sampler_chain_default_params()
         guard let chain = llama_sampler_chain_init(sparams) else { return nil }
 
-        if let grammarPath = contextParams.grammar_path,
-           !grammarPath.isEmpty,
-           let grammarStr = try? String(contentsOfFile: grammarPath, encoding: .utf8),
-           !grammarStr.isEmpty,
-           let v = vocab {
-            if let grammarSampler = llama_sampler_init_grammar(v, grammarStr, "root") {
+        if let v = vocab {
+            var resolvedGrammar: String? = nil
+            if let inlineGrammar = contextParams.grammar_str, !inlineGrammar.isEmpty {
+                resolvedGrammar = inlineGrammar
+            } else if let grammarPath = contextParams.grammar_path,
+                      !grammarPath.isEmpty,
+                      let fileGrammar = try? String(contentsOfFile: grammarPath, encoding: .utf8),
+                      !fileGrammar.isEmpty {
+                resolvedGrammar = fileGrammar
+            }
+            if let grammarStr = resolvedGrammar,
+               let grammarSampler = llama_sampler_init_grammar(v, grammarStr, "root") {
                 llama_sampler_chain_add(chain, grammarSampler)
             }
         }
@@ -691,29 +866,53 @@ public final class LLaMa {
         return chain
     }
 
-    private func shiftContextIfNeeded(incomingTokensCount: Int32) {
+    /// Сдвигает KV-кэш строго по зафиксированным границам ходов (`turnStartPositions`),
+    /// чтобы не разрезать реплики пополам и гарантировать повторную инъекцию актуального `systemPrompt`.
+    private func shiftContextIfNeeded(incomingTokensCount: Int32, reservedOutputTokens: Int32) {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
         guard let ctx = context else { return }
         let nCtx = Int32(llama_n_ctx(ctx))
-        let safetyMargin: Int32 = 384
+        let desiredReserve = max(384, min(reservedOutputTokens, nCtx / 2))
 
-        if nPast + incomingTokensCount + safetyMargin >= nCtx {
-            let keepPrefix: Int32 = min(256, nPast / 4)
-            let discardCount = max(incomingTokensCount + safetyMargin, (nPast - keepPrefix) / 2)
+        if nPast + incomingTokensCount + desiredReserve >= nCtx {
             let mem = llama_get_memory(ctx)
+            let anchorEnd: Int32
+            if turnStartPositions.count >= 2 && turnStartPositions[1] > 0 && turnStartPositions[1] <= nPast / 3 {
+                anchorEnd = turnStartPositions[1]
+            } else {
+                anchorEnd = min(256, nPast / 4)
+            }
 
-            if discardCount > 0 && keepPrefix + discardCount < nPast {
-                _ = llama_memory_seq_rm(mem, 0, keepPrefix, keepPrefix + discardCount)
-                llama_memory_seq_add(mem, 0, keepPrefix + discardCount, nPast, -discardCount)
-                nPast -= discardCount
+            let targetDiscard = max(incomingTokensCount + desiredReserve, (nPast - anchorEnd) / 2)
+            let rawCutEnd = anchorEnd + targetDiscard
+            let snappedCutEnd = turnStartPositions.first(where: { $0 >= rawCutEnd && $0 < nPast }) ?? rawCutEnd
+            let actualDiscard = snappedCutEnd - anchorEnd
+
+            if actualDiscard > 0 && snappedCutEnd < nPast {
+                _ = llama_memory_seq_rm(mem, 0, anchorEnd, snappedCutEnd)
+                llama_memory_seq_add(mem, 0, snappedCutEnd, nPast, -actualDiscard)
+                nPast -= actualDiscard
+                turnStartPositions = turnStartPositions.compactMap { pos in
+                    if pos <= anchorEnd { return pos }
+                    if pos >= snappedCutEnd { return pos - actualDiscard }
+                    return nil
+                }
+                // Сбрасываем кэш применённой роли, чтобы после вытеснения середины
+                // активная системная инструкция гарантированно подставилась перед следующим ходом.
+                lastAppliedSystemPrompt = ""
             } else {
                 llama_memory_clear(mem, true)
                 nPast = 0
+                turnStartPositions.removeAll()
+                lastAppliedSystemPrompt = ""
             }
         }
 
         if let dCtx = draftContext {
             let dCtxLen = Int32(llama_n_ctx(dCtx))
-            if nPastDraft + incomingTokensCount + safetyMargin >= dCtxLen {
+            if nPastDraft + incomingTokensCount + desiredReserve >= dCtxLen {
                 let dMem = llama_get_memory(dCtx)
                 llama_memory_clear(dMem, true)
                 nPastDraft = 0
@@ -722,6 +921,10 @@ public final class LLaMa {
     }
 
     private func decodeSingleTokenIntoCache(ctx: OpaquePointer, token: llama_token, pos: inout Int32, batch: inout llama_batch) {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
+        guard self.context != nil else { return }
         let nCtx = Int32(llama_n_ctx(ctx))
         guard pos < nCtx - 2 else { return }
         batch.n_tokens = 1
@@ -735,16 +938,22 @@ public final class LLaMa {
         }
     }
 
-    /// Гарантированно закрывает прерванный ход ассистента в KV-кэше (включая незакрытый <think> и токен EOS),
-    /// чтобы следующий запрос пользователя не обрывался мгновенно в 0 токенов.
     private func closeInterruptedAssistantTurnInCache(
         ctx: OpaquePointer,
         vocab: OpaquePointer,
         hasUnclosedThink: Bool,
         batch: inout llama_batch
     ) {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+
+        guard self.context != nil, nPast > 0 else { return }
         if hasUnclosedThink {
-            let closeThinkTokens = tokenize(text: "\n</think>\n", addBos: false, parseSpecial: false)
+            let closeThinkTokens = tokenize(
+                text: "\n</think>\n",
+                addBos: false,
+                parseSpecial: contextParams.parse_special_tokens
+            )
             for tok in closeThinkTokens {
                 decodeSingleTokenIntoCache(ctx: ctx, token: tok, pos: &nPast, batch: &batch)
             }
@@ -768,6 +977,11 @@ public final class LLaMa {
         while idx < tokens.count {
             if shouldExit() { return false }
             let chunkEnd = min(idx + batchSize, tokens.count)
+            contextLock.lock()
+            guard self.context != nil else {
+                contextLock.unlock()
+                return false
+            }
             batch.n_tokens = 0
             for i in idx..<chunkEnd {
                 let pos = Int(batch.n_tokens)
@@ -778,18 +992,20 @@ public final class LLaMa {
                 batch.logits[pos] = (!logitsOnLastOnly || i == tokens.count - 1) ? 1 : 0
                 batch.n_tokens += 1
             }
-            if llama_decode(ctx, batch) != 0 {
+            let decodeStatus = llama_decode(ctx, batch)
+            if decodeStatus == 0 {
+                startPos += Int32(chunkEnd - idx)
+            }
+            contextLock.unlock()
+
+            if decodeStatus != 0 {
                 return false
             }
-            startPos += Int32(chunkEnd - idx)
             idx = chunkEnd
         }
         return true
     }
 
-    /// Извлекает черновые токены из встроенных MTP-голов (nextn_predict_layers) после прохода основной модели.
-    /// В llama.cpp при активном MTP дополнительные логиты голов располагаются в срезах logits_ith(ctx, headIdx)
-    /// и фильтруются по порогу уверенности draft_p_min.
     private func extractNativeMTPDraftTokens(
         ctx: OpaquePointer,
         vocab: OpaquePointer,
@@ -820,7 +1036,6 @@ public final class LLaMa {
                 break
             }
 
-            // Оценка вероятности softmax для отсечения неуверенных черновых токенов (draft_p_min)
             if minProb > 0.0 {
                 var sumExp: Float = 0.0
                 for tid in 0..<nVocab {
@@ -837,8 +1052,6 @@ public final class LLaMa {
         return drafts
     }
 
-    /// Спекулятивный цикл декодирования для встроенных MTP-слоёв (без внешнего draft_model_path).
-    /// Проверяет черновые токены MTP-голов за один батч основного трансформера и откатывает KV-кэш для отклонённых хвостов.
     private func runNativeMTPLoop(
         ctx: OpaquePointer,
         vocab: OpaquePointer,
@@ -862,8 +1075,10 @@ public final class LLaMa {
         var hitTokenLimit = false
         var stepStart = DispatchTime.now()
 
+        contextLock.lock()
         var curToken = llama_sampler_sample(sampler, ctx, -1)
         llama_sampler_accept(sampler, curToken)
+        contextLock.unlock()
         var lastAcceptedLogitIdx: Int32 = 0
 
         while nPast < nCtx - Int32(maxDrafts) - 4 {
@@ -896,7 +1111,7 @@ public final class LLaMa {
                 break
             }
 
-            // Извлекаем предсказания MTP-голов с текущей принятой позиции
+            contextLock.lock()
             let draftTokens = extractNativeMTPDraftTokens(
                 ctx: ctx,
                 vocab: vocab,
@@ -905,7 +1120,6 @@ public final class LLaMa {
                 minProb: minDraftProb
             )
 
-            // Верифицируем [curToken] + draftTokens за один прямой проход модели
             let verifyTokens = [curToken] + draftTokens
             let basePos = nPast
             batch.n_tokens = 0
@@ -919,11 +1133,13 @@ public final class LLaMa {
             }
 
             if llama_decode(ctx, batch) != 0 {
+                contextLock.unlock()
                 break
             }
 
             var nAccepted = 0
             var nextToken: llama_token = LLAMA_TOKEN_NULL
+            var acceptedPieces: [(String, Double)] = []
 
             for i in 0..<verifyTokens.count {
                 let sampled = llama_sampler_sample(sampler, ctx, Int32(i))
@@ -948,7 +1164,7 @@ public final class LLaMa {
                             let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
                             stepStart = now
                             fullResponse += piece
-                            onToken(piece, dt)
+                            acceptedPieces.append((piece, dt))
                         }
                     }
                     if shouldExit() { break }
@@ -959,7 +1175,6 @@ public final class LLaMa {
                 }
             }
 
-            // Откатываем KV-кэш для непринятых черновых токенов
             let validPast = basePos + Int32(nAccepted + 1)
             let decodedPast = basePos + Int32(verifyTokens.count)
             if validPast < decodedPast {
@@ -967,6 +1182,12 @@ public final class LLaMa {
                 _ = llama_memory_seq_rm(mem, 0, validPast, decodedPast)
             }
             nPast = validPast
+            contextLock.unlock()
+
+            for (piece, dt) in acceptedPieces {
+                if shouldExit() { break }
+                onToken(piece, dt)
+            }
 
             if hitTokenLimit || nextToken == LLAMA_TOKEN_NULL {
                 break
@@ -1009,8 +1230,10 @@ public final class LLaMa {
         var hitTokenLimit = false
         var stepStart = DispatchTime.now()
 
+        contextLock.lock()
         var curToken = llama_sampler_sample(sampler, ctx, -1)
         llama_sampler_accept(sampler, curToken)
+        contextLock.unlock()
 
         while nPast < nCtx - Int32(nDraftMax) - 4 && nPastDraft < dCtxLen - Int32(nDraftMax) - 4 {
             if shouldExit() { break }
@@ -1042,6 +1265,7 @@ public final class LLaMa {
                 break
             }
 
+            contextLock.lock()
             var draftTokens: [llama_token] = []
             var dLastToken = curToken
 
@@ -1085,10 +1309,14 @@ public final class LLaMa {
                 batch.n_tokens += 1
             }
 
-            if llama_decode(ctx, batch) != 0 { break }
+            if llama_decode(ctx, batch) != 0 {
+                contextLock.unlock()
+                break
+            }
 
             var nAccepted = 0
             var nextTargetToken: llama_token = LLAMA_TOKEN_NULL
+            var acceptedPieces: [(String, Double)] = []
 
             for i in 0..<verifyTokens.count {
                 let sampled = llama_sampler_sample(sampler, ctx, Int32(i))
@@ -1112,7 +1340,7 @@ public final class LLaMa {
                             let dt = Double(now.uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1_000_000_000.0
                             stepStart = now
                             fullResponse += piece
-                            onToken(piece, dt)
+                            acceptedPieces.append((piece, dt))
                         }
                     }
                     if shouldExit() { break }
@@ -1136,6 +1364,12 @@ public final class LLaMa {
                 let newDraftPast = max(0, nPastDraft - Int32(unacceptedDrafts))
                 _ = llama_memory_seq_rm(dMem, 0, newDraftPast, nPastDraft)
                 nPastDraft = newDraftPast
+            }
+            contextLock.unlock()
+
+            for (piece, dt) in acceptedPieces {
+                if shouldExit() { break }
+                onToken(piece, dt)
             }
 
             if hitTokenLimit || nextTargetToken == LLAMA_TOKEN_NULL { break }
@@ -1196,20 +1430,49 @@ public final class LLaMa {
 
         let resolvedMaxTokens = maxTokens ?? contextParams.n_predict
         utf8CarryBuffer.removeAll(keepingCapacity: true)
-        let formattedPrompt = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
-        let addBos = (nPast == 0) && contextParams.add_bos_token
-        let promptTokens = tokenize(
-            text: formattedPrompt,
-            addBos: addBos,
+
+        // Оцениваем длину промпта и при необходимости выполняем выровненный по границам реплик сдвиг KV-кэша
+        // до форматирования, чтобы при вытеснении старых сообщений заново подставился актуальный systemPrompt.
+        let preliminaryFormatted = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
+        let preliminaryTokens = tokenize(
+            text: preliminaryFormatted,
+            addBos: (nPast == 0) && contextParams.add_bos_token,
             parseSpecial: contextParams.parse_special_tokens
         )
+
+        guard !preliminaryTokens.isEmpty else {
+            onComplete("")
+            return
+        }
+
+        let prevApplied = lastAppliedSystemPrompt
+        shiftContextIfNeeded(
+            incomingTokensCount: Int32(preliminaryTokens.count),
+            reservedOutputTokens: resolvedMaxTokens
+        )
+
+        let promptTokens: [llama_token]
+        if lastAppliedSystemPrompt != prevApplied && !prevApplied.isEmpty {
+            let refreshedFormatted = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
+            promptTokens = tokenize(
+                text: refreshedFormatted,
+                addBos: (nPast == 0) && contextParams.add_bos_token,
+                parseSpecial: contextParams.parse_special_tokens
+            )
+        } else {
+            promptTokens = preliminaryTokens
+        }
 
         guard !promptTokens.isEmpty else {
             onComplete("")
             return
         }
 
-        shiftContextIfNeeded(incomingTokensCount: Int32(promptTokens.count))
+        contextLock.lock()
+        if turnStartPositions.last != nPast {
+            turnStartPositions.append(nPast)
+        }
+        contextLock.unlock()
 
         let batchSize = Int(max(contextParams.n_batch, 32))
         var batch = llama_batch_init(Int32(batchSize), 0, 1)
@@ -1237,9 +1500,11 @@ public final class LLaMa {
 
         // 1. Speculative Decoding (External Draft model path)
         if let dCtx = draftContext, let dVocab = draftVocab, contextParams.draft_n_max > 0 {
+            contextLock.lock()
             let dMem = llama_get_memory(dCtx)
             llama_memory_clear(dMem, true)
             nPastDraft = 0
+            contextLock.unlock()
 
             if decodeTokensChunked(
                 ctx: dCtx,
@@ -1267,10 +1532,8 @@ public final class LLaMa {
             }
         }
 
-        // 2. Native Multi-Token Prediction (встроенные MTP-слои внутри GGUF без внешнего draft-файла)
-        // Внимание: для Qwen3.5-4B-DeepThought-STEM при точных расчётах используем стандартный авторегрессионный цикл,
-        // пока MTP-слоты логитов не настроены на уровне графа llama_context, чтобы исключить чтение смещённых логитов.
-        if false && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
+        // 2. Native Multi-Token Prediction
+        if isNativeMTPEnabled && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
             runNativeMTPLoop(
                 ctx: ctx,
                 vocab: vocab,
@@ -1299,8 +1562,14 @@ public final class LLaMa {
                 break
             }
 
+            contextLock.lock()
+            guard self.context != nil else {
+                contextLock.unlock()
+                break
+            }
             let newTokenId = llama_sampler_sample(sampler, ctx, -1)
             llama_sampler_accept(sampler, newTokenId)
+            contextLock.unlock()
 
             if llama_vocab_is_eog(vocab, newTokenId) {
                 decodeSingleTokenIntoCache(ctx: ctx, token: newTokenId, pos: &nPast, batch: &batch)
@@ -1325,6 +1594,11 @@ public final class LLaMa {
                 break
             }
 
+            contextLock.lock()
+            guard self.context != nil else {
+                contextLock.unlock()
+                break
+            }
             batch.n_tokens = 1
             batch.token[0] = newTokenId
             batch.pos[0] = nPast
@@ -1332,8 +1606,13 @@ public final class LLaMa {
             batch.seq_id[0]![0] = 0
             batch.logits[0] = 1
 
-            if llama_decode(ctx, batch) != 0 { break }
-            nPast += 1
+            let decodeStatus = llama_decode(ctx, batch)
+            if decodeStatus == 0 {
+                nPast += 1
+            }
+            contextLock.unlock()
+
+            if decodeStatus != 0 { break }
         }
 
         if shouldExit() || hitTokenLimit {
