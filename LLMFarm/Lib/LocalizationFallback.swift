@@ -701,20 +701,30 @@ final class InferenceDiagnosticsManager: ObservableObject {
         detectedLoopPattern = ""
     }
 
+    /// Псевдоним для прямого вызова из потокового цикла `AIChatModel`.
+    func recordTokenAndCheckLoop(_ token: String) -> Bool {
+        return recordToken(token)
+    }
+
     func recordToken(_ token: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+
+        guard activeStartTime != nil else { return false }
 
         generatedChunks.append(token)
         let activeSpan = generatedChunks.count - nGramStartIndex
         if activeSpan >= 24 {
             let tailWindow = generatedChunks.suffix(12).joined()
-            if tailWindow.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12 {
+            let trimmedWindow = tailWindow.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Игнорируем разделители таблиц Markdown (`| :--- |`), горизонтальные линии (`---`) и пробелы
+            let alnumCount = trimmedWindow.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.count
+            if trimmedWindow.count >= 12 && alnumCount >= 4 {
                 let count = (recentNGrams[tailWindow] ?? 0) + 1
                 recentNGrams[tailWindow] = count
                 if count >= 4 {
                     loopTriggered = true
-                    detectedLoopPattern = tailWindow.trimmingCharacters(in: .whitespacesAndNewlines)
+                    detectedLoopPattern = trimmedWindow
                     return autoStopOnLoop
                 }
             }
