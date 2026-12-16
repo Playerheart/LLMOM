@@ -8,12 +8,13 @@ import SwiftUI
 struct MessageView: View {
     var message: Message
     @Binding var chatStyle: String
-    @State var status: String?
+    var status: String? = nil
     var currentModel: String = "LLM"
 
-    @ObservedObject private var voiceManager = VoiceAssistantManager.shared
     @State private var copiedAll: Bool = false
     @State private var copiedCode: Bool = false
+    @State private var copyAllResetTask: DispatchWorkItem?
+    @State private var copyCodeResetTask: DispatchWorkItem?
 
     private struct SenderView: View {
         var sender: Message.Sender
@@ -37,13 +38,43 @@ struct MessageView: View {
         }
     }
 
+    private struct SpeakMessageButton: View {
+        let message: Message
+        let isPredicting: Bool
+        @ObservedObject private var voiceManager = VoiceAssistantManager.shared
+
+        private var isSpeakingThisMessage: Bool {
+            voiceManager.isSpeaking && voiceManager.speakingMessageID == message.id
+        }
+
+        var body: some View {
+            Button {
+                voiceManager.toggleSpeak(
+                    text: message.text,
+                    messageID: message.id,
+                    isPredicting: isPredicting
+                )
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isSpeakingThisMessage ? "stop.circle.fill" : "speaker.wave.2")
+                        .font(.footnote)
+                        .foregroundColor(isSpeakingThisMessage ? .accentColor : .secondary)
+                    Text(LocalizedStringKey(isSpeakingThisMessage ? "message.voice.stop" : "message.voice.speak"))
+                        .font(.caption2)
+                        .foregroundColor(isSpeakingThisMessage ? .accentColor : .secondary)
+                }
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
     private struct MessageContentView: View {
         var message: Message
         @Binding var chatStyle: String
-        @Binding var status: String?
+        var status: String?
         var sender: Message.Sender
         var onCopySingleCode: ((String) -> Void)? = nil
-        @State var showRag = false
+        @State private var showRag = false
 
         var body: some View {
             switch message.state {
@@ -157,10 +188,6 @@ struct MessageView: View {
         }
     }
 
-    private var isSpeakingThisMessage: Bool {
-        voiceManager.isSpeaking && voiceManager.speakingMessageID == message.id
-    }
-
     private var isCurrentlyPredicting: Bool {
         if case .predicting = message.state {
             return true
@@ -187,7 +214,7 @@ struct MessageView: View {
                 MessageContentView(
                     message: message,
                     chatStyle: $chatStyle,
-                    status: $status,
+                    status: status,
                     sender: message.sender,
                     onCopySingleCode: { snippet in
                         copyToClipboard(snippet)
@@ -202,7 +229,7 @@ struct MessageView: View {
 
                 if message.sender == .system && (isCurrentlyPredicting || isPredictedFinished) {
                     HStack(spacing: 14) {
-                        speakButton
+                        SpeakMessageButton(message: message, isPredicting: isCurrentlyPredicting)
                         if isPredictedFinished {
                             copyAllButton
                             if !codeBlocks.isEmpty {
@@ -222,36 +249,24 @@ struct MessageView: View {
     }
 
     private var codeBlocks: [String] {
-        MessageView.extractCodeBlocks(from: message.text)
-    }
-
-    private var speakButton: some View {
-        Button {
-            voiceManager.toggleSpeak(text: message.text, messageID: message.id, isPredicting: isCurrentlyPredicting)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isSpeakingThisMessage ? "stop.circle.fill" : "speaker.wave.2")
-                    .font(.footnote)
-                    .foregroundColor(isSpeakingThisMessage ? .accentColor : .secondary)
-                Text(LocalizedStringKey(isSpeakingThisMessage ? "message.voice.stop" : "message.voice.speak"))
-                    .font(.caption2)
-                    .foregroundColor(isSpeakingThisMessage ? .accentColor : .secondary)
-            }
-        }
-        .buttonStyle(.plain)
+        MessageView.extractCodeBlocks(from: MessageView.cleanTextForCopy(message.text))
     }
 
     private var copyAllButton: some View {
         Button {
-            copyToClipboard(message.text)
+            let cleaned = MessageView.cleanTextForCopy(message.text)
+            copyToClipboard(cleaned)
+            copyAllResetTask?.cancel()
             withAnimation(.easeInOut(duration: 0.15)) {
                 copiedAll = true
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            let task = DispatchWorkItem {
                 withAnimation(.easeInOut(duration: 0.15)) {
                     copiedAll = false
                 }
             }
+            copyAllResetTask = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: copiedAll ? "checkmark" : "doc.on.doc")
@@ -269,14 +284,17 @@ struct MessageView: View {
         Button {
             let code = codeBlocks.joined(separator: "\n\n")
             copyToClipboard(code)
+            copyCodeResetTask?.cancel()
             withAnimation(.easeInOut(duration: 0.15)) {
                 copiedCode = true
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            let task = DispatchWorkItem {
                 withAnimation(.easeInOut(duration: 0.15)) {
                     copiedCode = false
                 }
             }
+            copyCodeResetTask = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: copiedCode ? "checkmark" : "chevron.left.forwardslash.chevron.right")
@@ -298,6 +316,27 @@ struct MessageView: View {
         #else
         UIPasteboard.general.string = text
         #endif
+    }
+
+    static func cleanTextForCopy(_ text: String) -> String {
+        var result = text
+        if let regex = try? NSRegularExpression(
+            pattern: "<think>[\\s\\S]*?</think>\\s*",
+            options: [.caseInsensitive]
+        ) {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+        }
+        if let unclosedRange = result.range(of: "<think>", options: [.caseInsensitive]) {
+            let prefix = String(result[..<unclosedRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty {
+                result = prefix
+            } else {
+                result = result.replacingOccurrences(of: "<think>", with: "", options: [.caseInsensitive])
+            }
+        }
+        let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
     }
 
     static func extractCodeBlocks(from text: String) -> [String] {
