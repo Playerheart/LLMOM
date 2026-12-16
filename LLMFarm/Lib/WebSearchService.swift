@@ -27,12 +27,15 @@ enum WebSearchService {
     }
 
     private static var cache: [String: CachedSearchEntry] = [:]
+    private static let cacheLock = NSLock()
     private static let maxCacheEntries: Int = 40
     private static let cacheTTLSeconds: TimeInterval = 900
     private static let qaEmbedder = MultiQAMiniLMEmbeddings()
 
     static func clearCache() {
+        cacheLock.lock()
         cache.removeAll()
+        cacheLock.unlock()
     }
 
     /// Быстрый маршрутизатор: отсекает чисто генеративные задачи (код, перевод, рерайт).
@@ -87,7 +90,7 @@ enum WebSearchService {
         let resolvedQuery = await resolveCanonicalSearchQuery(rawCleanQuery, lang: primaryLang)
 
         let cacheKey = "\(resolvedQuery.lowercased())|\(trimmed.lowercased())"
-        if let cached = cache[cacheKey], Date().timeIntervalSince(cached.timestamp) < cacheTTLSeconds {
+        if let cached = readFromCache(key: cacheKey) {
             return (Array(cached.snippets.prefix(maxResults)), cached.effectiveQuery)
         }
 
@@ -135,7 +138,20 @@ enum WebSearchService {
         return (topSnippets, resolvedQuery)
     }
 
+    private static func readFromCache(key: String) -> CachedSearchEntry? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let entry = cache[key] else { return nil }
+        if Date().timeIntervalSince(entry.timestamp) >= cacheTTLSeconds {
+            cache.removeValue(forKey: key)
+            return nil
+        }
+        return entry
+    }
+
     private static func storeInCache(key: String, snippets: [WebSearchSnippet], effectiveQuery: String) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         if cache.count >= maxCacheEntries,
            let oldestKey = cache.min(by: { $0.value.timestamp < $1.value.timestamp })?.key {
             cache.removeValue(forKey: oldestKey)
@@ -193,9 +209,14 @@ enum WebSearchService {
             return true
         }
 
-        let hasPronounOrEllipsis = [
+        let wordTokens = Set(
+            lower.components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        )
+        let pronounTokens: Set<String> = [
             "это", "этого", "нём", "нем", "ней", "него", "неё", "он", "она", "оно", "it", "this"
-        ].contains(where: { lower.contains($0) })
+        ]
+        let hasPronounOrEllipsis = !wordTokens.isDisjoint(with: pronounTokens)
 
         let trimmedKeywords = Array(keywords.prefix(7))
         var baseQuery = trimmedKeywords.isEmpty ? currentQuery : trimmedKeywords.joined(separator: " ")
@@ -223,7 +244,7 @@ enum WebSearchService {
             return query
         }
 
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = encodeQueryParameter(query),
               let url = URL(string: "https://\(lang).wikipedia.org/w/api.php?action=query&list=search&srsearch=\(encoded)&srlimit=1&srinfo=suggestion&format=json") else {
             return query
         }
@@ -257,6 +278,12 @@ enum WebSearchService {
             return cleanTopic
         }
         return query
+    }
+
+    private static func encodeQueryParameter(_ value: String) -> String? {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed)
     }
 
     // MARK: - 2. Реальный веб-поиск (DuckDuckGo HTML + Lite fallback)
@@ -342,48 +369,69 @@ enum WebSearchService {
                 return []
             }
 
-            let linkPattern = #"<a[^>]*class=['"]result-link['"][^>]*href=['"]([^'"]+)['"][^>]*>(.*?)</a>"#
-            let snippetPattern = #"<td[^>]*class=['"]result-snippet['"][^>]*>(.*?)</td>"#
-
-            guard let linkRegex = try? NSRegularExpression(pattern: linkPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
-                  let snipRegex = try? NSRegularExpression(pattern: snippetPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
-                return []
-            }
-
-            let nsHTML = html as NSString
-            let fullRange = NSRange(location: 0, length: nsHTML.length)
-            let linkMatches = linkRegex.matches(in: html, options: [], range: fullRange)
-            let snipMatches = snipRegex.matches(in: html, options: [], range: fullRange)
-
-            var results: [WebSearchSnippet] = []
-            for i in 0..<min(linkMatches.count, limit) {
-                let lm = linkMatches[i]
-                guard lm.numberOfRanges >= 3 else { continue }
-                let href = decodeDuckDuckGoRedirectURL(nsHTML.substring(with: lm.range(at: 1)))
-                let title = stripHTML(nsHTML.substring(with: lm.range(at: 2)))
-                let snippet = i < snipMatches.count ? stripHTML(nsHTML.substring(with: snipMatches[i].range(at: 1))) : ""
-                guard !title.isEmpty, snippet.count >= 20 else { continue }
-
-                let domain = extractDomainName(from: href)
-                results.append(WebSearchSnippet(
-                    title: title,
-                    snippet: String(snippet.prefix(700)),
-                    url: href,
-                    source: domain.isEmpty ? "Web" : domain,
-                    relevanceScore: 0.90
-                ))
-            }
-            return results
+            return parseDuckDuckGoLiteHTML(html, limit: limit)
         } catch {
             return []
         }
     }
 
+    private static func parseDuckDuckGoLiteHTML(_ html: String, limit: Int) -> [WebSearchSnippet] {
+        // Независимый от порядка атрибутов поиск <a ... class="...result-link..." ...>
+        let linkPattern = #"<a\b(?=[^>]*\bclass\s*=\s*['"][^'"]*\bresult-link\b[^'"]*['"])[^>]*>(.*?)</a>"#
+        let snippetPattern = #"<td\b(?=[^>]*\bclass\s*=\s*['"][^'"]*\bresult-snippet\b[^'"]*['"])[^>]*>(.*?)</td>"#
+
+        guard let linkRegex = try? NSRegularExpression(pattern: linkPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
+              let snipRegex = try? NSRegularExpression(pattern: snippetPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return []
+        }
+
+        let nsHTML = html as NSString
+        let fullRange = NSRange(location: 0, length: nsHTML.length)
+        let linkMatches = linkRegex.matches(in: html, options: [], range: fullRange)
+
+        var results: [WebSearchSnippet] = []
+        for i in 0..<linkMatches.count {
+            if results.count >= limit { break }
+            let lm = linkMatches[i]
+            guard lm.numberOfRanges >= 2 else { continue }
+
+            let fullAnchorTag = nsHTML.substring(with: lm.range(at: 0))
+            guard let rawHref = extractHrefAttribute(from: fullAnchorTag) else { continue }
+            let href = decodeDuckDuckGoRedirectURL(rawHref)
+            let title = stripHTML(nsHTML.substring(with: lm.range(at: 1)))
+            guard !title.isEmpty else { continue }
+
+            // Ищем сниппет строго в окне между текущей ссылкой и следующей ссылкой результата
+            let searchStart = lm.range.location + lm.range.length
+            let searchEnd = (i + 1 < linkMatches.count) ? linkMatches[i + 1].range.location : nsHTML.length
+            var snippet = ""
+            if searchEnd > searchStart {
+                let windowRange = NSRange(location: searchStart, length: searchEnd - searchStart)
+                if let sm = snipRegex.firstMatch(in: html, options: [], range: windowRange),
+                   sm.numberOfRanges >= 2 {
+                    snippet = stripHTML(nsHTML.substring(with: sm.range(at: 1)))
+                }
+            }
+
+            guard snippet.count >= 20 else { continue }
+            let domain = extractDomainName(from: href)
+            results.append(WebSearchSnippet(
+                title: title,
+                snippet: String(snippet.prefix(700)),
+                url: href,
+                source: domain.isEmpty ? "Web" : domain,
+                relevanceScore: 0.90
+            ))
+        }
+        return results
+    }
+
     private static func parseDuckDuckGoHTML(_ html: String, limit: Int) -> [WebSearchSnippet] {
         var snippets: [WebSearchSnippet] = []
 
-        let titlePattern = #"<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#
-        let snippetPattern = #"<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>"#
+        // Независимый от порядка атрибутов href и class поиск заголовков и сниппетов внутри контейнера результата
+        let titlePattern = #"<a\b(?=[^>]*\bclass\s*=\s*['"][^'"]*\bresult__a\b[^'"]*['"])[^>]*>(.*?)</a>"#
+        let snippetPattern = #"<(?:a|div|span)\b(?=[^>]*\bclass\s*=\s*['"][^'"]*\bresult__snippet\b[^'"]*['"])[^>]*>(.*?)</(?:a|div|span)>"#
 
         guard let titleRegex = try? NSRegularExpression(pattern: titlePattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
               let snippetRegex = try? NSRegularExpression(pattern: snippetPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
@@ -393,29 +441,30 @@ enum WebSearchService {
         let nsHTML = html as NSString
         let fullRange = NSRange(location: 0, length: nsHTML.length)
         let titleMatches = titleRegex.matches(in: html, options: [], range: fullRange)
-        let snippetMatches = snippetRegex.matches(in: html, options: [], range: fullRange)
 
-        let count = min(titleMatches.count, limit)
-        for i in 0..<count {
+        for i in 0..<titleMatches.count {
+            if snippets.count >= limit { break }
             let tMatch = titleMatches[i]
-            guard tMatch.numberOfRanges >= 3 else { continue }
-            let rawHref = nsHTML.substring(with: tMatch.range(at: 1))
-            let rawTitle = nsHTML.substring(with: tMatch.range(at: 2))
+            guard tMatch.numberOfRanges >= 2 else { continue }
+
+            let fullAnchorTag = nsHTML.substring(with: tMatch.range(at: 0))
+            guard let rawHref = extractHrefAttribute(from: fullAnchorTag) else { continue }
+            let rawTitle = nsHTML.substring(with: tMatch.range(at: 1))
             let cleanTitle = stripHTML(rawTitle)
             guard !cleanTitle.isEmpty else { continue }
 
             let resolvedURL = decodeDuckDuckGoRedirectURL(rawHref)
             let domain = extractDomainName(from: resolvedURL)
 
+            // Привязываем поиск сниппета к контейнеру текущего результата (до следующего result__a)
+            let containerStart = tMatch.range.location + tMatch.range.length
+            let containerEnd = (i + 1 < titleMatches.count) ? titleMatches[i + 1].range.location : nsHTML.length
             var cleanSnippet = ""
-            if i < snippetMatches.count {
-                let sMatch = snippetMatches[i]
-                for groupIdx in 1..<sMatch.numberOfRanges {
-                    let r = sMatch.range(at: groupIdx)
-                    if r.location != NSNotFound {
-                        cleanSnippet = stripHTML(nsHTML.substring(with: r))
-                        break
-                    }
+            if containerEnd > containerStart {
+                let containerRange = NSRange(location: containerStart, length: containerEnd - containerStart)
+                if let sMatch = snippetRegex.firstMatch(in: html, options: [], range: containerRange),
+                   sMatch.numberOfRanges >= 2 {
+                    cleanSnippet = stripHTML(nsHTML.substring(with: sMatch.range(at: 1)))
                 }
             }
 
@@ -431,6 +480,20 @@ enum WebSearchService {
         }
 
         return snippets
+    }
+
+    private static func extractHrefAttribute(from tagHTML: String) -> String? {
+        let pattern = #"\bhref\s*=\s*(['"])(.*?)\1"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return nil
+        }
+        let nsTag = tagHTML as NSString
+        guard let match = regex.firstMatch(in: tagHTML, options: [], range: NSRange(location: 0, length: nsTag.length)),
+              match.numberOfRanges >= 3 else {
+            return nil
+        }
+        let href = nsTag.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return href.isEmpty ? nil : href
     }
 
     private static func decodeDuckDuckGoRedirectURL(_ href: String) -> String {
@@ -458,7 +521,7 @@ enum WebSearchService {
         lang: String,
         maxArticles: Int
     ) async -> [WebSearchSnippet] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = encodeQueryParameter(query),
               let searchURL = URL(string: "https://\(lang).wikipedia.org/w/api.php?action=query&list=search&srsearch=\(encoded)&srlimit=\(maxArticles)&srprop=snippet|sectiontitle&format=json") else {
             return []
         }
@@ -519,7 +582,7 @@ enum WebSearchService {
     }
 
     private static func fetchWikipediaFullText(title: String, lang: String) async -> String? {
-        guard let encoded = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = encodeQueryParameter(title),
               let url = URL(string: "https://\(lang).wikipedia.org/w/api.php?action=query&titles=\(encoded)&prop=extracts&explaintext=1&exchars=16000&format=json") else {
             return nil
         }
@@ -587,7 +650,7 @@ enum WebSearchService {
     }
 
     private static func fetchWikidataKnowledgeCard(entityQuery: String, lang: String) async -> WebSearchSnippet? {
-        guard let encoded = entityQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = encodeQueryParameter(entityQuery),
               let searchURL = URL(string: "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=\(encoded)&language=\(lang)&uselang=\(lang)&limit=1&format=json") else {
             return nil
         }
@@ -685,7 +748,7 @@ enum WebSearchService {
     }
 
     private static func searchDuckDuckGoInstant(query: String, limit: Int) async -> [WebSearchSnippet] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = encodeQueryParameter(query),
               let url = URL(string: "https://api.duckduckgo.com/?q=\(encoded)&format=json&no_html=1&skip_disambig=1") else {
             return []
         }
