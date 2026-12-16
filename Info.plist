@@ -3,7 +3,10 @@
 <plist version="1.0">
 <dict>
 <key>NSAppTransportSecurity</key>
-<dict/>
+<dict>
+<key>NSAllowsLocalNetworking</key>
+<true/>
+</dict>
 <key>UIFileSharingEnabled</key>
 <true/>
 <key>LSSupportsOpeningDocumentsInPlace</key>
@@ -12,5 +15,13 @@
 <string>Необходимо для голосового ввода сообщений и общения с ассистентом без рук.</string>
 <key>NSSpeechRecognitionUsageDescription</key>
 <string>Используется для локального распознавания речи на устройстве без отправки данных в интернет.</string>
+<key>NSLocalNetworkUsageDescription</key>
+<string>Используется для управления локальными Wi-Fi устройствами умного дома и подключения к серверу Home Assistant в вашей домашней сети.</string>
+<key>NSHomeKitUsageDescription</key>
+<string>Необходимо для управления устройствами Apple HomeKit с помощью локального ассистента.</string>
+<key>LSApplicationQueriesSchemes</key>
+<array>
+<string>shortcuts</string>
+</array>
 </dict>
 </plist>
