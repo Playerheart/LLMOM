@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import Accelerate
 import NaturalLanguage
 import SimilaritySearchKit
 import SimilaritySearchKitMiniLMMultiQA
@@ -26,6 +27,7 @@ enum WebSearchService {
     }
 
     private static var cache: [String: CachedSearchEntry] = [:]
+    private static let maxCacheEntries: Int = 40
     private static let cacheTTLSeconds: TimeInterval = 900
     private static let qaEmbedder = MultiQAMiniLMEmbeddings()
 
@@ -60,14 +62,14 @@ enum WebSearchService {
     }
 
     /// Главный поисковый конвейер:
-    /// 1. Очистка запроса от стоп-слов без потери предметных уточнений (напр. «химический состав лимона»)
-    /// 2. Исправление только явных опечаток через Wikipedia suggestion
+    /// 1. Очистка запроса от стоп-слов без потери предметных уточнений
+    /// 2. Исправление только явных опечаток через Wikipedia suggestion (для коротких запросов)
     /// 3. Параллельный сбор кандидатов:
     ///    - DuckDuckGo HTML + DuckDuckGo Lite fallback
-    ///    - Wikipedia Full-Text Search (ищет релевантные разделы по полному запросу, а не только шапку статьи)
+    ///    - Wikipedia Full-Text Search
     ///    - Wikidata Knowledge Graph (только для однословных / сущностных запросов)
     ///    - DuckDuckGo Instant Answer API
-    /// 4. Гибридный реранкинг (русские леммы NLTagger + точные совпадения + эмбеддинги)
+    /// 4. Гибридный реранкинг (леммы NLTagger + точные совпадения + Accelerate vDSP эмбеддинги)
     static func searchSnippets(
         query: String,
         topicHint: String = "",
@@ -127,14 +129,22 @@ enum WebSearchService {
 
         let topSnippets = Array(reranked.prefix(maxResults))
         if !topSnippets.isEmpty {
-            cache[cacheKey] = CachedSearchEntry(
-                snippets: topSnippets,
-                effectiveQuery: resolvedQuery,
-                timestamp: Date()
-            )
+            storeInCache(key: cacheKey, snippets: topSnippets, effectiveQuery: resolvedQuery)
         }
 
         return (topSnippets, resolvedQuery)
+    }
+
+    private static func storeInCache(key: String, snippets: [WebSearchSnippet], effectiveQuery: String) {
+        if cache.count >= maxCacheEntries,
+           let oldestKey = cache.min(by: { $0.value.timestamp < $1.value.timestamp })?.key {
+            cache.removeValue(forKey: oldestKey)
+        }
+        cache[key] = CachedSearchEntry(
+            snippets: snippets,
+            effectiveQuery: effectiveQuery,
+            timestamp: Date()
+        )
     }
 
     // MARK: - 1. Query Rewriting & Spell-Correction (без сужения многословного запроса!)
@@ -200,8 +210,13 @@ enum WebSearchService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Исправляет ТОЛЬКО явные опечатки (srinfo=suggestion), НИКОГДА не подменяя многословный запрос заголовком общей статьи.
+    /// Исправляет ТОЛЬКО явные опечатки (srinfo=suggestion) на коротких запросах (<= 3 слов),
+    /// НИКОГДА не подменяя многословный запрос заголовком общей статьи.
     private static func resolveCanonicalSearchQuery(_ query: String, lang: String) async -> String {
+        guard query.split(separator: " ").count <= 3 else {
+            return query
+        }
+
         let lower = query.lowercased()
         let timeSensitiveMarkers = ["сегодня", "вчера", "сейчас", "курс", "погода", "новости", "цена", "2025", "2026", "today", "news", "price", "weather"]
         if timeSensitiveMarkers.contains(where: { lower.contains($0) }) {
@@ -246,6 +261,13 @@ enum WebSearchService {
 
     // MARK: - 2. Реальный веб-поиск (DuckDuckGo HTML + Lite fallback)
 
+    private static func formURLEncode(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~ ")
+        let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+        return encoded.replacingOccurrences(of: " ", with: "+")
+    }
+
     private static func searchLiveWebPages(query: String, isCyrillic: Bool, limit: Int) async -> [WebSearchSnippet] {
         let primaryResults = await fetchDuckDuckGoSERP(
             endpoint: "https://html.duckduckgo.com/html/",
@@ -278,7 +300,7 @@ enum WebSearchService {
         request.setValue(isCyrillic ? "ru-RU,ru;q=0.9,en;q=0.8" : "en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         let region = isCyrillic ? "ru-ru" : "wt-wt"
-        let encodedQ = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let encodedQ = formURLEncode(query)
         request.httpBody = "q=\(encodedQ)&kl=\(region)".data(using: .utf8)
 
         do {
@@ -308,7 +330,7 @@ enum WebSearchService {
         )
 
         let region = isCyrillic ? "ru-ru" : "wt-wt"
-        let encodedQ = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let encodedQ = formURLEncode(query)
         request.httpBody = "q=\(encodedQ)&kl=\(region)".data(using: .utf8)
 
         do {
@@ -429,7 +451,7 @@ enum WebSearchService {
         return host.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
     }
 
-    // MARK: - 3. Wikipedia Relevant Passages (поиск нужного раздела, а не только шапки статьи!)
+    // MARK: - 3. Wikipedia Relevant Passages
 
     private static func searchWikipediaRelevantPassages(
         query: String,
@@ -462,7 +484,6 @@ enum WebSearchService {
                 let pageEncoded = title.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? title
                 let pageURL = "https://\(lang).wikipedia.org/wiki/\(pageEncoded)"
 
-                // Загружаем полный текст статьи и вырезаем окна вокруг найденных ключевых слов запроса
                 if let fullExtract = await fetchWikipediaFullText(title: title, lang: lang) {
                     let bestWindow = extractMostRelevantWindow(
                         from: fullExtract,
@@ -526,27 +547,34 @@ enum WebSearchService {
     }
 
     /// Находит в длинной статье Википедии участок (~1200 символов) с максимальной плотностью ключевых слов вопроса
-    /// (например, раздел «Химический состав» в конце статьи о лимоне вместо вступления про «цитрусовое дерево»).
     private static func extractMostRelevantWindow(
         from text: String,
         queryLemmas: Set<String>,
         windowSize: Int
     ) -> String {
         guard text.count > windowSize else { return text }
-        let paragraphs = text.components(separatedBy: ". ")
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = text
+        var sentences: [String] = []
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            let s = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty { sentences.append(s) }
+            return true
+        }
+        guard !sentences.isEmpty else { return String(text.prefix(windowSize)) }
+
         var bestScore = -1
         var bestChunk = String(text.prefix(windowSize))
 
-        for startIdx in 0..<paragraphs.count {
+        for startIdx in 0..<sentences.count {
             var chunk = ""
             var idx = startIdx
-            while idx < paragraphs.count && chunk.count < windowSize {
-                chunk += (chunk.isEmpty ? "" : ". ") + paragraphs[idx]
+            while idx < sentences.count && chunk.count < windowSize {
+                chunk += (chunk.isEmpty ? "" : " ") + sentences[idx]
                 idx += 1
             }
             let chunkLemmas = extractLemmas(from: chunk)
             let overlap = queryLemmas.intersection(chunkLemmas).count
-            // Бонус за наличие цифр/процентов/мг/г (признак фактического раздела, например химсостава)
             let hasNumericFacts = chunk.range(of: #"\d+(?:[.,]\d+)?\s*(?:%|мг|г|ккал|мл)"#, options: .regularExpression) != nil
             let totalScore = overlap * 10 + (hasNumericFacts ? 4 : 0)
 
@@ -725,19 +753,20 @@ enum WebSearchService {
         return result
     }
 
-    // MARK: - 4. Hybrid Lexical + Neural Semantic Reranking
+    // MARK: - 4. Hybrid Lexical + Neural Semantic Reranking (Accelerate vDSP)
 
     private static func extractLemmas(from text: String) -> Set<String> {
         var lemmas = Set<String>()
+        let lower = text.lowercased()
         let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text.lowercased()
+        tagger.string = lower
         tagger.enumerateTags(
-            in: tagger.string!.startIndex..<tagger.string!.endIndex,
+            in: lower.startIndex..<lower.endIndex,
             unit: .word,
             scheme: .lemma,
             options: [.omitPunctuation, .omitWhitespace]
         ) { tag, range in
-            let raw = String(tagger.string![range])
+            let raw = String(lower[range])
             let val = (tag?.rawValue ?? raw).lowercased()
             if val.count >= 2 {
                 lemmas.insert(val)
@@ -797,14 +826,13 @@ enum WebSearchService {
     private static func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
         guard a.count == b.count, !a.isEmpty else { return 0 }
         var dot: Float = 0
-        var normA: Float = 0
-        var normB: Float = 0
-        for i in 0..<a.count {
-            dot += a[i] * b[i]
-            normA += a[i] * a[i]
-            normB += b[i] * b[i]
-        }
-        let denom = sqrt(normA) * sqrt(normB)
+        var normSqA: Float = 0
+        var normSqB: Float = 0
+        let count = vDSP_Length(a.count)
+        vDSP_dotpr(a, 1, b, 1, &dot, count)
+        vDSP_svesq(a, 1, &normSqA, count)
+        vDSP_svesq(b, 1, &normSqB, count)
+        let denom = sqrt(normSqA) * sqrt(normSqB)
         return denom > 0 ? (dot / denom) : 0
     }
 
