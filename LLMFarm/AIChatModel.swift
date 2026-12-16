@@ -33,15 +33,8 @@ enum ModelLoadState {
     case webSearch
 }
 
-/// Запись о RAG-документе для UI.
-struct RAGDocumentRecord: Identifiable, Equatable {
-    let id = UUID()
-    var fileName: String
-    var isSelected: Bool = true
-    var fileSizeBytes: Int64 = 0
-    var charCount: Int = 0
-    var pageCount: Int = 0
-}
+/// ВАЖНО: `RAGDocumentRecord` уже объявлен в `RAG/RAG.swift:48`.
+/// Здесь НЕ дублируем его. Используем существующий тип.
 
 /// Потокобезопасный контейнер для одного значения.
 /// Синхронный доступ (в отличие от `actor`) — можно читать из C-колбэка llama.cpp.
@@ -94,7 +87,11 @@ final class AIChatModel: ObservableObject {
 
     @Published var load_progress: Double = 0.0
     @Published var ragIndexLoaded: Bool = false
+
+    /// Использует существующий `RAGDocumentRecord` из `RAG/RAG.swift`.
     @Published var ragDocuments: [RAGDocumentRecord] = []
+
+    /// Пользовательский выбор документов (filename -> isSelected).
     @Published var ragDocumentsState: [String: Bool] = [:]
 
     // MARK: - Конфигурация
@@ -343,41 +340,54 @@ final class AIChatModel: ObservableObject {
         self.refreshRAGDocumentsState()
     }
 
+    /// Синхронное обновление списка RAG-документов через существующий `RAGChatManifest`.
     func refreshRAGDocumentsState() {
         guard let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             self.ragDocuments = []
             self.ragIndexLoaded = false
             return
         }
-        let docsPath = docsURL
-            .appendingPathComponent(GetRagDirRelPath(chat_name: self.chat_name))
-            .appendingPathComponent("docs")
+
+        let ragDir = docsURL.appendingPathComponent(GetRagDirRelPath(chat_name: self.chat_name))
+        let manifestURL = ragDir.appendingPathComponent("manifest.json")
 
         var docs: [RAGDocumentRecord] = []
-        if FileManager.default.fileExists(atPath: docsPath.path),
-           let files = try? FileManager.default.contentsOfDirectory(
-               at: docsPath, includingPropertiesForKeys: [.fileSizeKey]
-           ) {
-            for file in files {
-                let fileName = file.lastPathComponent
-                let selected = self.ragDocumentsState[fileName] ?? true
-                var record = RAGDocumentRecord(fileName: fileName, isSelected: selected)
-                if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                    record.fileSizeBytes = Int64(size)
-                    record.charCount = size
-                    record.pageCount = max(1, size / 2000)
-                }
-                docs.append(record)
+        if let data = try? Data(contentsOf: manifestURL),
+           let manifest = try? JSONDecoder().decode(RAGChatManifest.self, from: data) {
+            // Пересобираем каждую запись с применением runtime-выбора пользователя.
+            // Реконструкция через полный init безопасна независимо от того,
+            // `let` или `var` поле isSelected в RAGDocumentRecord.
+            docs = manifest.documents.map { doc in
+                RAGDocumentRecord(
+                    fileName: doc.fileName,
+                    pageCount: doc.pageCount,
+                    charCount: doc.charCount,
+                    fileSizeBytes: doc.fileSizeBytes,
+                    isSelected: self.ragDocumentsState[doc.fileName] ?? true,
+                    passportSummary: doc.passportSummary,
+                    clauses: doc.clauses
+                )
             }
         }
+
         self.ragDocuments = docs
         self.ragIndexLoaded = !docs.isEmpty
     }
 
     func toggleRAGDocumentSelection(fileName: String, isSelected: Bool) {
         self.ragDocumentsState[fileName] = isSelected
-        if let idx = self.ragDocuments.firstIndex(where: { $0.fileName == fileName }) {
-            self.ragDocuments[idx].isSelected = isSelected
+        // Реконструкция записи через полный init — работает и если isSelected `let`.
+        self.ragDocuments = self.ragDocuments.map { doc in
+            guard doc.fileName == fileName else { return doc }
+            return RAGDocumentRecord(
+                fileName: doc.fileName,
+                pageCount: doc.pageCount,
+                charCount: doc.charCount,
+                fileSizeBytes: doc.fileSizeBytes,
+                isSelected: isSelected,
+                passportSummary: doc.passportSummary,
+                clauses: doc.clauses
+            )
         }
     }
 
