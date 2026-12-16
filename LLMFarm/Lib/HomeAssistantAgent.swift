@@ -1,541 +1,904 @@
-import Foundation
-import HomeKit
+import SwiftUI
+import Network
 #if os(iOS)
 import UIKit
 #endif
 
-// MARK: - Общие модели данных умного дома
+// MARK: - Bonjour / mDNS автопоиск серверов Home Assistant в локальной сети
 
-public struct SmartDevice: Codable, Identifiable {
-    public let id: String          // Уникальный ID с префиксом бэкенда: "ha:...", "wifi:...", "shortcut:...", "hk:..."
-    public let name: String        // Человекочитаемое имя: "Люстра", "Торшер", "Чайник"
-    public let room: String        // Комната: "Кухня", "Спальня", "Зал"
-    public let domain: String      // Тип: "light", "switch", "climate", "cover", "fan", "scene"
-    public var state: String       // Текущее состояние: "on", "off", "22.5°C", "ready"
+final class HomeAssistantDiscovery: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
+    @Published var discoveredURLs: [String] = []
+    @Published var isSearching: Bool = false
 
-    public init(id: String, name: String, room: String, domain: String, state: String = "unknown") {
-        self.id = id
-        self.name = name
-        self.room = room
-        self.domain = domain
-        self.state = state
-    }
-}
+    private let browser = NetServiceBrowser()
+    private var resolvingServices: [NetService] = []
 
-public struct SmartHomeCommand: Codable {
-    public let action: String      // "turn_on", "turn_off", "toggle", "set_brightness", "set_temperature", "chat_only"
-    public let entity_id: String   // ID устройства из списка или "none"
-    public let value: String       // Параметр (например, "50" для яркости, "23" для термостата или "none")
-    public let reply: String       // Естественный ответ пользователю на русском языке
-}
+    func startScan() {
+        discoveredURLs.removeAll()
+        isSearching = true
+        browser.delegate = self
+        browser.searchForServices(ofType: "_home-assistant._tcp.", inDomain: "local.")
 
-public protocol SmartHomeBackend {
-    var backendPrefix: String { get }
-    func fetchDevices() async throws -> [SmartDevice]
-    func execute(command: SmartHomeCommand) async throws -> Bool
-}
-
-// ============================================================================
-// ПУНКТ 1. Home Assistant REST API Backend (для Wi-Fi устройств через сервер HA)
-// ============================================================================
-
-public final class HomeAssistantRESTBackend: SmartHomeBackend {
-    public let backendPrefix = "ha:"
-    private let baseURL: URL
-    private let longLivedToken: String
-    private let session: URLSession
-
-    public init(baseURL: URL, longLivedToken: String) {
-        self.baseURL = baseURL
-        self.longLivedToken = longLivedToken
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 8.0
-        self.session = URLSession(configuration: config)
-    }
-
-    public func fetchDevices() async throws -> [SmartDevice] {
-        let url = baseURL.appendingPathComponent("api/states")
-        var req = URLRequest(url: url)
-        req.setValue("Bearer \(longLivedToken)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        let (data, _) = try await session.data(for: req)
-        guard let rawArray = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
-        }
-
-        let supportedDomains: Set<String> = ["light", "switch", "climate", "cover", "fan", "script", "scene"]
-        var devices: [SmartDevice] = []
-
-        for item in rawArray {
-            guard let rawEntityId = item["entity_id"] as? String,
-                  let state = item["state"] as? String,
-                  let attrs = item["attributes"] as? [String: Any] else { continue }
-
-            let domain = rawEntityId.components(separatedBy: ".").first ?? ""
-            guard supportedDomains.contains(domain) else { continue }
-
-            let friendlyName = (attrs["friendly_name"] as? String) ?? rawEntityId
-            let area = (attrs["area_name"] as? String) ?? "Дом"
-            devices.append(SmartDevice(
-                id: backendPrefix + rawEntityId,
-                name: friendlyName,
-                room: area,
-                domain: domain,
-                state: state
-            ))
-        }
-        return devices
-    }
-
-    public func execute(command: SmartHomeCommand) async throws -> Bool {
-        guard command.entity_id.hasPrefix(backendPrefix) else { return false }
-        let rawEntityId = String(command.entity_id.dropFirst(backendPrefix.count))
-
-        let domain = rawEntityId.components(separatedBy: ".").first ?? "homeassistant"
-        let service: String
-        var payload: [String: Any] = ["entity_id": rawEntityId]
-
-        switch command.action {
-        case "turn_on":
-            service = "turn_on"
-        case "turn_off":
-            service = "turn_off"
-        case "toggle":
-            service = "toggle"
-        case "set_brightness":
-            service = "turn_on"
-            if let pct = Int(command.value) {
-                payload["brightness_pct"] = max(0, min(100, pct))
-            }
-        case "set_temperature":
-            service = "set_temperature"
-            if let temp = Double(command.value) {
-                payload["temperature"] = temp
-            }
-        default:
-            return false
-        }
-
-        let url = baseURL.appendingPathComponent("api/services/\(domain)/\(service)")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("Bearer \(longLivedToken)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-        let (_, response) = try await session.data(for: req)
-        return (response as? HTTPURLResponse)?.statusCode == 200
-    }
-}
-
-// ============================================================================
-// ПУНКТ 2. Прямое управление Wi-Fi устройствами без сервера (HTTP LAN + Shortcuts)
-// ============================================================================
-
-/// Описание пользовательского Wi-Fi устройства (Shelly, Tasmota, WLED или сценарий Apple Shortcuts для Tuya / Mi Home)
-public struct CustomWiFiDeviceConfig: Codable, Identifiable {
-    public let id: String               // Например: "shelly_kitchen"
-    public var name: String             // "Подсветка кухни"
-    public var room: String             // "Кухня"
-    public var domain: String           // "light" | "switch" | "scene"
-
-    // Вариант А: Прямой локальный HTTP-запрос в Wi-Fi сети (Shelly, Tasmota, WLED, ESPHome)
-    public var turnOnURL: String?       // Например: "http://192.168.1.45/relay/0?turn=on"
-    public var turnOffURL: String?      // Например: "http://192.168.1.45/relay/0?turn=off"
-    public var toggleURL: String?       // Например: "http://192.168.1.45/relay/0?turn=toggle"
-    public var brightnessURLTemplate: String? // Например: "http://192.168.1.45/light/0?brightness={value}"
-
-    // Вариант Б: Имена быстрых команд Apple Shortcuts (для Tuya / Smart Life, Mi Home, Яндекс)
-    public var shortcutOnName: String?  // Например: "Включить розетку в зале"
-    public var shortcutOffName: String? // Например: "Выключить розетку в зале"
-
-    public init(
-        id: String = UUID().uuidString,
-        name: String,
-        room: String,
-        domain: String = "switch",
-        turnOnURL: String? = nil,
-        turnOffURL: String? = nil,
-        toggleURL: String? = nil,
-        brightnessURLTemplate: String? = nil,
-        shortcutOnName: String? = nil,
-        shortcutOffName: String? = nil
-    ) {
-        self.id = id
-        self.name = name
-        self.room = room
-        self.domain = domain
-        self.turnOnURL = turnOnURL
-        self.turnOffURL = turnOffURL
-        self.toggleURL = toggleURL
-        self.brightnessURLTemplate = brightnessURLTemplate
-        self.shortcutOnName = shortcutOnName
-        self.shortcutOffName = shortcutOffName
-    }
-}
-
-public final class DirectWiFiAndShortcutsBackend: SmartHomeBackend {
-    public let backendPrefix = "wifi:"
-    private let storageKey = "com.llmfarm.custom_wifi_devices_v1"
-    private let session: URLSession
-    private var configs: [CustomWiFiDeviceConfig] = []
-
-    public init(initialDevices: [CustomWiFiDeviceConfig] = []) {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 4.0
-        self.session = URLSession(configuration: cfg)
-
-        if let saved = Self.loadFromStorage(key: storageKey), !saved.isEmpty {
-            self.configs = saved
-        } else {
-            self.configs = initialDevices
-        }
-    }
-
-    public func saveDevices(_ devices: [CustomWiFiDeviceConfig]) {
-        self.configs = devices
-        if let data = try? JSONEncoder().encode(devices) {
-            UserDefaults.standard.set(data, forKey: storageKey)
-        }
-    }
-
-    public func addOrUpdateDevice(_ device: CustomWiFiDeviceConfig) {
-        if let idx = configs.firstIndex(where: { $0.id == device.id }) {
-            configs[idx] = device
-        } else {
-            configs.append(device)
-        }
-        saveDevices(configs)
-    }
-
-    private static func loadFromStorage(key: String) -> [CustomWiFiDeviceConfig]? {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode([CustomWiFiDeviceConfig].self, from: data)
-    }
-
-    public func fetchDevices() async throws -> [SmartDevice] {
-        return configs.map { cfg in
-            SmartDevice(
-                id: backendPrefix + cfg.id,
-                name: cfg.name,
-                room: cfg.room,
-                domain: cfg.domain,
-                state: "ready"
-            )
-        }
-    }
-
-    public func execute(command: SmartHomeCommand) async throws -> Bool {
-        guard command.entity_id.hasPrefix(backendPrefix) else { return false }
-        let rawId = String(command.entity_id.dropFirst(backendPrefix.count))
-        guard let device = configs.first(where: { $0.id == rawId }) else { return false }
-
-        // 1. Проверяем, настроен ли прямой локальный Wi-Fi HTTP URL
-        var targetURLString: String? = nil
-        switch command.action {
-        case "turn_on":
-            targetURLString = device.turnOnURL
-        case "turn_off":
-            targetURLString = device.turnOffURL
-        case "toggle":
-            targetURLString = device.toggleURL ?? device.turnOnURL
-        case "set_brightness":
-            if let tpl = device.brightnessURLTemplate, let pct = Int(command.value) {
-                let clamped = max(0, min(100, pct))
-                targetURLString = tpl.replacingOccurrences(of: "{value}", with: "\(clamped)")
-            }
-        default:
-            break
-        }
-
-        if let urlStr = targetURLString, !urlStr.isEmpty, let url = URL(string: urlStr) {
-            let (_, response) = try await session.data(from: url)
-            if let httpResp = response as? HTTPURLResponse {
-                return (200...299).contains(httpResp.statusCode)
-            }
-            return true
-        }
-
-        // 2. Fallback на Apple Shortcuts (для Tuya / Smart Life / Mi Home / Яндекс)
-        let shortcutName: String?
-        switch command.action {
-        case "turn_on", "toggle":
-            shortcutName = device.shortcutOnName
-        case "turn_off":
-            shortcutName = device.shortcutOffName
-        default:
-            shortcutName = nil
-        }
-
-        if let name = shortcutName, !name.isEmpty {
-            return await runAppleShortcut(named: name)
-        }
-
-        return false
-    }
-
-    @MainActor
-    private func runAppleShortcut(named name: String) -> Bool {
-        #if os(iOS)
-        guard let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") else {
-            return false
-        }
-        guard UIApplication.shared.canOpenURL(url) else { return false }
-        UIApplication.shared.open(url, options: [:], completionHandler: nil)
-        return true
-        #else
-        return false
-        #endif
-    }
-}
-
-// ============================================================================
-// ПУНКТ 3. Нативный Apple HomeKit + Гибридный диспетчер (объединяет всё вместе)
-// ============================================================================
-
-public final class AppleHomeKitBackend: NSObject, SmartHomeBackend, HMHomeManagerDelegate {
-    public let backendPrefix = "hk:"
-    private let homeManager = HMHomeManager()
-    private var isReady = false
-    private var readyContinuations: [CheckedContinuation<Void, Never>] = []
-    private var serviceMap: [String: HMService] = [:]
-
-    public override init() {
-        super.init()
-        homeManager.delegate = self
-    }
-
-    public func homeManagerDidUpdateHomes(_ manager: HMHomeManager) {
-        isReady = true
-        let continuations = readyContinuations
-        readyContinuations.removeAll()
-        for cont in continuations { cont.resume() }
-    }
-
-    private func waitUntilReady() async {
-        if isReady || !homeManager.homes.isEmpty {
-            isReady = true
-            return
-        }
-        await withCheckedContinuation { continuation in
-            if isReady || !homeManager.homes.isEmpty {
-                isReady = true
-                continuation.resume()
-            } else {
-                readyContinuations.append(continuation)
-            }
-        }
-    }
-
-    public func fetchDevices() async throws -> [SmartDevice] {
-        await waitUntilReady()
-        var devices: [SmartDevice] = []
-        var updatedMap: [String: HMService] = [:]
-        let targetHomes = homeManager.primaryHome.map { [$0] } ?? homeManager.homes
-
-        for home in targetHomes {
-            for accessory in home.accessories {
-                let roomName = accessory.room?.name ?? "Дом"
-                for service in accessory.services {
-                    guard let domain = mapServiceToDomain(service.serviceType) else { continue }
-                    let fullId = backendPrefix + service.uniqueIdentifier.uuidString
-                    updatedMap[fullId] = service
-                    let displayName = service.name.isEmpty ? accessory.name : service.name
-                    devices.append(SmartDevice(id: fullId, name: displayName, room: roomName, domain: domain, state: "ready"))
+        // Быстрая параллельная проверка стандартного mDNS-имени homeassistant.local:8123
+        Task {
+            if let url = URL(string: "http://homeassistant.local:8123/api/"),
+               let (_, resp) = try? await URLSession.shared.data(from: url),
+               let http = resp as? HTTPURLResponse,
+               (200...403).contains(http.statusCode) {
+                await MainActor.run {
+                    self.appendUnique("http://homeassistant.local:8123")
                 }
             }
         }
-        self.serviceMap = updatedMap
-        return devices
-    }
 
-    public func execute(command: SmartHomeCommand) async throws -> Bool {
-        guard command.entity_id.hasPrefix(backendPrefix) else { return false }
-        if serviceMap.isEmpty { _ = try await fetchDevices() }
-        guard let service = serviceMap[command.entity_id] else { return false }
-
-        switch command.action {
-        case "turn_on":
-            return try await writeCharacteristic(service: service, type: HMCharacteristicTypePowerState, value: true)
-        case "turn_off":
-            return try await writeCharacteristic(service: service, type: HMCharacteristicTypePowerState, value: false)
-        case "set_brightness":
-            if let level = Int(command.value) {
-                let clamped = max(0, min(100, level))
-                _ = try? await writeCharacteristic(service: service, type: HMCharacteristicTypePowerState, value: clamped > 0)
-                return try await writeCharacteristic(service: service, type: HMCharacteristicTypeBrightness, value: clamped)
-            }
-            return false
-        case "set_temperature":
-            if let temp = Double(command.value) {
-                return try await writeCharacteristic(service: service, type: HMCharacteristicTypeTargetTemperature, value: temp)
-            }
-            return false
-        default:
-            return false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+            self?.stopScan()
         }
     }
 
-    private func mapServiceToDomain(_ serviceType: String) -> String? {
-        switch serviceType {
-        case HMServiceTypeLightbulb: return "light"
-        case HMServiceTypeSwitch, HMServiceTypeOutlet: return "switch"
-        case HMServiceTypeThermostat, HMServiceTypeHeaterCooler: return "climate"
-        case HMServiceTypeWindowCovering: return "cover"
-        case HMServiceTypeFan, HMServiceTypeVentilationFan: return "fan"
-        default: return nil
+    func stopScan() {
+        browser.stop()
+        resolvingServices.removeAll()
+        isSearching = false
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        resolvingServices.append(service)
+        service.delegate = self
+        service.resolve(withTimeout: 4.0)
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        if let host = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) {
+            let port = sender.port > 0 ? sender.port : 8123
+            let urlStr = "http://\(host):\(port)"
+            DispatchQueue.main.async {
+                self.appendUnique(urlStr)
+            }
         }
     }
 
-    private func writeCharacteristic(service: HMService, type: String, value: Any) async throws -> Bool {
-        guard let characteristic = service.characteristics.first(where: { $0.characteristicType == type }) else {
-            return false
+    private func appendUnique(_ url: String) {
+        if !discoveredURLs.contains(url) {
+            discoveredURLs.append(url)
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            characteristic.writeValue(value) { error in
-                if let error = error { continuation.resume(throwing: error) }
-                else { continuation.resume() }
-            }
-        }
-        return true
     }
 }
 
-/// Единый гибридный диспетчер: объединяет устройства из Home Assistant, прямого Wi-Fi / Shortcuts и Apple HomeKit
-public final class CompositeSmartHomeBackend: SmartHomeBackend {
-    public let backendPrefix = "composite:"
-    private let backends: [SmartHomeBackend]
+// MARK: - Главный экран (Zero-UI в стиле Apple Home + кнопка гиковских настроек)
 
-    public init(backends: [SmartHomeBackend]) {
-        self.backends = backends
+struct SmartHomeDashboardView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var aiChatModel: AIChatModel
+
+    @AppStorage("ha_server_url") private var haServerURL: String = ""
+    @AppStorage("ha_long_lived_token") private var haToken: String = ""
+    @AppStorage("ha_enabled") private var haEnabled: Bool = false
+
+    @AppStorage("wifi_direct_enabled") private var wifiDirectEnabled: Bool = true
+    @AppStorage("homekit_enabled") private var homeKitEnabled: Bool = false
+
+    // Гиковские параметры
+    @AppStorage("ha_http_timeout") private var httpTimeout: Double = 6.0
+    @AppStorage("ha_gbnf_strict") private var strictGBNFMode: Bool = true
+
+    @StateObject private var discovery = HomeAssistantDiscovery()
+
+    @State private var devices: [SmartDevice] = []
+    @State private var wifiDevices: [CustomWiFiDeviceConfig] = []
+    @State private var selectedRoom: String = "Все"
+    @State private var isSyncing: Bool = false
+    @State private var activeDeviceIds: Set<String> = []
+
+    @State private var showQuickSetupSheet: Bool = false
+    @State private var showAddDeviceSheet: Bool = false
+    @State private var showGeekSettingsSheet: Bool = false
+    @State private var debugLogs: [String] = []
+
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
+    ]
+
+    private var rooms: [String] {
+        var unique = ["Все"]
+        let extracted = Set(devices.map { $0.room }).sorted()
+        unique.append(contentsOf: extracted)
+        return unique
     }
 
-    public func fetchDevices() async throws -> [SmartDevice] {
-        var allDevices: [SmartDevice] = []
-        for backend in backends {
-            if let list = try? await backend.fetchDevices() {
-                allDevices.append(contentsOf: list)
-            }
+    private var filteredDevices: [SmartDevice] {
+        if selectedRoom == "Все" {
+            return devices
         }
-        return allDevices
+        return devices.filter { $0.room == selectedRoom }
     }
 
-    public func execute(command: SmartHomeCommand) async throws -> Bool {
-        guard command.action != "chat_only", command.entity_id != "none" else {
-            return true
-        }
-        for backend in backends where command.entity_id.hasPrefix(backend.backendPrefix) {
-            return try await backend.execute(command: command)
-        }
-        return false
-    }
-}
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color(.systemGroupedBackground)
+                    .ignoresSafeArea()
 
-// MARK: - Главный агент умного дома поверх локального LLaMa
-
-public final class HomeAssistantAgent {
-    private let aiEngine: AI
-    private let backend: SmartHomeBackend
-    private(set) var cachedDevices: [SmartDevice] = []
-
-    public init(aiEngine: AI, backend: SmartHomeBackend) {
-        self.aiEngine = aiEngine
-        self.backend = backend
-    }
-
-    public func syncDevices() async {
-        if let list = try? await backend.fetchDevices() {
-            self.cachedDevices = list
-        }
-    }
-
-    private func buildDynamicGBNFGrammar() -> String {
-        let escapedIds = cachedDevices
-            .map { "\"\\\"" + $0.id.replacingOccurrences(of: "\"", with: "") + "\\\"\"" }
-        let entityRule = (["\"\\\"none\\\"\""] + escapedIds).joined(separator: " | ")
-
-        return """
-        root   ::= "{" ws "\\"action\\":" ws action "," ws "\\"entity_id\\":" ws entity "," ws "\\"value\\":" ws string "," ws "\\"reply\\":" ws string ws "}"
-        action ::= "\\"turn_on\\"" | "\\"turn_off\\"" | "\\"toggle\\"" | "\\"set_brightness\\"" | "\\"set_temperature\\"" | "\\"chat_only\\""
-        entity ::= \(entityRule)
-        string ::= "\\"" ([^"\\\\\\x7F\\x00-\\x1F] | "\\\\" ["\\\\bfnrt])* "\\""
-        ws     ::= [ \\t\\n\\r]*
-        """
-    }
-
-    private func buildSystemPrompt() -> String {
-        let devicesList = cachedDevices.map {
-            "- \($0.id) | Устройство: \($0.name) | Комната: \($0.room) | Тип: \($0.domain) | Состояние: \($0.state)"
-        }.joined(separator: "\n")
-
-        return """
-        Ты — локальный голосовой ассистент умного дома на iPhone.
-        Твоя задача — распознать команду пользователя и вернуть строгий JSON.
-
-        Доступные устройства в доме:
-        \(devicesList.isEmpty ? "(список устройств пуст, используй chat_only)" : devicesList)
-
-        Правила:
-        1. Выбери точный entity_id из списка (ориентируйся на название и комнату) и действие (turn_on, turn_off, toggle, set_brightness, set_temperature).
-        2. Для set_brightness передай число от 0 до 100 в поле value. Для set_temperature — число градусов (например, "22"). Для остальных действий — "none".
-        3. Если это обычный вопрос без управления домом — поставь action = "chat_only", entity_id = "none", value = "none", а в reply напиши полезный ответ.
-        4. Поле reply пиши кратко, естественно и по-русски.
-        """
-    }
-
-    public func handleUserRequest(_ userText: String, completion: @escaping (SmartHomeCommand, Bool) -> Void) {
-        guard let llamaModel = aiEngine.model else {
-            let fallback = SmartHomeCommand(action: "chat_only", entity_id: "none", value: "none", reply: "Модель не загружена.")
-            completion(fallback, false)
-            return
-        }
-
-        Task {
-            if self.cachedDevices.isEmpty {
-                await self.syncDevices()
-            }
-
-            let sysPrompt = self.buildSystemPrompt()
-            let grammar = self.buildDynamicGBNFGrammar()
-
-            self.aiEngine.performWhenIdle { [weak self] in
-                guard let self = self else { return }
-
-                llamaModel.generateStructuredJSON(
-                    prompt: userText,
-                    systemPrompt: sysPrompt,
-                    gbnfGrammar: grammar,
-                    maxTokens: 192,
-                    shouldExit: { [weak self] in
-                        self?.aiEngine.flagExit ?? true
-                    },
-                    onComplete: { jsonString in
-                        guard let data = jsonString.data(using: .utf8),
-                              let cmd = try? JSONDecoder().decode(SmartHomeCommand.self, from: data) else {
-                            let errCmd = SmartHomeCommand(
-                                action: "chat_only",
-                                entity_id: "none",
-                                value: "none",
-                                reply: "Не удалось разобрать команду."
-                            )
-                            DispatchQueue.main.async { completion(errCmd, false) }
-                            return
-                        }
-
-                        Task {
-                            let success = (try? await self.backend.execute(command: cmd)) ?? false
-                            if success && cmd.action != "chat_only" {
-                                await self.syncDevices()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        // Если ничего не подключено — мягкая Zero-Config карточка автопоиска
+                        if devices.isEmpty && !isSyncing {
+                            zeroConfigOnboardingCard
+                        } else {
+                            // Фильтр комнат в стиле Apple Home
+                            if rooms.count > 2 {
+                                roomFilterPills
                             }
-                            await MainActor.run {
-                                completion(cmd, success)
+
+                            // Сетка плиток устройств
+                            LazyVGrid(columns: gridColumns, spacing: 12) {
+                                ForEach(filteredDevices) { device in
+                                    SmartDeviceTile(
+                                        device: device,
+                                        isActive: isDeviceOn(device),
+                                        onTap: { toggleDevice(device) }
+                                    )
+                                }
                             }
+                            .padding(.horizontal, 16)
                         }
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
+                }
+                .refreshable {
+                    await refreshAllDevices()
+                }
+            }
+            .navigationTitle("Мой дом")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Готово") {
+                        dismiss()
+                    }
+                    .fontWeight(.medium)
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    // Кнопка быстрого добавления прибора (+)
+                    Button {
+                        showAddDeviceSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Добавить устройство")
+
+                    // Отдельная гиковская кнопка (инженерные настройки, GBNF, JSON-тест, логи)
+                    Button {
+                        showGeekSettingsSheet = true
+                    } label: {
+                        Image(systemName: "terminal")
+                    }
+                    .accessibilityLabel("Инженерные настройки")
+
+                    // Кнопка простых настроек подключения (шестерёнка)
+                    Button {
+                        showQuickSetupSheet = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("Подключения")
+                }
+            }
+            .sheet(isPresented: $showQuickSetupSheet) {
+                ZeroUIConnectionSheet(
+                    haServerURL: $haServerURL,
+                    haToken: $haToken,
+                    haEnabled: $haEnabled,
+                    wifiDirectEnabled: $wifiDirectEnabled,
+                    homeKitEnabled: $homeKitEnabled,
+                    discovery: discovery,
+                    onApply: {
+                        Task { await refreshAllDevices() }
                     }
                 )
             }
+            .sheet(isPresented: $showAddDeviceSheet) {
+                ZeroUIAddDeviceSheet { newConfig in
+                    let backend = DirectWiFiAndShortcutsBackend()
+                    backend.addOrUpdateDevice(newConfig)
+                    reloadStoredWiFiDevices()
+                    Task { await refreshAllDevices() }
+                }
+            }
+            .sheet(isPresented: $showGeekSettingsSheet) {
+                GeekSmartHomeSettingsSheet(
+                    haServerURL: $haServerURL,
+                    haToken: $haToken,
+                    haEnabled: $haEnabled,
+                    wifiDirectEnabled: $wifiDirectEnabled,
+                    homeKitEnabled: $homeKitEnabled,
+                    httpTimeout: $httpTimeout,
+                    strictGBNFMode: $strictGBNFMode,
+                    devices: devices,
+                    wifiDevices: $wifiDevices,
+                    debugLogs: $debugLogs,
+                    onReload: {
+                        DirectWiFiAndShortcutsBackend().saveDevices(wifiDevices)
+                        Task { await refreshAllDevices() }
+                    },
+                    onExecuteRawCommand: { cmd in
+                        await executeCommandWithLogging(cmd)
+                    }
+                )
+            }
+            .onAppear {
+                reloadStoredWiFiDevices()
+                if devices.isEmpty {
+                    discovery.startScan()
+                }
+                Task { await refreshAllDevices() }
+            }
+        }
+    }
+
+    // MARK: - Zero-Config карточка при первом открытии
+
+    private var zeroConfigOnboardingCard: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "house.and.flag.fill")
+                .font(.system(size: 44))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(.orange)
+                .padding(.top, 8)
+
+            VStack(spacing: 6) {
+                Text("Умный дом готов к работе")
+                    .font(.title3.weight(.semibold))
+                Text("Подключите найденный сервер Home Assistant в один тап или добавьте Wi-Fi розетку.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            if !discovery.discoveredURLs.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(discovery.discoveredURLs, id: \.self) { foundURL in
+                        Button {
+                            haServerURL = foundURL
+                            haEnabled = true
+                            showQuickSetupSheet = true
+                        } label: {
+                            HStack {
+                                Image(systemName: "sparkle.magnifyingglass")
+                                Text("Найден дом: \(foundURL.replacingOccurrences(of: "http://", with: ""))")
+                                    .fontWeight(.medium)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(14)
+                            .background(Color.accentColor.opacity(0.12))
+                            .foregroundStyle(Color.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                    }
+                }
+            } else if discovery.isSearching {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Поиск устройств в локальной сети...")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    showAddDeviceSheet = true
+                } label: {
+                    Label("Добавить прибор", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color.accentColor)
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                Button {
+                    showQuickSetupSheet = true
+                } label: {
+                    Label("Подключить HA", systemImage: "link")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color(.tertiarySystemFill))
+                        .foregroundStyle(.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
+        }
+        .padding(20)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: - Горизонтальные пилюли комнат
+
+    private var roomFilterPills: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(rooms, id: \.self) { room in
+                    let isSelected = (selectedRoom == room)
+                    Button {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            selectedRoom = room
+                        }
+                    } label: {
+                        Text(room)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(isSelected ? Color.primary : Color(.secondarySystemGroupedBackground))
+                            .foregroundStyle(isSelected ? Color(.systemBackground) : Color.primary)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    // MARK: - Логика состояния и переключения
+
+    private func isDeviceOn(_ device: SmartDevice) -> Bool {
+        if activeDeviceIds.contains(device.id) { return true }
+        let s = device.state.lowercased()
+        return s == "on" || s == "open" || s == "heating" || s == "cooling"
+    }
+
+    private func toggleDevice(_ device: SmartDevice) {
+        #if os(iOS)
+        let generator = UIImpactFeedbackGenerator(style: .medium)
+        generator.impactOccurred()
+        #endif
+
+        let currentlyOn = isDeviceOn(device)
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
+            if currentlyOn {
+                activeDeviceIds.remove(device.id)
+            } else {
+                activeDeviceIds.insert(device.id)
+            }
+        }
+
+        let action = currentlyOn ? "turn_off" : "turn_on"
+        let cmd = SmartHomeCommand(action: action, entity_id: device.id, value: "none", reply: "")
+        Task {
+            await executeCommandWithLogging(cmd)
+        }
+    }
+
+    private func executeCommandWithLogging(_ cmd: SmartHomeCommand) async {
+        let composite = buildActiveBackend()
+        let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        await MainActor.run {
+            debugLogs.insert("[\(ts)] → \(cmd.action) | \(cmd.entity_id) (val=\(cmd.value))", at: 0)
+        }
+        do {
+            let ok = try await composite.execute(command: cmd)
+            await MainActor.run {
+                debugLogs.insert("[\(ts)] ← \(ok ? "OK (200)" : "FAILED")", at: 0)
+            }
+            if ok {
+                await refreshAllDevices()
+            }
+        } catch {
+            await MainActor.run {
+                debugLogs.insert("[\(ts)] ✕ ERROR: \(error.localizedDescription)", at: 0)
+            }
+        }
+    }
+
+    private func reloadStoredWiFiDevices() {
+        if let data = UserDefaults.standard.data(forKey: "com.llmfarm.custom_wifi_devices_v1"),
+           let decoded = try? JSONDecoder().decode([CustomWiFiDeviceConfig].self, from: data) {
+            self.wifiDevices = decoded
+        }
+    }
+
+    private func buildActiveBackend() -> CompositeSmartHomeBackend {
+        var list: [SmartHomeBackend] = []
+        if wifiDirectEnabled {
+            list.append(DirectWiFiAndShortcutsBackend(initialDevices: wifiDevices))
+        }
+        if haEnabled,
+           let url = URL(string: haServerURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+           !haToken.isEmpty {
+            list.append(HomeAssistantRESTBackend(baseURL: url, longLivedToken: haToken))
+        }
+        if homeKitEnabled {
+            list.append(AppleHomeKitBackend())
+        }
+        return CompositeSmartHomeBackend(backends: list)
+    }
+
+    private func refreshAllDevices() async {
+        isSyncing = true
+        let composite = buildActiveBackend()
+        if let fetched = try? await composite.fetchDevices() {
+            await MainActor.run {
+                self.devices = fetched
+                self.activeDeviceIds = Set(fetched.filter {
+                    let s = $0.state.lowercased()
+                    return s == "on" || s == "open"
+                }.map { $0.id })
+                self.isSyncing = false
+            }
+        } else {
+            await MainActor.run {
+                self.isSyncing = false
+            }
+        }
+    }
+}
+
+// MARK: - Плитка устройства в стиле Apple Home
+
+private struct SmartDeviceTile: View {
+    let device: SmartDevice
+    let isActive: Bool
+    let onTap: () -> Void
+
+    private var accentColor: Color {
+        switch device.domain {
+        case "light": return .orange
+        case "climate": return .cyan
+        case "cover": return .indigo
+        case "fan": return .mint
+        default: return .yellow
+        }
+    }
+
+    private var iconName: String {
+        switch device.domain {
+        case "light": return isActive ? "lightbulb.fill" : "lightbulb"
+        case "switch": return isActive ? "powerplug.fill" : "powerplug"
+        case "climate": return "thermometer.medium"
+        case "cover": return isActive ? "blinds.vertical.open" : "blinds.vertical.closed"
+        case "fan": return "fan.fill"
+        default: return "sparkles"
+        }
+    }
+
+    private var statusText: String {
+        if device.state == "ready" {
+            return isActive ? "Вкл." : "Готово"
+        }
+        switch device.state.lowercased() {
+        case "on": return "Включено"
+        case "off": return "Выключено"
+        default: return device.state
+        }
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    ZStack {
+                        Circle()
+                            .fill(isActive ? accentColor : Color(.tertiarySystemFill))
+                            .frame(width: 38, height: 38)
+                        Image(systemName: iconName)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(isActive ? .white : .secondary)
+                    }
+                    Spacer()
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.room)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Text(device.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(statusText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(isActive ? accentColor : .secondary)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isActive ? Color(.systemBackground) : Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: isActive ? Color.black.opacity(0.06) : .clear, radius: 8, x: 0, y: 3)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Простая шторка подключения (Zero-Config, по шестерёнке)
+
+private struct ZeroUIConnectionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @Binding var haServerURL: String
+    @Binding var haToken: String
+    @Binding var haEnabled: Bool
+    @Binding var wifiDirectEnabled: Bool
+    @Binding var homeKitEnabled: Bool
+
+    @ObservedObject var discovery: HomeAssistantDiscovery
+    let onApply: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("Home Assistant", isOn: $haEnabled.animation())
+                    if haEnabled {
+                        if !discovery.discoveredURLs.isEmpty {
+                            ForEach(discovery.discoveredURLs, id: \.self) { url in
+                                Button {
+                                    haServerURL = url
+                                } label: {
+                                    HStack {
+                                        Text(url)
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        if haServerURL == url {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        TextField("Адрес сервера (http://...)", text: $haServerURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+
+                        HStack {
+                            SecureField("Токен доступа", text: $haToken)
+                            #if os(iOS)
+                            Button {
+                                if let clip = UIPasteboard.general.string {
+                                    haToken = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                                }
+                            } label: {
+                                Image(systemName: "doc.on.clipboard")
+                            }
+                            .buttonStyle(.borderless)
+                            #endif
+                        }
+                    }
+                } header: {
+                    Text("Домашний сервер")
+                }
+
+                Section {
+                    Toggle("Прямой Wi-Fi и Команды", isOn: $wifiDirectEnabled)
+                    Toggle("Apple HomeKit", isOn: $homeKitEnabled)
+                } header: {
+                    Text("Локальные протоколы")
+                }
+            }
+            .navigationTitle("Подключения")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") {
+                        onApply()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                if discovery.discoveredURLs.isEmpty {
+                    discovery.startScan()
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Гиковская шторка (иконка terminal: GBNF, JSON-консоль, шаблоны URL, логи)
+
+private struct GeekSmartHomeSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @Binding var haServerURL: String
+    @Binding var haToken: String
+    @Binding var haEnabled: Bool
+    @Binding var wifiDirectEnabled: Bool
+    @Binding var homeKitEnabled: Bool
+    @Binding var httpTimeout: Double
+    @Binding var strictGBNFMode: Bool
+
+    let devices: [SmartDevice]
+    @Binding var wifiDevices: [CustomWiFiDeviceConfig]
+    @Binding var debugLogs: [String]
+
+    let onReload: () -> Void
+    let onExecuteRawCommand: (SmartHomeCommand) async -> Void
+
+    @State private var testEntityId: String = ""
+    @State private var testAction: String = "toggle"
+    @State private var testValue: String = "none"
+    @State private var showGBNFPreview: Bool = false
+
+    private var generatedGBNFPreview: String {
+        let ids = (["\"\\\"none\\\"\""] + devices.map { "\"\\\"" + $0.id + "\\\"\"" }).joined(separator: " | ")
+        return """
+        root   ::= "{" ws "\\"action\\":" ws action "," ws "\\"entity_id\\":" ws entity "," ws "\\"value\\":" ws string "," ws "\\"reply\\":" ws string ws "}"
+        action ::= "\\"turn_on\\"" | "\\"turn_off\\"" | "\\"toggle\\"" | "\\"set_brightness\\"" | "\\"set_temperature\\"" | "\\"chat_only\\""
+        entity ::= \(ids)
+        """
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Сеть и API Endpoint") {
+                    TextField("Base URL (LAN / Tailscale)", text: $haServerURL)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Bearer Long-Lived Token", text: $haToken)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Stepper("HTTP Timeout: \(Int(httpTimeout)) сек.", value: $httpTimeout, in: 1...30)
+                }
+
+                Section("LLM Tool Calling & GBNF Grammar") {
+                    Toggle("Строгая GBNF-грамматика сэмплера", isOn: $strictGBNFMode)
+                    DisclosureGroup("Предпросмотр активной GBNF-схемы", isExpanded: $showGBNFPreview) {
+                        Text(generatedGBNFPreview)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                Section("Ручной вызов JSON-команды (Debug)") {
+                    Picker("Entity ID", selection: $testEntityId) {
+                        Text("Выберите entity_id").tag("")
+                        ForEach(devices) { dev in
+                            Text("\(dev.id) (\(dev.name))").tag(dev.id)
+                        }
+                    }
+                    Picker("Action", selection: $testAction) {
+                        Text("turn_on").tag("turn_on")
+                        Text("turn_off").tag("turn_off")
+                        Text("toggle").tag("toggle")
+                        Text("set_brightness").tag("set_brightness")
+                        Text("set_temperature").tag("set_temperature")
+                    }
+                    TextField("Value (напр. 50 или 22.5)", text: $testValue)
+                        .font(.system(.footnote, design: .monospaced))
+
+                    Button {
+                        let cmd = SmartHomeCommand(
+                            action: testAction,
+                            entity_id: testEntityId,
+                            value: testValue.isEmpty ? "none" : testValue,
+                            reply: "debug"
+                        )
+                        Task { await onExecuteRawCommand(cmd) }
+                    } label: {
+                        Label("Выполнить POST / HTTP запрос", systemImage: "play.fill")
+                    }
+                    .disabled(testEntityId.isEmpty)
+                }
+
+                Section("Реестр кастомных Wi-Fi / URL шаблонов (\(wifiDevices.count))") {
+                    if wifiDevices.isEmpty {
+                        Text("Нет кастомных устройств")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach($wifiDevices) { $dev in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("\(dev.name) [wifi:\(dev.id)]")
+                                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                                TextField("turn_on URL", text: Binding(
+                                    get: { dev.turnOnURL ?? "" },
+                                    set: { dev.turnOnURL = $0.isEmpty ? nil : $0 }
+                                ))
+                                .font(.system(size: 11, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+
+                                TextField("turn_off URL", text: Binding(
+                                    get: { dev.turnOffURL ?? "" },
+                                    set: { dev.turnOffURL = $0.isEmpty ? nil : $0 }
+                                ))
+                                .font(.system(size: 11, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+
+                                TextField("brightness URL ({value})", text: Binding(
+                                    get: { dev.brightnessURLTemplate ?? "" },
+                                    set: { dev.brightnessURLTemplate = $0.isEmpty ? nil : $0 }
+                                ))
+                                .font(.system(size: 11, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .onDelete { offsets in
+                            wifiDevices.remove(atOffsets: offsets)
+                        }
+                    }
+                }
+
+                Section {
+                    if debugLogs.isEmpty {
+                        Text("Лог пуст. Отправьте любую команду устройству.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(debugLogs.prefix(20), id: \.self) { entry in
+                            Text(entry)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("Лог запросов API")
+                        Spacer()
+                        if !debugLogs.isEmpty {
+                            Button("Очистить") {
+                                debugLogs.removeAll()
+                            }
+                            .font(.caption)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Инженерный режим")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Применить") {
+                        onReload()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                if testEntityId.isEmpty, let first = devices.first {
+                    testEntityId = first.id
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Добавление прибора в 2 клика (Zero-UI пресеты)
+
+private struct ZeroUIAddDeviceSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    enum PresetType: String, CaseIterable, Identifiable {
+        case shelly = "Shelly (Wi-Fi)"
+        case tasmota = "Tasmota (Wi-Fi)"
+        case wled = "WLED Лента"
+        case shortcut = "Быстрая команда"
+        var id: String { rawValue }
+    }
+
+    @State private var preset: PresetType = .shelly
+    @State private var name: String = ""
+    @State private var room: String = "Зал"
+    @State private var ipAddress: String = "192.168.1."
+    @State private var shortcutOnName: String = ""
+    @State private var shortcutOffName: String = ""
+
+    let onSave: (CustomWiFiDeviceConfig) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Название (например, Торшер)", text: $name)
+                    TextField("Комната (например, Спальня)", text: $room)
+                }
+
+                Section("Тип устройства") {
+                    Picker("Тип", selection: $preset) {
+                        ForEach(PresetType.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+
+                    if preset == .shortcut {
+                        TextField("Команда «Включить» из приложения Команды", text: $shortcutOnName)
+                        TextField("Команда «Выключить» (необязательно)", text: $shortcutOffName)
+                    } else {
+                        TextField("IP-адрес устройства (192.168.1.45)", text: $ipAddress)
+                            .keyboardType(.decimalPad)
+                    }
+                }
+            }
+            .navigationTitle("Новый прибор")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Добавить") {
+                        onSave(buildDeviceConfig())
+                        dismiss()
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func buildDeviceConfig() -> CustomWiFiDeviceConfig {
+        let cleanIP = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = name.lowercased()
+            .replacingOccurrences(of: " ", with: "_")
+            .filter { $0.isLetter || $0.isNumber || $0 == "_" }
+        let deviceId = slug.isEmpty ? UUID().uuidString : "\(slug)_\(Int.random(in: 10...99))"
+
+        switch preset {
+        case .shelly:
+            return CustomWiFiDeviceConfig(
+                id: deviceId,
+                name: name,
+                room: room,
+                domain: "switch",
+                turnOnURL: "http://\(cleanIP)/relay/0?turn=on",
+                turnOffURL: "http://\(cleanIP)/relay/0?turn=off",
+                toggleURL: "http://\(cleanIP)/relay/0?turn=toggle"
+            )
+        case .tasmota:
+            return CustomWiFiDeviceConfig(
+                id: deviceId,
+                name: name,
+                room: room,
+                domain: "switch",
+                turnOnURL: "http://\(cleanIP)/cm?cmnd=Power%20On",
+                turnOffURL: "http://\(cleanIP)/cm?cmnd=Power%20Off",
+                toggleURL: "http://\(cleanIP)/cm?cmnd=Power%20Toggle"
+            )
+        case .wled:
+            return CustomWiFiDeviceConfig(
+                id: deviceId,
+                name: name,
+                room: room,
+                domain: "light",
+                turnOnURL: "http://\(cleanIP)/win&T=1",
+                turnOffURL: "http://\(cleanIP)/win&T=0",
+                toggleURL: "http://\(cleanIP)/win&T=2",
+                brightnessURLTemplate: "http://\(cleanIP)/win&A={value}"
+            )
+        case .shortcut:
+            return CustomWiFiDeviceConfig(
+                id: deviceId,
+                name: name,
+                room: room,
+                domain: "switch",
+                shortcutOnName: shortcutOnName,
+                shortcutOffName: shortcutOffName.isEmpty ? nil : shortcutOffName
+            )
         }
     }
 }
