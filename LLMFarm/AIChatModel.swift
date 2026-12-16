@@ -28,13 +28,12 @@ enum ModelLoadState {
     case loading
     case loaded
     case error
-    // Используется ChatView
     case ragIndexLoading
     case ragSearch
     case webSearch
 }
 
-/// Запись о RAG-документе для UI (LLMTextInput, DocsView).
+/// Запись о RAG-документе для UI.
 struct RAGDocumentRecord: Identifiable, Equatable {
     let id = UUID()
     var fileName: String
@@ -42,6 +41,28 @@ struct RAGDocumentRecord: Identifiable, Equatable {
     var fileSizeBytes: Int64 = 0
     var charCount: Int = 0
     var pageCount: Int = 0
+}
+
+/// Потокобезопасный контейнер для одного значения.
+/// Синхронный доступ (в отличие от `actor`) — можно читать из C-колбэка llama.cpp.
+final class StateBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: T
+
+    init(_ value: T) { self._value = value }
+
+    var value: T {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _value
+        }
+        set {
+            lock.lock()
+            _value = newValue
+            lock.unlock()
+        }
+    }
 }
 
 @MainActor
@@ -64,28 +85,19 @@ final class AIChatModel: ObservableObject {
 
     // MARK: - Совместимость с UI
 
-    /// Алиас для `title`. ChatView обращается к `aiChatModel.Title`.
     var Title: String {
         get { title }
         set { title = newValue }
     }
 
-    /// Генерация активна. ChatView / LLMTextInput читают `aiChatModel.predicting`.
     var predicting: Bool { AI_typing > 0 }
 
-    /// Прогресс загрузки модели (0…1) для ProgressView.
     @Published var load_progress: Double = 0.0
-
-    /// Загружен ли RAG-индекс (DocsView / LLMTextInput).
     @Published var ragIndexLoaded: Bool = false
-
-    /// Список RAG-документов для UI.
     @Published var ragDocuments: [RAGDocumentRecord] = []
-
-    /// Пользовательский выбор документов (filename -> isSelected).
     @Published var ragDocumentsState: [String: Bool] = [:]
 
-    // MARK: - Конфигурация модели, RAG и веб-поиска
+    // MARK: - Конфигурация
 
     @Published var is_mmodal: Bool = false
     @Published var useRag: Bool = false
@@ -98,43 +110,26 @@ final class AIChatModel: ObservableObject {
     var modelConfig: [String: AnyObject] = [:]
     var detectedPreset: DetectedModelPreset? = nil
 
-    // MARK: - Потокобезопасные флаги
+    // MARK: - Потокобезопасные флаги (через StateBox)
 
-    private let state_lock = NSLock()
+    private let abortBox = StateBox(false)
+    private let loopGuardBox = StateBox(false)
 
-    private var _abortRequestedForCurrentGeneration: Bool = false
     private var abortRequestedForCurrentGeneration: Bool {
-        get {
-            state_lock.lock()
-            defer { state_lock.unlock() }
-            return _abortRequestedForCurrentGeneration
-        }
-        set {
-            state_lock.lock()
-            _abortRequestedForCurrentGeneration = newValue
-            state_lock.unlock()
-        }
+        get { abortBox.value }
+        set { abortBox.value = newValue }
     }
 
-    private var _loopGuardTriggeredForCurrentGeneration: Bool = false
     private var loopGuardTriggeredForCurrentGeneration: Bool {
-        get {
-            state_lock.lock()
-            defer { state_lock.unlock() }
-            return _loopGuardTriggeredForCurrentGeneration
-        }
-        set {
-            state_lock.lock()
-            _loopGuardTriggeredForCurrentGeneration = newValue
-            state_lock.unlock()
-        }
+        get { loopGuardBox.value }
+        set { loopGuardBox.value = newValue }
     }
 
     private var activeGenerationID: UUID? = nil
     private var lastTerminationWasLoopOrAbort: Bool = false
     private var stoppedByStopWordForCurrentGeneration: Bool = false
 
-    // MARK: - Маршрутизатор, семантическая карта и память контекста
+    // MARK: - Маршрутизатор, семантическая карта, память
 
     let promptRouter = PromptRouter()
     let semanticMap = SemanticContextMapManager()
@@ -223,7 +218,6 @@ final class AIChatModel: ObservableObject {
         self.refreshRAGDocumentsState()
     }
 
-    /// Перегрузка для LLMTextInput.swift: создаёт новый RAG-чат и возвращает его selection-dict.
     func createNewChatSession(titlePrefix: String, icon: String) -> Dictionary<String, String>? {
         stop_predict()
         self.messages.removeAll()
@@ -321,7 +315,6 @@ final class AIChatModel: ObservableObject {
         ChatMemoryManager.shared.syncFromMessagesIfNeeded(chatName: self.chat_name, messages: self.messages)
     }
 
-    /// Перезагрузка чата при смене selection (ChatView.reload).
     func reload_chat(_ selection: Dictionary<String, String>?) {
         guard let selection = selection, let newChatName = selection["chat"] else { return }
         updateChatTarget(chatName: newChatName)
@@ -350,7 +343,6 @@ final class AIChatModel: ObservableObject {
         self.refreshRAGDocumentsState()
     }
 
-    /// Синхронное обновление списка RAG-документов.
     func refreshRAGDocumentsState() {
         guard let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             self.ragDocuments = []
@@ -391,7 +383,6 @@ final class AIChatModel: ObservableObject {
 
     // MARK: - Загрузка конфигурации модели
 
-    /// Совместимая перегрузка для OneShortQuery.swift.
     func load_model_by_chat_name_prepare(
         _ chatName: String,
         in_text query: String,
@@ -520,9 +511,10 @@ final class AIChatModel: ObservableObject {
         aiInstance.model?.sampleParams = prepared.sampleParams
         aiInstance.model?.parse_skip_tokens()
 
-        aiInstance.model?.evalCallback = { [weak self] _ in
-            guard let self = self else { return false }
-            return self.abortRequestedForCurrentGeneration
+        // Захватываем StateBox (Sendable), а не self — убирает Swift 6 warning.
+        let abortBox = self.abortBox
+        aiInstance.model?.evalCallback = { _ in
+            return abortBox.value
         }
 
         self.chat = aiInstance
@@ -579,7 +571,7 @@ final class AIChatModel: ObservableObject {
         }
     }
 
-    // MARK: - Термо- и энергоадаптивный бюджет токенов
+    // MARK: - Термо/энерго-бюджет токенов
 
     private func resolveThermalAwareMaxTokens(_ requested: Int32, chatModel: LLaMa) -> Int32 {
         #if os(iOS)
@@ -606,7 +598,6 @@ final class AIChatModel: ObservableObject {
         useRag: Bool? = nil,
         useWebSearch: Bool? = nil
     ) {
-        // Поддержка необязательных override-флагов от LLMTextInput.
         if let u = useRag { self.useRag = u }
         if let w = useWebSearch { self.useWebSearch = w }
 
@@ -1156,7 +1147,7 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
-    // MARK: - Вычислительный сопроцессор JavaScriptCore
+    // MARK: - JavaScriptCore сопроцессор
 
     private func processStreamingMathBuffer(_ incoming: String) -> String {
         let combined = self.mathEvalTailBuffer + incoming
@@ -1460,7 +1451,7 @@ final class AIChatModel: ObservableObject {
         #endif
     }
 
-    // MARK: - Сборка префикса, RAG-контекст, холодный старт
+    // MARK: - Сборка префикса, RAG, холодный старт
 
     private func resolveCachedPrefix(
         routeResult: PromptRouteResult,
@@ -1627,9 +1618,9 @@ final class AIChatModel: ObservableObject {
         return String(text[..<idx]) + "…"
     }
 
-    // MARK: - Стоп-слова, форматирование Markdown и LaTeX
+    // MARK: - Стоп-слова, форматирование
 
-    /// Internal (не private), т.к. вызывается из OneShortQuery.swift.
+    /// Internal — вызывается из OneShortQuery.swift.
     func check_stop_words(_ incoming: String, _ candidateText: inout String) -> Bool {
         guard let chatModel = self.chat?.model else { return true }
         let stops = chatModel.contextParams.reverse_prompt
