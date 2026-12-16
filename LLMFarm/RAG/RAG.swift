@@ -94,7 +94,12 @@ public func saveRAGManifest(_ manifest: RAGChatManifest, ragURL: URL) {
 }
 
 /// Переключает активность (галочку) конкретного файла. Минимум один файл всегда остаётся выбранным.
-public func setRAGDocumentSelected(fileName: String, isSelected: Bool, ragURL: URL) -> [RAGDocumentRecord] {
+public func setRAGDocumentSelected(
+    fileName: String,
+    isSelected: Bool,
+    ragURL: URL,
+    semanticMap: SemanticContextMapManager? = nil
+) -> [RAGDocumentRecord] {
     var manifest = loadRAGManifest(ragURL: ragURL)
     guard let targetIdx = manifest.documents.firstIndex(where: { $0.fileName == fileName }) else {
         return manifest.documents
@@ -109,6 +114,25 @@ public func setRAGDocumentSelected(fileName: String, isSelected: Bool, ragURL: U
 
     manifest.documents[targetIdx].isSelected = isSelected
     saveRAGManifest(manifest, ragURL: ragURL)
+
+    if let semanticMap {
+        let updatedDoc = manifest.documents[targetIdx]
+        if isSelected {
+            let parsedClauses = updatedDoc.clauses.map { entry in
+                ParsedDocumentClause(
+                    chapter: entry.sectionTitle,
+                    clauseNumber: entry.clauseId == "Преамбула" ? nil : entry.clauseId,
+                    title: DocumentClauseParser.truncateAtWordBoundary(entry.text, maxChars: 80),
+                    content: entry.text,
+                    pageNumber: entry.page
+                )
+            }
+            semanticMap.indexDocumentClauses(fileName: updatedDoc.fileName, clauses: parsedClauses)
+        } else {
+            semanticMap.removeDocument(fileName: updatedDoc.fileName)
+        }
+    }
+
     return manifest.documents
 }
 
@@ -159,18 +183,22 @@ public func syncRAGManifestWithDocs(
 
     if let semanticMap {
         for doc in manifest.documents {
-            let alreadyIndexed = semanticMap.roots.contains { $0.isDocument && $0.entityName == doc.fileName }
-            if !alreadyIndexed {
-                let parsedClauses = doc.clauses.map { entry in
-                    ParsedDocumentClause(
-                        chapter: entry.sectionTitle,
-                        clauseNumber: entry.clauseId == "Преамбула" ? nil : entry.clauseId,
-                        title: DocumentClauseParser.truncateAtWordBoundary(entry.text, maxChars: 80),
-                        content: entry.text,
-                        pageNumber: entry.page
-                    )
+            if doc.isSelected {
+                let alreadyIndexed = semanticMap.roots.contains { $0.isDocument && $0.entityName == doc.fileName }
+                if !alreadyIndexed {
+                    let parsedClauses = doc.clauses.map { entry in
+                        ParsedDocumentClause(
+                            chapter: entry.sectionTitle,
+                            clauseNumber: entry.clauseId == "Преамбула" ? nil : entry.clauseId,
+                            title: DocumentClauseParser.truncateAtWordBoundary(entry.text, maxChars: 80),
+                            content: entry.text,
+                            pageNumber: entry.page
+                        )
+                    }
+                    semanticMap.indexDocumentClauses(fileName: doc.fileName, clauses: parsedClauses)
                 }
-                semanticMap.indexDocumentClauses(fileName: doc.fileName, clauses: parsedClauses)
+            } else {
+                semanticMap.removeDocument(fileName: doc.fileName)
             }
         }
     }
@@ -178,16 +206,22 @@ public func syncRAGManifestWithDocs(
     return manifest.documents
 }
 
-/// Гарантирует, что все документы из манифеста действительно присутствуют в `similarityIndex`.
+/// Гарантирует, что все документы из манифеста действительно присутствуют в `similarityIndex` текущего чата.
 public func ensureDocumentsIndexed(ragURL: URL, chunkSize: Int = 900, chunkOverlap: Int = 160) async {
     let manifest = loadRAGManifest(ragURL: ragURL)
     guard !manifest.documents.isEmpty else { return }
+
+    if loadedIndexDirectoryPath != ragURL.path {
+        similarityIndex = nil
+        loadedIndexDirectoryPath = nil
+    }
 
     if similarityIndex == nil {
         await loadExistingIndex(url: ragURL, name: "RAG_index")
     }
     if similarityIndex == nil {
         similarityIndex = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
+        loadedIndexDirectoryPath = ragURL.path
     }
     guard let index = similarityIndex else { return }
 
@@ -212,6 +246,7 @@ public func ensureDocumentsIndexed(ragURL: URL, chunkSize: Int = 900, chunkOverl
 
     if didAddAny {
         similarityIndex = index
+        loadedIndexDirectoryPath = ragURL.path
         saveIndex(url: ragURL, name: "RAG_index")
     }
 }
@@ -294,12 +329,20 @@ private func extractPagesFromDocument(at fileURL: URL) -> [ParsedPageContent] {
 
     if let rawText = try? String(contentsOf: fileURL, encoding: .utf8), !rawText.isEmpty {
         let lines = rawText.components(separatedBy: .newlines)
-        let pageLinesCount = 45
+        let targetPageLines = 45
+        let maxPageLines = 65
         var pages: [(Int, String)] = []
         var pageNum = 1
         var idx = 0
         while idx < lines.count {
-            let end = min(idx + pageLinesCount, lines.count)
+            var end = min(idx + targetPageLines, lines.count)
+            // Ищем ближайшую пустую строку (границу абзаца/пункта), чтобы не разрывать пункт посередине
+            if end < lines.count {
+                let searchLimit = min(idx + maxPageLines, lines.count)
+                if let blankIdx = (end..<searchLimit).first(where: { lines[$0].trimmingCharacters(in: .whitespaces).isEmpty }) {
+                    end = blankIdx + 1
+                }
+            }
             let chunk = lines[idx..<end].joined(separator: "\n")
             pages.append((pageNum, chunk))
             pageNum += 1
@@ -324,6 +367,12 @@ private func normalizeAndCleanPages(_ rawPages: [(Int, String)]) -> [ParsedPageC
         }
     }
     let repeatedBoilerplate = Set(lineFrequency.filter { $0.value >= 3 }.keys)
+
+    let tableHeaderKeywords = [
+        "наименование", "фамилия", "страховая сумма", "код услуги", "номер телефона",
+        "параметр", "единица", "количество", "стоимость", "итого", "характеристика",
+        "мощность", "напряжение", "сечение", "марка", "parameter", "description", "amount", "price"
+    ]
 
     var result: [ParsedPageContent] = []
     var currentSection = "Общие положения"
@@ -357,7 +406,7 @@ private func normalizeAndCleanPages(_ rawPages: [(Int, String)]) -> [ParsedPageC
                 if cells.count >= 2 {
                     let isHeaderRow = cells.contains { cell in
                         let l = cell.lowercased()
-                        return l.contains("наименование") || l.contains("фамилия") || l.contains("страховая сумма") || l.contains("код услуги") || l.contains("номер телефона")
+                        return tableHeaderKeywords.contains(where: { l.contains($0) })
                     }
                     if isHeaderRow {
                         activeTableHeaders = cells
@@ -426,7 +475,9 @@ private func buildDocumentRecord(
 
     let fullText = pages.map { $0.cleanedText }.joined(separator: "\n")
     let extracted = extractClauses(from: pages)
-    semanticMap?.indexDocumentClauses(fileName: fileURL.lastPathComponent, clauses: extracted.parsed)
+    if isSelected {
+        semanticMap?.indexDocumentClauses(fileName: fileURL.lastPathComponent, clauses: extracted.parsed)
+    }
 
     let fileSize = Int64(fileSize(fromPath: fileURL.path) ?? 0)
     let passport = generateDocumentPassport(
@@ -529,6 +580,7 @@ private var distanceMetric: any DistanceMetricProtocol = DotProduct()
 private var currentTokenizer: any TokenizerProtocol = BertTokenizer()
 private var currentSplitter: any TextSplitterProtocol = RecursiveTokenSplitter(withTokenizer: BertTokenizer())
 private var similarityIndex: SimilarityIndex?
+private var loadedIndexDirectoryPath: String?
 
 public func updateIndexComponents(currentModel: EmbeddingModelType,
                                    comparisonAlgorithm: SimilarityMetricType,
@@ -690,6 +742,10 @@ public func removeFileFromIndex(fileName: String?, ragURL: URL?, onlyCheck: Bool
         saveRAGManifest(manifest, ragURL: ragURL)
     }
 
+    if loadedIndexDirectoryPath != ragURL.path {
+        similarityIndex = nil
+        loadedIndexDirectoryPath = nil
+    }
     await loadExistingIndex(url: ragURL, name: "RAG_index")
     guard let currentIndex = similarityIndex else { return existsInManifest }
 
@@ -735,10 +791,15 @@ public func addFileToIndex(fileURL: URL?, ragURL: URL?,
     let effectiveChunkOverlap = max(customChunkOverlap ?? defaultSmartChunkOverlap, defaultSmartChunkOverlap)
 
     updateIndexComponents(currentModel: currentModel, comparisonAlgorithm: comparisonAlgorithm, chunkMethod: chunkMethod)
+    if loadedIndexDirectoryPath != ragURL.path {
+        similarityIndex = nil
+        loadedIndexDirectoryPath = nil
+    }
     await loadExistingIndex(url: ragURL, name: "RAG_index")
 
     if similarityIndex == nil {
         similarityIndex = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
+        loadedIndexDirectoryPath = ragURL.path
     }
 
     let builtChunks = buildSmartChunksForDocument(
@@ -755,6 +816,7 @@ public func addFileToIndex(fileURL: URL?, ragURL: URL?,
         metadata: builtChunks.map { $0.metadata }
     )
     similarityIndex = index
+    loadedIndexDirectoryPath = ragURL.path
     saveIndex(url: ragURL, name: "RAG_index")
 }
 
@@ -798,9 +860,15 @@ public func hybridSearchDocuments(
     guard !candidateItems.isEmpty else { return [] }
 
     let rawVectorResults = await index.search(query, top: max(top * 4, 16), metric: distanceMetric)
+    let isEuclidean = distanceMetric is EuclideanDistance
     var vectorScoresById: [String: Float] = [:]
     for res in rawVectorResults {
-        vectorScoresById[res.id] = max(0, res.score)
+        if isEuclidean {
+            let dist = max(0, res.score)
+            vectorScoresById[res.id] = 1.0 / (1.0 + dist)
+        } else {
+            vectorScoresById[res.id] = max(0, res.score)
+        }
     }
 
     let queryLemmas = extractRussianLemmas(from: query)
@@ -1095,6 +1163,7 @@ func BuildNewIndex(searchUrl: URL?, chunkSize: Int, chunkOverlap: Int) async {
         }
     }
     similarityIndex = index
+    loadedIndexDirectoryPath = ragURL.path
     saveIndex(url: ragURL, name: "RAG_index")
 }
 
@@ -1102,6 +1171,7 @@ func loadExistingIndex(url: URL, name: String) async {
     let index = await SimilarityIndex(model: embeddingModel, metric: distanceMetric)
     if (try? index.loadIndex(fromDirectory: url, name: name)) != nil {
         similarityIndex = index
+        loadedIndexDirectoryPath = url.path
     }
 }
 
