@@ -1,335 +1,311 @@
 name: Build iOS App
-
 on:
-  workflow_dispatch:
-
+workflow_dispatch:
 concurrency:
-  group: build-ios-${{ github.ref }}
-  cancel-in-progress: true
-
+group: build-ios-${{ github.ref }}
+cancel-in-progress: true
 jobs:
-  build:
-    runs-on: macos-latest
-    permissions:
-      contents: write
-
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-      with:
-        submodules: 'recursive'
-        fetch-depth: 0
-
-    - name: Generate app version
-      run: |
-        APP_VERSION="2.39.${{ github.run_number }}"
-        echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
-        echo "=== Сформирована версия приложения: $APP_VERSION ==="
-
-    - name: Resolve latest llama.cpp release tag
-      id: llama-rel
-      run: |
-        LATEST_TAG=$(curl -sL -H "Accept: application/vnd.github+json" \
-          "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
-          | python3 -c "import sys, json; print(json.load(sys.stdin).get('tag_name', ''))")
-        if [ -z "$LATEST_TAG" ]; then
-          LATEST_TAG="v1.1.1"
-        fi
-        echo "=== Последний официальный релиз llama.cpp: $LATEST_TAG ==="
-        echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
-
-    - name: Checkout llama.cpp release (${{ steps.llama-rel.outputs.tag }})
-      run: |
-        TAG="${{ steps.llama-rel.outputs.tag }}"
-        if [ ! -d "llmfarm_core.swift/llama.cpp/.git" ] && [ ! -f "llmfarm_core.swift/llama.cpp/.git" ]; then
-          git clone --depth 1 --branch "${TAG}" https://github.com/ggml-org/llama.cpp.git llmfarm_core.swift/llama.cpp
-        else
-          cd llmfarm_core.swift/llama.cpp
-          git fetch --depth 1 origin tag "${TAG}"
-          git checkout "${TAG}"
-          git submodule update --init --recursive
-          cd ../..
-        fi
-        cd llmfarm_core.swift/llama.cpp
-        echo "=== llama.cpp зафиксирован на релизе: ${TAG} ($(git rev-parse --short HEAD)) ==="
-        cd ../..
-
-    - name: Select Xcode
-      run: sudo xcode-select -switch /Applications/Xcode.app
-
-    - name: Sync missing Swift files and localizations to Xcode project
-      run: python3 .github/scripts/sync_pbxproj.py
-
-    - name: Check for duplicate Swift top-level symbols
-      run: |
-        python3 - << 'EOF'
-        import os
-        import re
-        from collections import defaultdict
-
-        roots = ["LLMFarm", "llmfarm_core.swift/Sources"]
-        decl_re = re.compile(
-            r"^(?:(?:@MainActor|@objc|public|internal|open|final|indirect)\s+)*(class|struct|enum|actor|protocol|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-        )
-        symbols = defaultdict(list)
-
-        for root in roots:
-            if not os.path.exists(root):
-                continue
-            for dirpath, _, filenames in os.walk(root):
-                for fname in filenames:
-                    if not fname.endswith(".swift"):
-                        continue
-                    fpath = os.path.join(dirpath, fname)
-                    with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-                        in_block_comment = False
-                        for line_no, raw_line in enumerate(f, start=1):
-                            stripped = raw_line.strip()
-
-                            if in_block_comment:
-                                if "*/" in stripped:
-                                    in_block_comment = False
-                                continue
-
-                            if stripped.startswith("/*"):
-                                if "*/" not in stripped:
-                                    in_block_comment = True
-                                continue
-
-                            if not stripped or stripped.startswith("//"):
-                                continue
-
-                            if not raw_line[0].isspace():
-                                match = decl_re.match(raw_line)
-                                if match:
-                                    kind, name = match.group(1), match.group(2)
-                                    symbols[(root, name)].append((kind, fpath, line_no))
-
-        duplicates = {k: v for k, v in symbols.items() if len(v) > 1}
-        if duplicates:
-            print("=" * 60)
-            print("ПРЕДУПРЕЖДЕНИЕ: ОБНАРУЖЕНЫ ДУБЛИРУЮЩИЕСЯ SWIFT-СИМВОЛЫ:")
-            print("=" * 60)
-            for (root, name), locations in sorted(duplicates.items()):
-                print(f"• Символ '{name}' ({root}) объявлен {len(locations)} раз(а):")
-                for kind, path, line_no in locations:
-                    print(f"    - {kind} в {path}:{line_no}")
-            print("=" * 60)
-            print("Сборка продолжится несмотря на найденные дубликаты.")
-        else:
-            print("=== Проверка дублирования символов Swift: конфликтов не найдено ===")
-        EOF
-
-    - name: Set app name, version and privacy permissions
-      run: |
-        PLIST="LLMFarm/Info.plist"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string LLMFarm playerheart" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleName string LLMFarm playerheart" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${APP_VERSION}" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${APP_VERSION}" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
-
-    - name: Prepare demo model and stubs
-      run: |
-        echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M под именем Pythia-00001 ==="
-        curl -L --retry 3 --fail -o "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
-        ls -lh "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
-
-        echo "=== Создаём пустые заглушки для частей 2-4 ==="
-        touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00002-of-00004.gguf"
-        touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00003-of-00004.gguf"
-        touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00004-of-00004.gguf"
-
-        SIZE=$(stat -f%z "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" 2>/dev/null || stat -c%s "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf")
-        if [ "$SIZE" -lt 100000000 ]; then
-          echo "ОШИБКА: файл меньше 100 МБ"
-          exit 1
-        fi
-
-    - name: Cache llama.xcframework
-      id: cache-llama
-      uses: actions/cache@v4
-      with:
-        path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
-        key: llama-xcframework-release-${{ steps.llama-rel.outputs.tag }}
-
-    - name: Build llama.xcframework
-      if: steps.cache-llama.outputs.cache-hit != 'true'
-      run: |
-        set -o pipefail
-        cd llmfarm_core.swift/llama.cpp
-        rm -rf build-apple build-ios-device build-ios-sim build-macos
-        if [ -f "build-xcframework.sh" ]; then
-          chmod +x build-xcframework.sh
-          ./build-xcframework.sh 2>&1 | tee ../../xcframework_build.log
-        else
-          echo "Скрипт build-xcframework.sh не найден!" | tee ../../xcframework_build.log
-          exit 1
-        fi
-        cd ../..
-
-    - name: Verify llama.xcframework exists
-      run: |
-        if [ ! -d "llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework" ]; then
-          echo "ОШИБКА: llama.xcframework отсутствует!"
-          exit 1
-        fi
-
-    - name: Cache Swift Package Manager
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/Library/Caches/org.swift.swiftpm
-          ~/Library/org.swift.swiftpm
-          .build
-          build/SourcePackages
-        key: spm-release-${{ steps.llama-rel.outputs.tag }}-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
-        restore-keys: |
-          spm-release-${{ steps.llama-rel.outputs.tag }}-
-
-    - name: Cache Xcode DerivedData
-      uses: actions/cache@v4
-      with:
-        path: build
-        key: derived-release-${{ steps.llama-rel.outputs.tag }}-${{ hashFiles('LLMFarm/**/*.swift', 'llmfarm_core.swift/Sources/**/*.swift', 'LLMFarm/**/*.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
-        restore-keys: |
-          derived-release-${{ steps.llama-rel.outputs.tag }}-
-
-    - name: Build the app (Unsigned)
-      run: |
-        set -o pipefail
-        xcodebuild clean build \
-          -project LLMFarm.xcodeproj \
-          -scheme LLMFarm_Release \
-          -configuration Release \
-          -sdk iphoneos \
-          -destination 'generic/platform=iOS' \
-          -derivedDataPath ./build \
-          MARKETING_VERSION="${APP_VERSION}" \
-          CURRENT_PROJECT_VERSION="${APP_VERSION}" \
-          CODE_SIGN_IDENTITY="" \
-          CODE_SIGNING_REQUIRED=NO \
-          CODE_SIGNING_ALLOWED=NO 2>&1 | tee xcode_build.log
-
-    - name: Extract and summarize build errors (Core + App)
-      if: always()
-      run: |
-        python3 - << 'EOF'
-        import os, re
-
-        log_files = ["xcframework_build.log", "xcode_build.log"]
-        error_pattern = re.compile(
-            r"(:\d+:\d+:\s*(?:fatal\s+)?error:|:\d+:\s*(?:fatal\s+)?error:|^\s*error:|Undefined symbols|ld:\s*symbol\(s\)\s*not\s*found|clang:\s*error:|swiftc:\s*error:|CMake Error|BUILD FAILED|The following build commands failed)",
-            re.IGNORECASE
-        )
-
-        out_lines = []
-        total_errors = 0
-
-        for fname in log_files:
-            if not os.path.exists(fname):
-                continue
-            with open(fname, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-
-            matched_indices = set()
-            for i, line in enumerate(lines):
-                if error_pattern.search(line):
-                    total_errors += 1
-                    for j in range(max(0, i - 1), min(len(lines), i + 4)):
-                        matched_indices.add(j)
-
-            if matched_indices:
-                out_lines.append(f"================ {fname} ================")
-                prev = -2
-                for idx in sorted(matched_indices):
-                    if idx > prev + 1:
-                        out_lines.append("---")
-                    out_lines.append(lines[idx].rstrip("\n"))
-                    prev = idx
-
-        summary = "\n".join(out_lines) if out_lines else "Ошибок компиляции не обнаружено."
-        with open("build-errors-summary.txt", "w", encoding="utf-8") as out_f:
-            out_f.write(summary + "\n")
-
-        print("\n" + "=" * 60)
-        print(f"СВОДКА ОШИБОК СБОРКИ (найдено совпадений: {total_errors})")
-        print("=" * 60)
-        print(summary[:28000])
-        print("=" * 60 + "\n")
-        EOF
-
-    - name: Upload build error summary (on failure)
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: build-errors-summary
-        path: |
-          build-errors-summary.txt
-          xcframework_build.log
-          xcode_build.log
-        if-no-files-found: ignore
-
-    - name: Inject localizations and permissions into .app
-      run: |
-        APP_PATH=$(find ./build/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -1)
-        if [ -z "$APP_PATH" ]; then
-          echo "ОШИБКА: .app не найден"
-          exit 1
-        fi
-
-        rm -f "$APP_PATH/Localizable.loctable"
-        rm -rf "$APP_PATH/Base.lproj"
-
-        SRC="LLMFarm/Localization"
-        for L in en ru; do
-          if [ -d "$SRC/$L.lproj" ]; then
-            rm -rf "$APP_PATH/$L.lproj"
-            mkdir -p "$APP_PATH/$L.lproj"
-            cp -f "$SRC/$L.lproj/Localizable.strings" "$APP_PATH/$L.lproj/Localizable.strings"
-            plutil -lint "$APP_PATH/$L.lproj/Localizable.strings"
-            echo "=== Установлена UTF-8 локализация $L.lproj ==="
-          fi
-        done
-
-        PLIST="$APP_PATH/Info.plist"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${APP_VERSION}" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${APP_VERSION}" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleDevelopmentRegion en" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string en" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$PLIST" 2>/dev/null || true
-        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:0 string en" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:1 string ru" "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
-        /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
-
-        ACTUAL_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST" 2>/dev/null || echo "unknown")
-        ACTUAL_BUNDLE_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST" 2>/dev/null || echo "unknown")
-        echo "=== Итоговая версия в .app: CFBundleShortVersionString=${ACTUAL_SHORT_VER}, CFBundleVersion=${ACTUAL_BUNDLE_VER} ==="
-
-    - name: Package into IPA
-      run: |
-        mkdir -p Payload
-        cp -r ./build/Build/Products/Release-iphoneos/*.app Payload/
-        zip -r LLMFarm.ipa Payload
-
-    - name: Upload IPA (artifact)
-      uses: actions/upload-artifact@v4
-      with:
-        name: LLMFarm-IPA
-        path: LLMFarm.ipa
-
-    - name: Get current date
-      id: date
-      run: echo "date=$(date +'%Y-%m-%d_%H-%M')" >> $GITHUB_OUTPUT
-
-    - name: Create Release
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: build-${{ steps.date.outputs.date }}
-        name: 'LLMFarm playerheart ${{ env.APP_VERSION }} build ${{ steps.date.outputs.date }}'
-        body: 'LLMFarm playerheart ${{ env.APP_VERSION }} build ${{ steps.date.outputs.date }} (llama.cpp ${{ steps.llama-rel.outputs.tag }})'
-        files: LLMFarm.ipa
-        draft: false
-        prerelease: true
+build:
+runs-on: macos-latest
+permissions:
+contents: write
+steps:
+- name: Checkout repository
+uses: actions/checkout@v4
+with:
+submodules: 'recursive'
+fetch-depth: 0
+- name: Generate app version
+run: |
+APP_VERSION="2.39.${{ github.run_number }}"
+echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+echo "=== Сформирована версия приложения: $APP_VERSION ==="
+- name: Resolve latest llama.cpp release tag
+id: llama-rel
+run: |
+LATEST_TAG=$(curl -sL -H "Accept: application/vnd.github+json" 
+"https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" 
+| python3 -c "import sys, json; print(json.load(sys.stdin).get('tag_name', ''))")
+if [ -z "$LATEST_TAG" ]; then
+LATEST_TAG="v1.2.0"
+fi
+echo "=== Последний официальный релиз llama.cpp: $LATEST_TAG ==="
+echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
+- name: Checkout llama.cpp release (￼
+￼
+￼{{ steps.llama-rel.outputs.tag }}"
+if [ ! -d "llmfarm_core.swift/llama.cpp/.git" ] && [ ! -f "llmfarm_core.swift/llama.cpp/.git" ]; then
+git clone --depth 1 --branch "￼
+￼
+￼
+￼{TAG}"
+git checkout "${TAG}"
+git submodule update --init --recursive
+cd ../..
+fi
+cd llmfarm_core.swift/llama.cpp
+echo "=== llama.cpp зафиксирован на релизе: {TAG} ((git rev-parse --short HEAD)) ==="
+cd ../..
+- name: Select Xcode
+run: sudo xcode-select -switch /Applications/Xcode.app
+- name: Sync missing Swift files and localizations to Xcode project
+run: python3 .github/scripts/sync_pbxproj.py
+- name: Check for duplicate Swift top-level symbols
+run: |
+python3 - << 'EOF'
+import os
+import re
+from collections import defaultdict
+roots = ["LLMFarm", "llmfarm_core.swift/Sources"]
+decl_re = re.compile(
+r"^(?:(?:@MainActor|@objc|public|internal|open|final|indirect)\s+)(class|struct|enum|actor|protocol|typealias)\s+([A-Za-z_][A-Za-z0-9_])\b"
+)
+symbols = defaultdict(list)
+for root in roots:
+if not os.path.exists(root):
+continue
+for dirpath, _, filenames in os.walk(root):
+for fname in filenames:
+if not fname.endswith(".swift"):
+continue
+fpath = os.path.join(dirpath, fname)
+with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+in_block_comment = False
+for line_no, raw_line in enumerate(f, start=1):
+stripped = raw_line.strip()
+if in_block_comment:
+if "*/" in stripped:
+in_block_comment = False
+continue
+if stripped.startswith("/"):
+if "/" not in stripped:
+in_block_comment = True
+continue
+if not stripped or stripped.startswith("//"):
+continue
+if not raw_line[0].isspace():
+match = decl_re.match(raw_line)
+if match:
+kind, name = match.group(1), match.group(2)
+symbols[(root, name)].append((kind, fpath, line_no))
+duplicates = {k: v for k, v in symbols.items() if len(v) > 1}
+if duplicates:
+print("=" * 60)
+print("ПРЕДУПРЕЖДЕНИЕ: ОБНАРУЖЕНЫ ДУБЛИРУЮЩИЕСЯ SWIFT-СИМВОЛЫ:")
+print("=" * 60)
+for (root, name), locations in sorted(duplicates.items()):
+print(f"• Символ '{name}' ({root}) объявлен {len(locations)} раз(а):")
+for kind, path, line_no in locations:
+print(f"    - {kind} в {path}:{line_no}")
+print("=" * 60)
+print("Сборка продолжится несмотря на найденные дубликаты.")
+else:
+print("=== Проверка дублирования символов Swift: конфликтов не найдено ===")
+EOF
+- name: Set app name, version and privacy permissions
+run: |
+PLIST="LLMFarm/Info.plist"
+CORE_TAG="${{ steps.llama-rel.outputs.tag }}"
+/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string LLMFarm playerheart" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleName LLMFarm playerheart" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleName string LLMFarm playerheart" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${APP_VERSION}" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${APP_VERSION}" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :LLAMA_CORE_VERSION ${CORE_TAG}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :LLAMA_CORE_VERSION string ${CORE_TAG}" "$PLIST"
+# Разрешения на микрофон, речь, локальную сеть Wi-Fi, HomeKit и Shortcuts
+/usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :NSLocalNetworkUsageDescription Используется для управления локальными Wi-Fi устройствами умного дома и подключения к серверу Home Assistant." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string Используется для управления локальными Wi-Fi устройствами умного дома и подключения к серверу Home Assistant." "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :NSHomeKitUsageDescription Необходимо для управления устройствами Apple HomeKit с помощью локального ассистента." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSHomeKitUsageDescription string Необходимо для управления устройствами Apple HomeKit с помощью локального ассистента." "$PLIST"
+# Разрешение на локальные HTTP-запросы (http://192.168.x.x)
+/usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsLocalNetworking true" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
+# Разрешение на запуск Apple Shortcuts для облачных Wi-Fi розеток (Tuya / Mi Home)
+/usr/libexec/PlistBuddy -c "Delete :LSApplicationQueriesSchemes" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes:0 string shortcuts" "$PLIST"
+- name: Prepare demo model and stubs
+run: |
+echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M под именем Pythia-00001 ==="
+curl -L --retry 3 --fail -o "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
+ls -lh "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
+echo "=== Создаём пустые заглушки для частей 2-4 ==="
+touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00002-of-00004.gguf"
+touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00003-of-00004.gguf"
+touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00004-of-00004.gguf"
+SIZE=$(stat -f%z "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf" 2>/dev/null || stat -c%s "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf")
+if [ "$SIZE" -lt 100000000 ]; then
+echo "ОШИБКА: файл меньше 100 МБ"
+exit 1
+fi
+- name: Cache llama.xcframework
+id: cache-llama
+uses: actions/cache@v4
+with:
+path: llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework
+key: llama-xcframework-release-${{ steps.llama-rel.outputs.tag }}
+- name: Build llama.xcframework
+if: steps.cache-llama.outputs.cache-hit != 'true'
+run: |
+set -o pipefail
+cd llmfarm_core.swift/llama.cpp
+rm -rf build-apple build-ios-device build-ios-sim build-macos
+if [ -f "build-xcframework.sh" ]; then
+chmod +x build-xcframework.sh
+./build-xcframework.sh 2>&1 | tee ../../xcframework_build.log
+else
+echo "Скрипт build-xcframework.sh не найден!" | tee ../../xcframework_build.log
+exit 1
+fi
+cd ../..
+- name: Verify llama.xcframework exists
+run: |
+if [ ! -d "llmfarm_core.swift/llama.cpp/build-apple/llama.xcframework" ]; then
+echo "ОШИБКА: llama.xcframework отсутствует!"
+exit 1
+fi
+- name: Cache Swift Package Manager
+uses: actions/cache@v4
+with:
+path: |
+~/Library/Caches/org.swift.swiftpm
+~/Library/org.swift.swiftpm
+.build
+build/SourcePackages
+key: spm-release-￼{{ hashFiles('/Package.resolved', '/Package.swift') }}
+restore-keys: |
+spm-release-${{ steps.llama-rel.outputs.tag }}-
+- name: Cache Xcode DerivedData
+uses: actions/cache@v4
+with:
+path: build
+key: derived-release-￼{{ hashFiles('LLMFarm//*.swift', 'llmfarm_core.swift/Sources//.swift', 'LLMFarm//.strings', 'LLMFarm.xcodeproj/project.pbxproj') }}
+restore-keys: |
+derived-release-${{ steps.llama-rel.outputs.tag }}-
+- name: Build the app (Unsigned)
+run: |
+set -o pipefail
+xcodebuild clean build 
+-project LLMFarm.xcodeproj 
+-scheme LLMFarm_Release 
+-configuration Release 
+-sdk iphoneos 
+-destination 'generic/platform=iOS' 
+-derivedDataPath ./build 
+MARKETING_VERSION="{APP_VERSION}" \
+￼{APP_VERSION}" 
+CODE_SIGN_IDENTITY="" 
+CODE_SIGNING_REQUIRED=NO 
+CODE_SIGNING_ALLOWED=NO 2>&1 | tee xcode_build.log
+- name: Extract and summarize build errors (Core + App)
+if: always()
+run: |
+python3 - << 'EOF'
+import os, re
+log_files = ["xcframework_build.log", "xcode_build.log"]
+error_pattern = re.compile(
+r"(:\d+:\d+:\s*(?:fatal\s+)?error:|:\d+:\s*(?:fatal\s+)?error:|^\serror:|Undefined symbols|ld:\ssymbol(s)\snot\sfound|clang:\serror:|swiftc:\serror:|CMake Error|BUILD FAILED|The following build commands failed)",
+re.IGNORECASE
+)
+out_lines = []
+total_errors = 0
+for fname in log_files:
+if not os.path.exists(fname):
+continue
+with open(fname, "r", encoding="utf-8", errors="replace") as f:
+lines = f.readlines()
+matched_indices = set()
+for i, line in enumerate(lines):
+if error_pattern.search(line):
+total_errors += 1
+for j in range(max(0, i - 1), min(len(lines), i + 4)):
+matched_indices.add(j)
+if matched_indices:
+out_lines.append(f"================ {fname} ================")
+prev = -2
+for idx in sorted(matched_indices):
+if idx > prev + 1:
+out_lines.append("---")
+out_lines.append(lines[idx].rstrip("\n"))
+prev = idx
+summary = "\n".join(out_lines) if out_lines else "Ошибок компиляции не обнаружено."
+with open("build-errors-summary.txt", "w", encoding="utf-8") as out_f:
+out_f.write(summary + "\n")
+print("\n" + "=" * 60)
+print(f"СВОДКА ОШИБОК СБОРКИ (найдено совпадений: {total_errors})")
+print("=" * 60)
+print(summary[:28000])
+print("=" * 60 + "\n")
+EOF
+- name: Upload build error summary (on failure)
+if: failure()
+uses: actions/upload-artifact@v4
+with:
+name: build-errors-summary
+path: |
+build-errors-summary.txt
+xcframework_build.log
+xcode_build.log
+if-no-files-found: ignore
+- name: Inject localizations and permissions into .app
+run: |
+APP_PATH=$(find ./build/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -1)
+if [ -z "$APP_PATH" ]; then
+echo "ОШИБКА: .app не найден"
+exit 1
+fi
+rm -f "$APP_PATH/Localizable.loctable"
+rm -rf "$APP_PATH/Base.lproj"
+SRC="LLMFarm/Localization"
+for L in en ru; do
+if [ -d "$SRC/$L.lproj" ]; then
+rm -rf "$APP_PATH/$L.lproj"
+mkdir -p "$APP_PATH/$L.lproj"
+cp -f "$SRC/$L.lproj/Localizable.strings" "$APP_PATH/$L.lproj/Localizable.strings"
+plutil -lint "$APP_PATH/$L.lproj/Localizable.strings"
+echo "=== Установлена UTF-8 локализация $L.lproj ==="
+fi
+done
+PLIST="￼
+￼{{ steps.llama-rel.outputs.tag }}"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${APP_VERSION}" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VERSION}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${APP_VERSION}" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :LLAMA_CORE_VERSION ${CORE_TAG}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :LLAMA_CORE_VERSION string ${CORE_TAG}" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleDevelopmentRegion en" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string en" "$PLIST"
+/usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:0 string en" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:1 string ru" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Необходимо для голосового ввода сообщений и общения с ассистентом." "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription Используется для локального распознавания речи на устройстве." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string Используется для локального распознавания речи на устройстве." "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :NSLocalNetworkUsageDescription Используется для управления локальными Wi-Fi устройствами умного дома и подключения к серверу Home Assistant." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string Используется для управления локальными Wi-Fi устройствами умного дома и подключения к серверу Home Assistant." "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :NSHomeKitUsageDescription Необходимо для управления устройствами Apple HomeKit с помощью локального ассистента." "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSHomeKitUsageDescription string Необходимо для управления устройствами Apple HomeKit с помощью локального ассистента." "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsLocalNetworking true" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
+/usr/libexec/PlistBuddy -c "Delete :LSApplicationQueriesSchemes" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes:0 string shortcuts" "$PLIST"
+ACTUAL_SHORT_VER=￼
+￼
+￼{ACTUAL_BUNDLE_VER}, Core=${CORE_TAG} ==="
+- name: Package into IPA
+run: |
+mkdir -p Payload
+cp -r ./build/Build/Products/Release-iphoneos/*.app Payload/
+zip -r LLMFarm.ipa Payload
+- name: Upload IPA (artifact)
+uses: actions/upload-artifact@v4
+with:
+name: LLMFarm-IPA
+path: LLMFarm.ipa
+- name: Get current date
+id: date
+run: echo "date=$(date +'%Y-%m-%d_%H-%M')" >> $GITHUB_OUTPUT
+- name: Create Release
+uses: softprops/action-gh-release@v2
+with:
+tag_name: build-${{ steps.date.outputs.date }}
+name: 'LLMFarm playerheart ￼{{ steps.date.outputs.date }}'
+body: 'LLMFarm playerheart ${{ env.APP_VERSION }} build ${{ steps.date.outputs.date }} (llama.cpp ${{ steps.llama-rel.outputs.tag }})'
+files: LLMFarm.ipa
+draft: false
+prerelease: true
