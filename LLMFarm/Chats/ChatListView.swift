@@ -22,6 +22,7 @@ struct ChatListView: View {
     @State var current_detail_view_name: String? = "Models"
     @State private var toggleSettings = false
     @State private var toggleAddChat = false
+    @State private var toggleSmartHome = false
     @State private var editingChatFile: String = ""
 
     private var filteredChats: [Dictionary<String, String>] {
@@ -224,6 +225,13 @@ struct ChatListView: View {
         .navigationTitle("chat.list.title")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    toggleSmartHome = true
+                } label: {
+                    Image(systemName: "house")
+                }
+                .accessibilityLabel("Умный дом")
+
                 if let targetChat = activeOrFirstChatFile {
                     Button {
                         openChatSettings(for: targetChat)
@@ -241,6 +249,13 @@ struct ChatListView: View {
                     Image(systemName: "plus")
                 }
             }
+        }
+        .sheet(isPresented: $toggleSmartHome) {
+            SmartHomeDashboardView()
+                .environmentObject(aiChatModel)
+#if os(macOS)
+                .frame(minWidth: 460, minHeight: 640)
+#endif
         }
         .sheet(isPresented: $toggleSettings) {
             SettingsView(current_detail_view_name: $current_detail_view_name)
