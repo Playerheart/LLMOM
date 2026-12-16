@@ -15,6 +15,7 @@ import EventKit
 #endif
 #if os(iOS)
 import UIKit
+import ImageIO
 #endif
 import SimilaritySearchKit
 import SimilaritySearchKitDistilbert
@@ -281,7 +282,9 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        if ctxParams.draft_model_path == nil,
+        // Автоподбор Draft-модели выполняется только если спекулятивное декодирование включено в настройках
+        if ctxParams.use_mtp,
+           ctxParams.draft_model_path == nil,
            let autoDraft = ModelPresetDetector.findCompatibleDraftModel(for: self.model_name, filePath: resolvedPath) {
             ctxParams.draft_model_path = autoDraft
             ctxParams.draft_n_max = max(ctxParams.draft_n_max, preset.draftNMax)
@@ -525,9 +528,6 @@ final class AIChatModel: ObservableObject {
             customSystemPrompt: (customSys?.isEmpty ?? true) ? nil : customSys
         )
 
-        // Всегда передаём актуальный finalSystemPrompt в LLaMa.generate:
-        // внутри LLaMa.formatPrompt есть проверка `nPast == 0 || sys != lastAppliedSystemPrompt`,
-        // которая гарантирует реинжекцию системной роли после сдвига KV-кэша (shiftContextIfNeeded).
         let nextRoleSignature = "\(routeResult.category.rawValue)|\((prefixBundle.systemPrompt ?? "").hashValue)"
         self.activeSystemRoleSignature = nextRoleSignature
         let finalSystemPrompt: String? = prefixBundle.systemPrompt
@@ -556,7 +556,8 @@ final class AIChatModel: ObservableObject {
         var resolvedImgPath: String? = (attachmentType == "img") ? attachment : nil
         if attachmentType == "img", let rawImgPath = attachment, !rawImgPath.isEmpty {
             let ocrText = await self.extractTextViaVisionOCR(imagePath: rawImgPath)
-            if ocrText.count >= 45 {
+            let minOcrLength = self.is_mmodal ? 12 : 3
+            if ocrText.count >= minOcrLength {
                 let compactOCR = self.trimContextPayload(ocrText, maxChars: max(450, remainingForTurnContext / 2))
                 ocrSupplement = "[РАСПОЗНАННЫЙ ТЕКСТ С ИЗОБРАЖЕНИЯ (OCR)]\n\(compactOCR)"
                 if !self.is_mmodal {
@@ -578,11 +579,14 @@ final class AIChatModel: ObservableObject {
             ? finalUserPrompt
             : "\(extraDeviceBlocks)\n\n\(finalUserPrompt)"
 
-        // 7. Восстановление бинарного снимка KV-префикса с NVMe при холодном старте
+        // 7. Восстановление бинарного снимка KV-префикса (только system prompt) с NVMe при холодном старте
         let prefixHash = "\(nextRoleSignature)_\(prefixBundle.passportBlock.hashValue)"
         self.activePrefixSnapshotSignature = prefixHash
         if chatModel.nPast == 0, let sys = finalSystemPrompt, !sys.isEmpty {
-            _ = chatModel.restorePrefixSnapshot(signature: prefixHash, systemPrompt: sys)
+            let restored = chatModel.restorePrefixSnapshot(signature: prefixHash, systemPrompt: sys)
+            chatModel.pendingPrefixSnapshotSignature = restored ? "" : prefixHash
+        } else {
+            chatModel.pendingPrefixSnapshotSignature = ""
         }
 
         // 8. Подготовка состояния генерации, диагностики, TTS и пузыря ответа ассистента
@@ -676,9 +680,6 @@ final class AIChatModel: ObservableObject {
                         reason: "Completed",
                         isError: false
                     )
-                    if let sys = finalSystemPrompt, !sys.isEmpty {
-                        chatModel.savePrefixSnapshot(signature: prefixHash)
-                    }
                 }
             },
             system_prompt: finalSystemPrompt,
@@ -869,8 +870,17 @@ final class AIChatModel: ObservableObject {
     ) async {
         guard let chatObj = self.chat, let chatModel = chatObj.model else { return }
 
-        let snippets = await WebSearchService.shared.search(query: searchQuery, maxResults: 3)
-        let webBlock = snippets.map { "- \($0.title): \($0.snippet) (\($0.url))" }.joined(separator: "\n")
+        let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: searchQuery)
+        let (snippets, effectiveSearchQuery) = await WebSearchService.searchSnippets(
+            query: searchQuery,
+            topicHint: topicHint,
+            maxResults: 3
+        )
+        let webBlock = WebSearchService.buildPromptContext(
+            snippets: snippets,
+            resolvedQuery: effectiveSearchQuery,
+            maxChars: 1800
+        )
         let footer = snippets.isEmpty
             ? ""
             : "\n\n*🔎 Источники:* " + snippets.map { "[\($0.title)](\($0.url))" }.joined(separator: " • ")
@@ -885,12 +895,16 @@ final class AIChatModel: ObservableObject {
 
         let enrichedPrompt = webBlock.isEmpty
             ? originalPrompt
-            : "[РЕЗУЛЬТАТЫ ВЕБ-ПОИСКА ПО ЗАПРОСУ «\(searchQuery)»]\n\(webBlock)\n\n\(originalPrompt)"
+            : "\(webBlock)\n\n\(originalPrompt)"
+
+        let continuationStart = DispatchTime.now()
+        var continuationTokens = 0
 
         chatObj.conversation(
             enrichedPrompt,
             { [weak self] str, _ in
                 guard let self = self else { return }
+                continuationTokens += 1
                 Task { @MainActor in
                     guard self.activeGenerationID == generationID else { return }
                     _ = self.processIncomingStreamToken(
@@ -905,8 +919,11 @@ final class AIChatModel: ObservableObject {
             nil,
             { [weak self] fullText in
                 guard let self = self else { return }
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - continuationStart.uptimeNanoseconds) / 1_000_000_000.0
                 Task { @MainActor in
                     guard self.activeGenerationID == generationID else { return }
+                    self.numberOfTokens = continuationTokens
+                    self.total_sec = elapsed
                     let resolved = self.currentStreamedAnswer.isEmpty ? fullText : self.currentStreamedAnswer
                     self.finalizeGeneration(
                         generationID: generationID,
@@ -1008,6 +1025,17 @@ final class AIChatModel: ObservableObject {
         return evaluateInlineMathExpressions(in: combined)
     }
 
+    private func normalizeMathExpressionForJS(_ expr: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![.\w])(sqrt|pow|sin|cos|tan|log|exp|abs|round|floor|ceil|PI|E)\b"#,
+            options: []
+        ) else {
+            return expr
+        }
+        let range = NSRange(location: 0, length: (expr as NSString).length)
+        return regex.stringByReplacingMatches(in: expr, options: [], range: range, withTemplate: "Math.$1")
+    }
+
     private func evaluateInlineMathExpressions(in text: String) -> String {
         guard text.contains("[[eval:"),
               let regex = try? NSRegularExpression(pattern: #"\[\[eval:\s*([^\]]+)\]\]"#) else {
@@ -1019,6 +1047,7 @@ final class AIChatModel: ObservableObject {
         guard !matches.isEmpty, let jsCtx = JSContext() else { return text }
 
         let allowedCharset = CharacterSet(charactersIn: "0123456789+-*/%()., MathsqrtpowsincostanlogexpabsroundfloorceilPIE")
+        let posixLocale = Locale(identifier: "en_US_POSIX")
         var mutable = text
 
         for match in matches.reversed() where match.numberOfRanges > 1 {
@@ -1036,14 +1065,15 @@ final class AIChatModel: ObservableObject {
                 continue
             }
 
-            if let val = jsCtx.evaluateScript(rawExpr), val.isNumber {
+            let jsExpr = normalizeMathExpressionForJS(rawExpr)
+            if let val = jsCtx.evaluateScript(jsExpr), val.isNumber {
                 let num = val.toDouble()
                 if num.isFinite {
                     let formatted: String
                     if abs(num.rounded() - num) < 1e-9 && abs(num) < 1e12 {
-                        formatted = String(format: "%.0f", num)
+                        formatted = String(format: "%.0f", locale: posixLocale, num)
                     } else {
-                        formatted = String(format: "%.4f", num)
+                        formatted = String(format: "%.4f", locale: posixLocale, num)
                             .replacingOccurrences(of: #"0+$"#, with: "", options: .regularExpression)
                             .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
                     }
@@ -1157,6 +1187,9 @@ final class AIChatModel: ObservableObject {
             chatModel.contextParams.prompt_format = ModelPresetDetector.promptFormat(for: preset, enableThinking: false)
         }
 
+        let customSys = (self.modelConfig["system_prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRecoverySys = (customSys?.isEmpty ?? true) ? routeResult?.systemPrompt : customSys
+
         let recoveryID = UUID()
         self.activeGenerationID = recoveryID
         self.currentStreamedAnswer = ""
@@ -1195,7 +1228,7 @@ final class AIChatModel: ObservableObject {
                     )
                 }
             },
-            system_prompt: routeResult?.systemPrompt,
+            system_prompt: effectiveRecoverySys,
             img_path: nil,
             max_tokens: 650
         )
@@ -1211,13 +1244,15 @@ final class AIChatModel: ObservableObject {
             return ""
         }
 
+        let cgOrientation = Self.cgImageOrientation(from: uiImage.imageOrientation)
+
         return await Task.detached(priority: .userInitiated) {
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
             request.recognitionLanguages = ["ru-RU", "en-US"]
 
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: cgOrientation, options: [:])
             do {
                 try handler.perform([request])
                 let observations = request.results ?? []
@@ -1231,6 +1266,22 @@ final class AIChatModel: ObservableObject {
         return ""
         #endif
     }
+
+    #if os(iOS)
+    private static func cgImageOrientation(from uiOrientation: UIImage.Orientation) -> CGImagePropertyOrientation {
+        switch uiOrientation {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+    #endif
 
     // MARK: - Нативный Zero-Latency контекст iOS (Календарь EventKit при наличии доступа)
 
@@ -1325,41 +1376,66 @@ final class AIChatModel: ObservableObject {
             }
         }
 
-        // Поиск по локальным документам (RAG)
+        // Поиск или пословное сравнение локальных документов (RAG)
         if self.useRag && routeResult.category != .greetingCasual {
-            let activeDocNames = self.semanticMap.roots.filter { $0.isDocument }.map { $0.entityName }
-            let resolution = self.semanticMap.resolveQuery(routeResult.effectiveQuery, activeDocumentNames: activeDocNames)
-            if let mapHint = self.semanticMap.formatContextHint(for: resolution) {
-                blocks.append(mapHint)
+            var handledByDiff = false
+            if isComparisonQuery(routeResult.effectiveQuery) {
+                let diffReport = buildActiveDocumentsDiffReport(ragURL: self.ragUrl, maxChars: budget)
+                if !diffReport.isEmpty {
+                    blocks.append(diffReport)
+                    budget = max(200, budget - diffReport.count)
+                    let docNames = self.semanticMap.roots.filter { $0.isDocument }.map { $0.entityName }
+                    if !docNames.isEmpty {
+                        sourcesFooter = "\n\n*🔎 Сравнение документов:* \(docNames.joined(separator: " vs "))"
+                    }
+                    handledByDiff = true
+                }
             }
 
-            let preferredPage: String?
-            if case .resolved(_, let branch, _, _) = resolution {
-                preferredPage = branch?.pageHint
-            } else {
-                preferredPage = nil
-            }
+            if !handledByDiff {
+                let activeDocNames = self.semanticMap.roots.filter { $0.isDocument }.map { $0.entityName }
+                let resolution = self.semanticMap.resolveQuery(routeResult.effectiveQuery, activeDocumentNames: activeDocNames)
+                if let mapHint = self.semanticMap.formatContextHint(for: resolution) {
+                    blocks.append(mapHint)
+                }
 
-            let ragResult = await retrieveRagSnippets(
-                query: routeResult.effectiveQuery,
-                preferredPageHint: preferredPage,
-                maxChars: budget
-            )
-            if !ragResult.text.isEmpty {
-                blocks.append(ragResult.text)
-                sourcesFooter = ragResult.footer
-                budget = max(200, budget - ragResult.text.count)
+                let preferredPage: String?
+                if case .resolved(_, let branch, _, _) = resolution {
+                    preferredPage = branch?.pageHint
+                } else {
+                    preferredPage = nil
+                }
+
+                let ragResult = await retrieveRagSnippets(
+                    query: routeResult.effectiveQuery,
+                    preferredPageHint: preferredPage,
+                    maxChars: budget
+                )
+                if !ragResult.text.isEmpty {
+                    blocks.append(ragResult.text)
+                    sourcesFooter = ragResult.footer
+                    budget = max(200, budget - ragResult.text.count)
+                }
             }
         }
 
         // Веб-поиск при запросе актуальных фактов
         if self.useWebSearch && routeResult.category == .factWebFresh {
             let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: routeResult.effectiveQuery)
-            let searchQuery = topicHint.isEmpty ? routeResult.effectiveQuery : "\(topicHint) \(routeResult.effectiveQuery)"
-            let webHits = await WebSearchService.shared.search(query: searchQuery, maxResults: 3)
+            let (webHits, effectiveWebQuery) = await WebSearchService.searchSnippets(
+                query: routeResult.effectiveQuery,
+                topicHint: topicHint,
+                maxResults: 3
+            )
             if !webHits.isEmpty {
-                let webText = "[АКТУАЛЬНЫЕ ДАННЫЕ ИЗ СЕТИ]\n" + webHits.map { "- \($0.title): \($0.snippet)" }.joined(separator: "\n")
-                blocks.append(trimContextPayload(webText, maxChars: budget))
+                let webText = WebSearchService.buildPromptContext(
+                    snippets: webHits,
+                    resolvedQuery: effectiveWebQuery,
+                    maxChars: budget
+                )
+                if !webText.isEmpty {
+                    blocks.append(webText)
+                }
                 sourcesFooter = "\n\n*🔎 Источники:* " + webHits.map { "[\($0.title)](\($0.url))" }.joined(separator: " • ")
             }
         }
@@ -1379,9 +1455,10 @@ final class AIChatModel: ObservableObject {
             top: adaptiveTop * 2,
             preferredPageHint: preferredPageHint
         )
+        let candidatePairs = rawHits.map { (text: $0.text, score: $0.score) }
         let hits = self.semanticMap.rerankCandidateTexts(
             query: query,
-            candidates: rawHits,
+            candidates: candidatePairs,
             topK: adaptiveTop
         )
 
