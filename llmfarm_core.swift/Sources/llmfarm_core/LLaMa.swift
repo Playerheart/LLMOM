@@ -774,9 +774,13 @@ public final class LLaMa {
 
         if let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
             if formatted.contains("{{system_prompt}}") {
-                formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: sys)
+                if nPast == 0 || sys != lastAppliedSystemPrompt {
+                    formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: sys)
+                    lastAppliedSystemPrompt = sys
+                } else {
+                    formatted = formatted.replacingOccurrences(of: "{{system_prompt}}", with: "")
+                }
                 formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
-                lastAppliedSystemPrompt = sys
             } else if formatted.contains("<|im_start|>user") {
                 formatted = formatted.replacingOccurrences(of: "{{prompt}}", with: userPrompt)
                 if nPast == 0 || sys != lastAppliedSystemPrompt {
