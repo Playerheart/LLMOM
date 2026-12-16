@@ -287,7 +287,7 @@
 "message.copied.all" = "Скопировано";
 "message.copy.code" = "Копировать код";
 "message.copied.code" = "Код скопирован";
-/ Smart Home / Home Assistant */
+/ Smart Home */
 "ha.title" = "Мой дом";
 "ha.toolbar.smartHome" = "Умный дом";
 "ha.toolbar.addDevice" = "Добавить устройство";
@@ -296,7 +296,7 @@
 "ha.room.all" = "Все";
 "ha.room.default" = "Дом";
 "ha.room.livingRoom" = "Зал";
-"ha.quickCommand.placeholder" = "Команда дому (напр. «включи свет»)";
+"ha.quickCommand.placeholder" = "Команда дому (напр. включи свет)";
 "ha.quickCommand.executing" = "Выполняю...";
 "ha.quickCommand.noModel" = "Выберите лёгкую модель в настройках дома или загрузите модель в чате.";
 "ha.onboarding.title" = "Умный дом готов к работе";
@@ -366,6 +366,6 @@
 "ha.add.typeSection" = "Тип устройства";
 "ha.add.typePicker" = "Тип";
 "ha.add.preset.shortcut" = "Быстрая команда";
-"ha.add.shortcutOnPlaceholder" = "Команда «Включить» из приложения Команды";
-"ha.add.shortcutOffPlaceholder" = "Команда «Выключить» (необязательно)";
+"ha.add.shortcutOnPlaceholder" = "Команда Включить из приложения Команды";
+"ha.add.shortcutOffPlaceholder" = "Команда Выключить (необязательно)";
 "ha.add.ipPlaceholder" = "IP-адрес устройства (192.168.1.45)";
