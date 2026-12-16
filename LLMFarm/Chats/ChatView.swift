@@ -150,7 +150,8 @@ struct ChatView: View {
         didAutoRenameCurrentChat = false
         autoScroll = true
         aiChatModel.reload_chat(selection)
-        await aiChatModel.refreshRAGDocumentsState()
+        // ИСПРАВЛЕНО: refreshRAGDocumentsState() синхронный
+        aiChatModel.refreshRAGDocumentsState()
 
         isSyncingRAGToggle = true
         if enableRAG != isRagSession {
@@ -254,6 +255,20 @@ struct ChatView: View {
         }
     }
 
+    /// ИСПРАВЛЕНО: вынесено в отдельную функцию — устраняет
+    /// "compiler is unable to type-check this expression in reasonable time".
+    private func messageRow(for message: Message) -> some View {
+        let displayModel = aiChatModel.model_name.isEmpty ? "LLM" : aiChatModel.model_name
+        return MessageView(
+            message: message,
+            chatStyle: $chatStyle,
+            status: nil,
+            currentModel: displayModel
+        )
+        .id(message.id)
+        .textSelection(.enabled)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             statusOverlay
@@ -261,14 +276,8 @@ struct ChatView: View {
             ScrollViewReader { scrollView in
                 List {
                     ForEach(visibleMessages, id: \.id) { message in
-                        MessageView(
-                            message: message,
-                            chatStyle: $chatStyle,
-                            status: nil,
-                            currentModel: aiChatModel.model_name.isEmpty ? "LLM" : aiChatModel.model_name
-                        )
-                        .id(message.id)
-                        .textSelection(.enabled)
+                        // ИСПРАВЛЕНО: вызов helper-функции
+                        messageRow(for: message)
                     }
                     .listRowSeparator(.hidden)
 
