@@ -4,8 +4,13 @@ import llama
 public typealias ModelAndContextParams = ModelContextParams
 
 public struct ModelContextParams {
-    // Версия ядра llama.cpp для безопасной инвалидации бинарного KV-кэша (.kvbin)
-    public static let currentCoreVersion: String = "v1.2.0"
+    // Автоматически подхватывает тег релиза llama.cpp из Info.plist (прописывается в GitHub Actions)
+    public static var currentCoreVersion: String {
+        if let ver = Bundle.main.infoDictionary?["LLAMA_CORE_VERSION"] as? String, !ver.isEmpty {
+            return ver
+        }
+        return "v1.2.0"
+    }
     public var core_version: String = ModelContextParams.currentCoreVersion
 
     public var model_inference: String = "llama"
