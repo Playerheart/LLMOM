@@ -199,6 +199,7 @@ final class AIChatModel: ObservableObject {
         self.AI_typing = 0
         self.isThinking = false
         self.action_button_icon = "paperplane"
+        VoiceAssistantManager.shared.stopSpeaking()
         self.chat?.stop()
     }
 
@@ -584,7 +585,7 @@ final class AIChatModel: ObservableObject {
             _ = chatModel.restorePrefixSnapshot(signature: prefixHash, systemPrompt: sys)
         }
 
-        // 8. Подготовка состояния генерации и пузыря ответа ассистента
+        // 8. Подготовка состояния генерации, диагностики, TTS и пузыря ответа ассистента
         let generationID = UUID()
         self.activeGenerationID = generationID
         self.abortRequestedForCurrentGeneration = false
@@ -608,6 +609,18 @@ final class AIChatModel: ObservableObject {
 
         var assistantMessage = Message(sender: .system, state: .predicting, text: "")
         self.messages.append(assistantMessage)
+        VoiceAssistantManager.shared.beginStreamingSession(for: assistantMessage.id)
+
+        InferenceDiagnosticsManager.shared.beginSession(
+            chatName: self.chat_name,
+            modelName: self.model_name,
+            promptText: groundedPrompt,
+            systemPrompt: finalSystemPrompt,
+            contextParams: chatModel.contextParams,
+            sampleParams: chatModel.sampleParams,
+            mtpActive: chatModel.isDraftMTPActive,
+            speculativeMode: chatModel.speculativeModeDescription
+        )
 
         let capturedSourcesFooter = dynamicBundle.sourcesFooter
         let capturedRoute = routeResult
@@ -809,6 +822,7 @@ final class AIChatModel: ObservableObject {
             self.agenticProbeActive = false
             self.agenticProbeBuffer = ""
             self.isThinking = false
+            InferenceDiagnosticsManager.shared.resetLoopDetectorAfterThinking()
 
             if !query.isEmpty {
                 self.pendingAgenticSearchQuery = query
@@ -820,6 +834,9 @@ final class AIChatModel: ObservableObject {
         // Определяем видимую часть после возможного закрытия </think>
         let visibleAfterThink: String
         if let closeRange = self.agenticProbeBuffer.range(of: "</think>") {
+            if self.isThinking {
+                InferenceDiagnosticsManager.shared.resetLoopDetectorAfterThinking()
+            }
             self.isThinking = false
             visibleAfterThink = String(self.agenticProbeBuffer[closeRange.upperBound...])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -864,6 +881,7 @@ final class AIChatModel: ObservableObject {
         self.mathEvalTailBuffer = ""
         self.answerStarted = false
         self.isThinking = false
+        InferenceDiagnosticsManager.shared.resetLoopDetectorAfterThinking()
 
         let enrichedPrompt = webBlock.isEmpty
             ? originalPrompt
@@ -889,10 +907,10 @@ final class AIChatModel: ObservableObject {
                 guard let self = self else { return }
                 Task { @MainActor in
                     guard self.activeGenerationID == generationID else { return }
-                    let resolvedText = self.currentStreamedAnswer.isEmpty ? fullText : self.currentStreamedAnswer
+                    let resolved = self.currentStreamedAnswer.isEmpty ? fullText : self.currentStreamedAnswer
                     self.finalizeGeneration(
                         generationID: generationID,
-                        completionText: resolvedText,
+                        completionText: resolved,
                         sourcesFooter: footer,
                         routeResult: routeResult,
                         reason: "Completed (AgenticWeb)",
@@ -913,6 +931,7 @@ final class AIChatModel: ObservableObject {
             // Защита на случай, если модель вывела </think> без открывающего <think>
             if let closeRange = self.currentStreamedAnswer.range(of: "</think>") {
                 self.isThinking = false
+                InferenceDiagnosticsManager.shared.resetLoopDetectorAfterThinking()
                 let after = String(self.currentStreamedAnswer[closeRange.upperBound...])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 self.currentStreamedAnswer = self.evaluateInlineMathExpressions(in: after)
@@ -933,6 +952,7 @@ final class AIChatModel: ObservableObject {
         if let range = self.thinkBuffer.range(of: "</think>") {
             self.isThinking = false
             self.answerStarted = true
+            InferenceDiagnosticsManager.shared.resetLoopDetectorAfterThinking()
             let after = String(self.thinkBuffer[range.upperBound...])
             self.thinkBuffer = ""
             let processed = self.processStreamingMathBuffer(after.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1069,6 +1089,7 @@ final class AIChatModel: ObservableObject {
         let rawCombined = self.thinkBuffer.isEmpty ? completionText : (self.thinkBuffer + completionText)
         let hasUnclosedThink = rawCombined.contains("<think>") && !rawCombined.contains("</think>")
         if allowThinkingFallback && !wasUserAborted && hasUnclosedThink && self.currentStreamedAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            InferenceDiagnosticsManager.shared.resetLoopDetectorAfterThinking()
             Task {
                 await self.handleTruncatedThinkingFallbackIfNeeded(
                     partialThink: rawCombined,
@@ -1078,6 +1099,9 @@ final class AIChatModel: ObservableObject {
             }
             return
         }
+
+        let finalReason = wasUserAborted ? "Aborted by user" : reason
+        InferenceDiagnosticsManager.shared.finishSession(reason: finalReason, durationSec: self.total_sec)
 
         let flushedTail = self.mathEvalTailBuffer
         self.mathEvalTailBuffer = ""
@@ -1090,7 +1114,11 @@ final class AIChatModel: ObservableObject {
             lastMsg.text = fullDisplayedText
             lastMsg.state = isError ? .error : .typed
             self.messages[self.messages.count - 1] = lastMsg
-            VoiceAssistantManager.shared.appendStreamingText(finalBody, messageID: lastMsg.id, isFinal: true)
+            if wasUserAborted {
+                VoiceAssistantManager.shared.stopSpeaking()
+            } else {
+                VoiceAssistantManager.shared.appendStreamingText(finalBody, messageID: lastMsg.id, isFinal: true)
+            }
         }
 
         if !isError && !wasUserAborted && !finalBody.isEmpty {
