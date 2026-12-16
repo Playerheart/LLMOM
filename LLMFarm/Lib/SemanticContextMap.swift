@@ -1,3 +1,8 @@
+//
+//  SemanticContextMap.swift
+//  LLMFarm
+//
+
 import Foundation
 import NaturalLanguage
 import Accelerate
@@ -72,12 +77,24 @@ public final class SemanticContextMapManager {
     private lazy var ruSentenceEmbedding: NLEmbedding? = NLEmbedding.sentenceEmbedding(for: .russian)
     private lazy var enSentenceEmbedding: NLEmbedding? = NLEmbedding.sentenceEmbedding(for: .english)
 
+    private let nlpLock = NSLock()
+    private let lemmaTagger = NLTagger(tagSchemes: [.lemma])
+    private let lexicalLemmaTagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
+    private let languageRecognizer = NLLanguageRecognizer()
+
     public init() {}
 
     public func bindStorageDirectory(_ dirURL: URL) {
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         let target = dirURL.appendingPathComponent("semantic_map.json")
+        let didSwitchDirectory = (self.storageURL != target)
         self.storageURL = target
+
+        if didSwitchDirectory {
+            self.roots.removeAll()
+            self.currentTurn = 0
+        }
+
         if roots.isEmpty,
            let data = try? Data(contentsOf: target),
            let decoded = try? JSONDecoder().decode([SemanticRootNode].self, from: data) {
@@ -296,9 +313,13 @@ public final class SemanticContextMapManager {
     // MARK: - Вспомогательные методы анализа
 
     private func selectEmbedding(for text: String) -> NLEmbedding? {
-        let recognizer = NLLanguageRecognizer()
-        recognizer.processString(text)
-        if recognizer.dominantLanguage == .english {
+        nlpLock.lock()
+        languageRecognizer.reset()
+        languageRecognizer.processString(text)
+        let dominant = languageRecognizer.dominantLanguage
+        nlpLock.unlock()
+
+        if dominant == .english {
             return enSentenceEmbedding ?? ruSentenceEmbedding
         }
         return ruSentenceEmbedding ?? enSentenceEmbedding
@@ -314,7 +335,7 @@ public final class SemanticContextMapManager {
     }
 
     /// Аппаратно-ускоренный (Accelerate vDSP + NLEmbedding + точное совпадение пунктов/чисел) реранкер
-    /// для пересортировки чанков документа перед подачей в LLM.
+    /// для пересортировки чанков документа перед подачей в LLM с единой шкалой [0, 1].
     public func rerankCandidateTexts(
         query: String,
         candidates: [(text: String, score: Float)],
@@ -324,14 +345,13 @@ public final class SemanticContextMapManager {
         let queryLemmas = extractAllLemmas(from: query)
         let embedding = selectEmbedding(for: query)
 
-        var baseScores = candidates.map { Double($0.score) }
-        var normFactor: Double = 1.0
+        let baseScores = candidates.map { max(0.0, Double($0.score)) }
+        var maxScore: Double = 1.0
         if !baseScores.isEmpty {
-            var sumSq: Double = 0.0
-            vDSP_svesqD(baseScores, 1, &sumSq, vDSP_Length(baseScores.count))
-            let rms = sqrt(sumSq / Double(baseScores.count))
-            if rms > 0.0001 {
-                normFactor = rms
+            var computedMax: Double = 0.0
+            vDSP_maxvD(baseScores, 1, &computedMax, vDSP_Length(baseScores.count))
+            if computedMax > 0.0001 {
+                maxScore = computedMax
             }
         }
 
@@ -349,7 +369,7 @@ public final class SemanticContextMapManager {
                 }
             }
 
-            let normalizedVectorScore = baseScores[idx] / normFactor
+            let normalizedVectorScore = max(0.0, min(1.0, baseScores[idx] / maxScore))
             let combined = (normalizedVectorScore * 0.45) + (lexicalScore * 0.35) + (semanticSim * 0.20)
             rescored.append((text: item.text, score: item.score, combined: combined))
         }
@@ -448,12 +468,15 @@ public final class SemanticContextMapManager {
     }
 
     private func extractAllLemmas(from text: String) -> Set<String> {
+        guard !text.isEmpty else { return [] }
+        nlpLock.lock()
+        defer { nlpLock.unlock() }
+
         var result = Set<String>()
-        let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text
+        lemmaTagger.string = text
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .omitOther]
 
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
+        lemmaTagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
             let rawWord = String(text[range])
             let lemma = (tag?.rawValue ?? rawWord).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             if lemma.count >= 3 {
@@ -465,14 +488,17 @@ public final class SemanticContextMapManager {
     }
 
     private func extractNounsAndLemmas(from text: String) -> Set<String> {
+        guard !text.isEmpty else { return [] }
+        nlpLock.lock()
+        defer { nlpLock.unlock() }
+
         var result = Set<String>()
-        let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
-        tagger.string = text
+        lexicalLemmaTagger.string = text
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace]
 
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
+        lexicalLemmaTagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
             if tag == .noun {
-                let (lemmaTag, _) = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
+                let (lemmaTag, _) = lexicalLemmaTagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
                 let val = (lemmaTag?.rawValue ?? String(text[range])).lowercased()
                 if val.count >= 3 {
                     result.insert(val)
@@ -484,6 +510,10 @@ public final class SemanticContextMapManager {
     }
 
     private func extractOrderedNouns(from text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        nlpLock.lock()
+        defer { nlpLock.unlock() }
+
         let genericStopNouns: Set<String> = [
             "процесс", "процес", "вопрос", "тема", "вещь", "дело", "случай",
             "момент", "этап", "часть", "вид", "тип", "способ", "метод",
@@ -493,13 +523,12 @@ public final class SemanticContextMapManager {
             "цепочка", "шаг", "итог", "величина", "параметр", "значение", "данные"
         ]
         var result: [String] = []
-        let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
-        tagger.string = text
+        lexicalLemmaTagger.string = text
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace]
 
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
+        lexicalLemmaTagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
             if tag == .noun {
-                let (lemmaTag, _) = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
+                let (lemmaTag, _) = lexicalLemmaTagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
                 let val = (lemmaTag?.rawValue ?? String(text[range])).lowercased()
                 if val.count >= 3 && !genericStopNouns.contains(val) && !result.contains(val) {
                     result.append(val)
