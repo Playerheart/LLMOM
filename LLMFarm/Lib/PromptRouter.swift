@@ -66,6 +66,9 @@ final class PromptRouter {
 
     private lazy var ruSentenceEmbedding: NLEmbedding? = NLEmbedding.sentenceEmbedding(for: .russian)
     private lazy var enSentenceEmbedding: NLEmbedding? = NLEmbedding.sentenceEmbedding(for: .english)
+    private let lemmaTagger = NLTagger(tagSchemes: [.lemma])
+    private let wordTokenizer = NLTokenizer(unit: .word)
+    private let languageRecognizer = NLLanguageRecognizer()
 
     // MARK: - Системные промпты категорий
 
@@ -284,12 +287,13 @@ final class PromptRouter {
     }
 
     func extractTopicLemmas(from text: String) -> Set<String> {
-        let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text.lowercased()
+        let lowered = text.lowercased()
+        guard !lowered.isEmpty else { return [] }
+        lemmaTagger.string = lowered
         var result: Set<String> = []
         let options: NLTagger.Options = [.omitWhitespace, .omitPunctuation]
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
-            let token = (tag?.rawValue ?? String(text[range]))
+        lemmaTagger.enumerateTags(in: lowered.startIndex..<lowered.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
+            let token = (tag?.rawValue ?? String(lowered[range]))
                 .lowercased()
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if token.count >= 4 {
@@ -298,6 +302,28 @@ final class PromptRouter {
             return true
         }
         return result
+    }
+
+    private func isEnglishDominant(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let hasCyrillic = trimmed.range(of: #"[А-Яа-яЁё]"#, options: .regularExpression) != nil
+        if hasCyrillic { return false }
+
+        languageRecognizer.reset()
+        languageRecognizer.processString(trimmed)
+        if languageRecognizer.dominantLanguage == .english {
+            return true
+        }
+        let latinCount = trimmed.unicodeScalars.filter { ("A"..."Z").contains($0) || ("a"..."z").contains($0) }.count
+        return latinCount >= 3
+    }
+
+    private func selectEmbedding(for text: String) -> NLEmbedding? {
+        if isEnglishDominant(text) {
+            return enSentenceEmbedding ?? ruSentenceEmbedding
+        }
+        return ruSentenceEmbedding ?? enSentenceEmbedding
     }
 
     // MARK: - Главный метод маршрутизации
@@ -315,6 +341,7 @@ final class PromptRouter {
         let lower = trimmed.lowercased()
         let tokens = tokenizeWords(lower)
         let tokenSet = Set(tokens)
+        let isEnglish = isEnglishDominant(trimmed)
 
         // 1. Подтверждение подробного разбора после расчёта («да», «распиши подробнее»)
         if let offer = pendingBreakdownOffer {
@@ -326,16 +353,29 @@ final class PromptRouter {
                         lastActiveTopicQuery = offer.sourceQuery
                     }
                 }
+                let offerIsEnglish = isEnglishDominant(offer.sourceQuery)
                 let sys = resolveSystemPrompt(category: .detailedBreakdownYes, custom: customSystemPrompt)
-                let ledgerContext = buildCalculationLedgerContext()
-                let usr = """
-                Исходная задача: \(offer.sourceQuery)
-                Краткий ответ: \(offer.lastAnswer)
-                \(ledgerContext)
-                \(supplementalContext.trimmingCharacters(in: .whitespacesAndNewlines))
+                let ledgerContext = buildCalculationLedgerContext(isEnglish: offerIsEnglish)
+                let usr: String
+                if offerIsEnglish {
+                    usr = """
+                    Original problem: \(offer.sourceQuery)
+                    Summary answer: \(offer.lastAnswer)
+                    \(ledgerContext)
+                    \(supplementalContext.trimmingCharacters(in: .whitespacesAndNewlines))
 
-                Выполни подробный пошаговый разбор этой задачи.
-                """.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Provide a detailed step-by-step breakdown of this problem.
+                    """.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    usr = """
+                    Исходная задача: \(offer.sourceQuery)
+                    Краткий ответ: \(offer.lastAnswer)
+                    \(ledgerContext)
+                    \(supplementalContext.trimmingCharacters(in: .whitespacesAndNewlines))
+
+                    Выполни подробный пошаговый разбор этой задачи.
+                    """.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
 
                 return PromptRouteResult(
                     category: .detailedBreakdownYes,
@@ -385,12 +425,23 @@ final class PromptRouter {
             }
             let tail = String(previousAssistantAnswer.suffix(360)).trimmingCharacters(in: .whitespacesAndNewlines)
             let usr: String
-            if tail.isEmpty {
-                usr = "Тема: \(activeTopic.isEmpty ? "текущий диалог" : activeTopic)\n\(trimmed)"
-            } else if tokens.count <= 2 {
-                usr = "Тема: \(activeTopic.isEmpty ? "текущий диалог" : activeTopic)\nПредыдущий фрагмент ответа:\n«\(tail)»\n\nПродолжи ответ ровно с места остановки."
+            if isEnglish {
+                let topicLabel = activeTopic.isEmpty ? "current dialogue" : activeTopic
+                if tail.isEmpty {
+                    usr = "Topic: \(topicLabel)\n\(trimmed)"
+                } else if tokens.count <= 2 {
+                    usr = "Topic: \(topicLabel)\nPrevious response excerpt:\n\"\(tail)\"\n\nContinue the response seamlessly from where it stopped."
+                } else {
+                    usr = "Topic: \(topicLabel)\nPrevious response excerpt:\n\"\(tail)\"\n\n\(trimmed)"
+                }
             } else {
-                usr = "Тема: \(activeTopic.isEmpty ? "текущий диалог" : activeTopic)\nПредыдущий фрагмент ответа:\n«\(tail)»\n\n\(trimmed)"
+                if tail.isEmpty {
+                    usr = "Тема: \(activeTopic.isEmpty ? "текущий диалог" : activeTopic)\n\(trimmed)"
+                } else if tokens.count <= 2 {
+                    usr = "Тема: \(activeTopic.isEmpty ? "текущий диалог" : activeTopic)\nПредыдущий фрагмент ответа:\n«\(tail)»\n\nПродолжи ответ ровно с места остановки."
+                } else {
+                    usr = "Тема: \(activeTopic.isEmpty ? "текущий диалог" : activeTopic)\nПредыдущий фрагмент ответа:\n«\(tail)»\n\n\(trimmed)"
+                }
             }
 
             return PromptRouteResult(
@@ -445,17 +496,17 @@ final class PromptRouter {
             if didResetTopic {
                 calculationLedger.removeAll()
             }
-            if !isFollowUp && tokens.count >= 2 {
+            if !isFollowUp && (tokens.count >= 2 || didResetTopic) {
                 lastActiveTopicQuery = trimmed
             }
             lastActiveCategory = finalCategory
         }
 
         let ledgerBlock = (isFollowUp && (finalCategory == .calculationCheck || finalCategory == .multiPartComplex || finalCategory == .comparisonTradeoffs))
-            ? buildCalculationLedgerContext()
+            ? buildCalculationLedgerContext(isEnglish: isEnglish)
             : ""
 
-        let localeHint = Self.deviceLocaleContextLine(for: finalCategory)
+        let localeHint = Self.deviceLocaleContextLine(for: finalCategory, isEnglish: isEnglish)
         let combinedSupplemental = [supplementalContext, localeHint]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -468,7 +519,8 @@ final class PromptRouter {
             calculationLedgerBlock: ledgerBlock,
             activeTopic: activeTopic,
             previousAssistantAnswer: previousAssistantAnswer,
-            includeFollowUpContext: isFollowUp
+            includeFollowUpContext: isFollowUp,
+            isEnglish: isEnglish
         )
 
         var resolvedSys = resolveSystemPrompt(category: finalCategory, custom: customSystemPrompt)
@@ -505,16 +557,19 @@ final class PromptRouter {
         )
     }
 
-    static func deviceLocaleContextLine(for category: PromptCategory) -> String {
+    static func deviceLocaleContextLine(for category: PromptCategory, isEnglish: Bool = false) -> String {
         guard category == .calculationCheck || category == .factWebFresh || category == .planningSteps else {
             return ""
         }
         let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "ru_RU")
+        formatter.locale = Locale(identifier: isEnglish ? "en_US_POSIX" : "ru_RU")
         formatter.dateFormat = "yyyy-MM-dd (EEEE), HH:mm"
         let nowStr = formatter.string(from: Date())
         let tz = TimeZone.current.identifier
         let currency = Locale.current.currency?.identifier ?? "KZT"
+        if isEnglish {
+            return "[DEVICE LOCAL CONTEXT: date \(nowStr), time zone \(tz), local currency \(currency), SI units]"
+        }
         return "[ЛОКАЛЬНЫЙ КОНТЕКСТ УСТРОЙСТВА: дата \(nowStr), часовой пояс \(tz), локальная валюта \(currency), система единиц СИ]"
     }
 
@@ -544,36 +599,51 @@ final class PromptRouter {
                 return !low.hasPrefix("допущение") && !low.hasPrefix("assumption")
             }
 
-        let unitMarkers = ["квт", "мм²", "мм2", "ом", "м/с", "тг", "руб", "usd", "мес", "м³", "м3", "%", " а", " в"]
+        let unitRegex = try? NSRegularExpression(
+            pattern: #"\d+(?:[.,]\d+)?\s*(?:\\text\{)?(?:квт·ч|квт|вт|мвт|мм²|мм2|см²|м²|м³|м3|ком|мом|ом|м/с|км/ч|об/мин|кпа|мпа|па|бар|кг|тг|руб|kzt|usd|eur|мес|лет|год|гц|ма|мв|а|в|kw|kwh|mw|mm2|ohm|hz|pa|bar|kg|rpm|v|a|%)(?:\})?(?![а-яёa-z])"#,
+            options: [.caseInsensitive]
+        )
+
         var highlights: [String] = []
         for line in lines.reversed() {
             let hasDigits = line.rangeOfCharacter(from: .decimalDigits) != nil
+            guard hasDigits else { continue }
+
             let lowerLine = line.lowercased()
-            let hasUnit = unitMarkers.contains { lowerLine.contains($0) }
+            let nsLine = line as NSString
+            let hasUnit = unitRegex?.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) != nil
             let isResultLine = line.contains("=")
                 || line.contains("≈")
                 || line.contains(":")
                 || hasUnit
                 || lowerLine.hasPrefix("итог")
                 || lowerLine.hasPrefix("ответ")
-            if hasDigits && isResultLine {
+                || lowerLine.hasPrefix("total")
+                || lowerLine.hasPrefix("result")
+            if isResultLine {
                 let compact = line
                     .replacingOccurrences(of: "$$", with: "")
                     .replacingOccurrences(of: "$", with: "")
-                highlights.insert(String(compact.prefix(95)), at: 0)
-                if highlights.count >= 2 { break }
+                highlights.insert(String(compact.prefix(110)), at: 0)
+                if highlights.count >= 3 { break }
             }
         }
 
         if highlights.isEmpty, let lastNumeric = lines.reversed().first(where: { $0.rangeOfCharacter(from: .decimalDigits) != nil }) {
-            highlights.append(String(lastNumeric.prefix(95)))
+            highlights.append(String(lastNumeric.prefix(110)))
         }
 
         return highlights.joined(separator: "; ")
     }
 
-    private func buildCalculationLedgerContext() -> String {
+    private func buildCalculationLedgerContext(isEnglish: Bool = false) -> String {
         guard !calculationLedger.isEmpty else { return "" }
+        if isEnglish {
+            let rows = calculationLedger.map { step in
+                "Step \(step.stepNumber) (\(step.querySummary)): \(step.extractedKeyResults)"
+            }
+            return "[PREVIOUS CALCULATION CHAIN]\n" + rows.joined(separator: "\n")
+        }
         let rows = calculationLedger.map { step in
             "Этап \(step.stepNumber) (\(step.querySummary)): \(step.extractedKeyResults)"
         }
@@ -583,10 +653,9 @@ final class PromptRouter {
     // MARK: - Токенизация и классификация
 
     private func tokenizeWords(_ text: String) -> [String] {
-        let tokenizer = NLTokenizer(unit: .word)
-        tokenizer.string = text
+        wordTokenizer.string = text
         var result: [String] = []
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+        wordTokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
             let w = String(text[range]).lowercased()
             if !w.isEmpty {
                 result.append(w)
@@ -756,18 +825,7 @@ final class PromptRouter {
     }
 
     private func computeSemanticScores(for query: String) -> [PromptCategory: Double] {
-        let recognizer = NLLanguageRecognizer()
-        recognizer.processString(query)
-        let lang = recognizer.dominantLanguage
-
-        let embedding: NLEmbedding?
-        if lang == .english {
-            embedding = enSentenceEmbedding ?? ruSentenceEmbedding
-        } else {
-            embedding = ruSentenceEmbedding ?? enSentenceEmbedding
-        }
-
-        guard let emb = embedding else { return [:] }
+        guard let emb = selectEmbedding(for: query) else { return [:] }
 
         var result: [PromptCategory: Double] = [:]
         for (category, anchors) in Self.semanticAnchors {
@@ -833,6 +891,7 @@ final class PromptRouter {
         let activeLemmas = extractTopicLemmas(from: activeTopic)
         let novelLemmas = currentLemmas.subtracting(activeLemmas)
         let hasDigits = trimmed.rangeOfCharacter(from: .decimalDigits) != nil
+        let activeEmbedding = selectEmbedding(for: trimmed)
 
         // Длинные многошаговые запросы («Этап 2: ...», «На основе предыдущего расчёта...»)
         // не должны сбрасывать calculationLedger и тему, если они развивают текущую задачу.
@@ -845,7 +904,7 @@ final class PromptRouter {
                 return (isFollowUp: true, explicitShift: false)
             }
 
-            if let emb = ruSentenceEmbedding ?? enSentenceEmbedding {
+            if let emb = activeEmbedding {
                 let dist = emb.distance(between: trimmed, and: activeTopic)
                 if dist.isFinite {
                     let sim = 1.0 - (dist / 2.0)
@@ -876,23 +935,35 @@ final class PromptRouter {
             return (isFollowUp: true, explicitShift: false)
         }
 
-        // Если появились новые числа или >= 2 новых знаменательных слова, проверяем близость в NLEmbedding
-        if hasDigits || novelLemmas.count >= 2 {
-            if let emb = ruSentenceEmbedding ?? enSentenceEmbedding {
-                let dist = emb.distance(between: trimmed, and: activeTopic)
-                if dist.isFinite {
-                    let sim = 1.0 - (dist / 2.0)
-                    if sim < 0.36 {
-                        return (isFollowUp: false, explicitShift: false)
-                    }
+        let softEllipsisWords: Set<String> = ["поясни", "пример", "уточни", "example", "more", "clarify"]
+        if !tokenSet.isDisjoint(with: softEllipsisWords) && novelLemmas.count <= 2 {
+            return (isFollowUp: true, explicitShift: false)
+        }
+
+        // Короткие и средние уточняющие вопросы (<= 11 слов): проверяем пересечение лемм и близость в NLEmbedding,
+        // чтобы не сбрасывать calculationLedger на связанных вопросах без местоимений («Какой автомат выбрать?»).
+        let sharesDomainLemma = !currentLemmas.isDisjoint(with: activeLemmas)
+        if let emb = activeEmbedding {
+            let dist = emb.distance(between: trimmed, and: activeTopic)
+            if dist.isFinite {
+                let sim = 1.0 - (dist / 2.0)
+                if sharesDomainLemma && sim >= 0.32 {
+                    return (isFollowUp: true, explicitShift: false)
                 }
-            } else if novelLemmas.count >= 2 && currentLemmas.isDisjoint(with: activeLemmas) {
-                return (isFollowUp: false, explicitShift: false)
+                if sim >= 0.43 {
+                    return (isFollowUp: true, explicitShift: false)
+                }
+                if sim < 0.34 && !sharesDomainLemma {
+                    return (isFollowUp: false, explicitShift: true)
+                }
             }
         }
 
-        let softEllipsisWords: Set<String> = ["поясни", "пример", "example", "more"]
-        if !tokenSet.isDisjoint(with: softEllipsisWords) && novelLemmas.count <= 1 {
+        if sharesDomainLemma {
+            return (isFollowUp: true, explicitShift: false)
+        }
+
+        if tokens.count <= 5 && !hasDigits && novelLemmas.count <= 1 {
             return (isFollowUp: true, explicitShift: false)
         }
 
@@ -961,13 +1032,14 @@ final class PromptRouter {
         calculationLedgerBlock: String,
         activeTopic: String,
         previousAssistantAnswer: String,
-        includeFollowUpContext: Bool
+        includeFollowUpContext: Bool,
+        isEnglish: Bool
     ) -> String {
         let trimmedCtx = context.trimmingCharacters(in: .whitespacesAndNewlines)
         var sections: [String] = []
 
         if !trimmedCtx.isEmpty {
-            sections.append("Контекст:\n\(trimmedCtx)")
+            sections.append(isEnglish ? "Context:\n\(trimmedCtx)" : "Контекст:\n\(trimmedCtx)")
         }
 
         if !calculationLedgerBlock.isEmpty {
@@ -976,9 +1048,16 @@ final class PromptRouter {
 
         if includeFollowUpContext && !activeTopic.isEmpty && activeTopic != query {
             let prevSummary = String(previousAssistantAnswer.prefix(400)).trimmingCharacters(in: .whitespacesAndNewlines)
-            sections.append("Предыдущий вопрос в диалоге: \(activeTopic)")
-            if !prevSummary.isEmpty {
-                sections.append("Фрагмент предыдущего ответа: \(prevSummary)")
+            if isEnglish {
+                sections.append("Previous question in dialogue: \(activeTopic)")
+                if !prevSummary.isEmpty {
+                    sections.append("Previous answer excerpt: \(prevSummary)")
+                }
+            } else {
+                sections.append("Предыдущий вопрос в диалоге: \(activeTopic)")
+                if !prevSummary.isEmpty {
+                    sections.append("Фрагмент предыдущего ответа: \(prevSummary)")
+                }
             }
         }
 
