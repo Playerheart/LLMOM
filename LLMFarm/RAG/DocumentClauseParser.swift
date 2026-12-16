@@ -2,7 +2,7 @@
 //  DocumentClauseParser.swift
 //  LLMFarm
 //
-//  Точный структурный парсер глав, разделов и нумерованных пунктов (X.Y.) документов
+//  Точный структурный парсер глав, разделов и нумерованных пунктов (X.Y. и X.Y.Z.) документов
 //  с сохранением вложенных подпунктов (1), 2)...) внутри родительского пункта
 //  и безопасной нарезкой строго по границам предложений и слов.
 //
@@ -13,7 +13,7 @@ import NaturalLanguage
 public struct ParsedDocumentClause: Identifiable, Codable, Equatable {
     public let id: UUID
     public let chapter: String?          // Например: "Глава 2. Предмет Договора" или "Приложение 2"
-    public let clauseNumber: String?     // Например: "2.1" или "4.2"
+    public let clauseNumber: String?     // Например: "2.1", "4.2" или "1.7.79"
     public let title: String             // Краткий заголовок / начало пункта
     public let content: String           // Полный текст пункта вместе с подпунктами 1), 2)...
     public let pageNumber: Int
@@ -53,10 +53,10 @@ public enum DocumentClauseParser {
         options: []
     )
 
-    // Настоящие пункты вида "1.1.", "2.1.", "4.2.", "5.1.", "1.15."
-    // Исключает даты (18.09.2026), коды с тремя сегментами (E99.293.012) и десятичные числа
+    // Настоящие пункты вида "1.1.", "2.1.", "4.2.", "1.7.79."
+    // Исключает даты (18.09.2026 — 4 цифры года без точки после), коды с буквами (E99.293.012) и десятичные числа
     private static let clauseMarkerRegex = try! NSRegularExpression(
-        pattern: #"(?:^|(?<=\s|\n))(\d{1,2}\.\d{1,2})\.(?!\d)(?=\s+[А-ЯЁA-ZӘІҢҒҮҰҚӨҺ«\"\(])"#,
+        pattern: #"(?:^|(?<=\s|\n))(\d{1,2}\.\d{1,2}(?:\.\d{1,3})?)\.(?!\d)(?=\s+[А-ЯЁA-ZӘІҢҒҮҰҚӨҺ«\"\(])"#,
         options: []
     )
 
@@ -169,7 +169,7 @@ public enum DocumentClauseParser {
 
     private static func makeClauseTitle(from clauseText: String, clauseNumber: String) -> String {
         let withoutNumber = clauseText
-            .replacingOccurrences(of: #"^\s*\d{1,2}\.\d{1,2}\.\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"^\s*\d{1,2}\.\d{1,2}(?:\.\d{1,3})?\.\s*"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let sentenceEnd = withoutNumber.firstIndex(where: { ".!?;\n".contains($0) }) {
