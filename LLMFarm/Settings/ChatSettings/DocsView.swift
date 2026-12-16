@@ -54,7 +54,7 @@ struct DocsView: View {
          comparisonAlgorithm: Binding<SimilarityMetricType>,
          chunkMethod: Binding<TextSplitterType>) {
         self.dir = docsDir
-        self._docsPreviews = State(initialValue: getFileListByExts(dir: dir, exts: targetExts) ?? [])
+        self._docsPreviews = State(initialValue: getFileListByExts(dir: docsDir, exts: targetExts) ?? [])
         self.ragDir = ragDir
         self.ragUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
         self._chunkSize = chunkSize
@@ -76,7 +76,8 @@ struct DocsView: View {
         Task {
             _ = await removeFileFromIndex(fileName: fname, ragURL: ragUrl)
             aiChatModel.ragIndexLoaded = false
-            await aiChatModel.refreshRAGDocumentsState()
+            // ИСПРАВЛЕНО: refreshRAGDocumentsState() синхронный
+            aiChatModel.refreshRAGDocumentsState()
         }
     }
 
@@ -88,7 +89,8 @@ struct DocsView: View {
         Task {
             _ = await removeFileFromIndex(fileName: fname, ragURL: ragUrl)
             aiChatModel.ragIndexLoaded = false
-            await aiChatModel.refreshRAGDocumentsState()
+            // ИСПРАВЛЕНО: refreshRAGDocumentsState() синхронный
+            aiChatModel.refreshRAGDocumentsState()
         }
     }
 
@@ -138,7 +140,8 @@ struct DocsView: View {
                 )
             }
             aiChatModel.ragIndexLoaded = false
-            await aiChatModel.refreshRAGDocumentsState()
+            // ИСПРАВЛЕНО: refreshRAGDocumentsState() синхронный
+            aiChatModel.refreshRAGDocumentsState()
             isIndexUpdatePopoverPresented = false
         }
     }
