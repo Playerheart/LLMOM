@@ -10,6 +10,9 @@ import SimilaritySearchKit
 import SimilaritySearchKitDistilbert
 import SimilaritySearchKitMiniLMAll
 import SimilaritySearchKitMiniLMMultiQA
+#if os(iOS)
+import UIKit
+#endif
 
 public struct MessageInputViewHeightKey: PreferenceKey {
     public static var defaultValue: CGFloat = 0
@@ -43,6 +46,47 @@ extension Image {
         return ImageRenderer(content: image).uiImage?.fixedOrientation
     }
 }
+
+private struct CameraImagePicker: UIViewControllerRepresentable {
+    var onImagePicked: (UIImage?) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.allowsEditing = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let parent: CameraImagePicker
+
+        init(parent: CameraImagePicker) {
+            self.parent = parent
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            let image = info[.originalImage] as? UIImage
+            parent.onImagePicked(image)
+            parent.dismiss()
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            parent.onImagePicked(nil)
+            parent.dismiss()
+        }
+    }
+}
 #endif
 
 public struct LLMTextInput: View {
@@ -62,6 +106,7 @@ public struct LLMTextInput: View {
     @State private var platformImage: NSImage?
 #else
     @State private var platformImage: UIImage?
+    @State private var isCameraPickerPresented: Bool = false
 #endif
     @State public var imgCahcePath: String?
     @Binding private var autoScroll: Bool
@@ -91,6 +136,29 @@ public struct LLMTextInput: View {
         ragDocs.count < maxRagFilesPerChat
     }
 
+    private var isCurrentChatAlreadyRAG: Bool {
+        if aiChatModel.Title.hasPrefix("RAG •") || aiChatModel.Title.hasPrefix("RAG ") {
+            return true
+        }
+        if !aiChatModel.ragDocuments.isEmpty {
+            return true
+        }
+        if let info = getChatInfo(aiChatModel.chat_name),
+           let icon = info["icon"] as? String,
+           icon == "doc.text.magnifyingglass" {
+            return true
+        }
+        return false
+    }
+
+    private func clearSelectedAttachment() {
+        imgCahcePath = nil
+        platformImage = nil
+        selectedImageData = nil
+        image = nil
+        selectedPhoto = nil
+    }
+
     private func refreshRagFilesList() {
         Task {
             await aiChatModel.refreshRAGDocumentsState()
@@ -103,10 +171,14 @@ public struct LLMTextInput: View {
 
     private func openNewRagChatWithActiveModel() {
         guard !isCreatingRagChat else { return }
-        if aiChatModel.Title.hasPrefix("RAG •") && aiChatModel.messages.isEmpty {
+        aiChatModel.useRag = true
+
+        // Если текущий чат уже является RAG-чатом (новым или с историей), не создаём дубликат
+        if isCurrentChatAlreadyRAG {
             refreshRagFilesList()
             return
         }
+
         isCreatingRagChat = true
         if let newChatSelection = aiChatModel.createNewChatSession(
             titlePrefix: "RAG",
@@ -148,12 +220,13 @@ public struct LLMTextInput: View {
             let docsRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name) + "/docs"
             aiChatModel.ResetRAGUrl()
             let info = getChatInfo(aiChatModel.chat_name)
-            let cSize = max(info?["chunk_size"] as? Int ?? 900, 900)
-            let cOverlap = max(info?["chunk_overlap"] as? Int ?? 160, 160)
+            let cSize = max(128, info?["chunk_size"] as? Int ?? 850)
+            let cOverlap = min(max(0, info?["chunk_overlap"] as? Int ?? 160), cSize - 32)
             let embModel = getCurrentModelFromStr(info?["current_model"] as? String ?? "")
             let metric = getComparisonAlgorithmFromStr(info?["comparison_algorithm"] as? String ?? "")
             let splitter = getChunkMethodFromStr(info?["chunk_method"] as? String ?? "")
 
+            var importedCount = 0
             for selectedFile in allowedFiles {
                 guard let destinationFile = copyDocumentForRAG(
                     from: selectedFile,
@@ -171,8 +244,13 @@ public struct LLMTextInput: View {
                     customChunkSize: cSize,
                     customChunkOverlap: cOverlap
                 )
+                importedCount += 1
             }
-            aiChatModel.ragIndexLoaded = true
+
+            if importedCount > 0 {
+                aiChatModel.ragIndexLoaded = true
+                aiChatModel.useRag = true
+            }
             await aiChatModel.refreshRAGDocumentsState()
             isIndexingRagDoc = false
         }
@@ -247,7 +325,7 @@ public struct LLMTextInput: View {
         .presentationCompactAdaptation(.popover)
     }
 
-    // MARK: - Кнопка «+ Добавить файл» (единая позиция в закрытом виде и на 3-й строке в раскрытом)
+    // MARK: - Кнопка «+ Добавить файл»
 
     private var addRagFileCapsuleButton: some View {
         Button {
@@ -273,7 +351,7 @@ public struct LLMTextInput: View {
         .disabled(isIndexingRagDoc || !canAddMoreRagFiles)
     }
 
-    // MARK: - Строка управления конкретным RAG-файлом (круглый чекбокс + имя + Удалить / Да / Нет)
+    // MARK: - Строка управления конкретным RAG-файлом
 
     @ViewBuilder
     private func ragExpandedFileRow(for doc: RAGDocumentRecord) -> some View {
@@ -385,11 +463,11 @@ public struct LLMTextInput: View {
                 if enableRAG {
                     if isRagPanelExpanded && !ragDocs.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            ragExpandedFileRow(for: ragDocs[0])
+                            ForEach(ragDocs, id: \.fileName) { doc in
+                                ragExpandedFileRow(for: doc)
+                            }
 
-                            if ragDocs.count > 1 {
-                                ragExpandedFileRow(for: ragDocs[1])
-                            } else {
+                            if canAddMoreRagFiles {
                                 HStack(spacing: 8) {
                                     Image(systemName: "circle")
                                         .font(.system(size: 16))
@@ -512,18 +590,31 @@ public struct LLMTextInput: View {
     @ViewBuilder
     private var selectedImageThumbnail: some View {
         if imgCahcePath != nil, let currentPlatformImage = platformImage {
-            HStack {
+            ZStack(alignment: .topTrailing) {
 #if os(macOS)
                 Image(nsImage: currentPlatformImage)
                     .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: 32, maxHeight: 40)
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 38, height: 42)
+                    .clipped()
 #else
                 Image(uiImage: currentPlatformImage)
                     .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: 32, maxHeight: 40)
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 38, height: 42)
+                    .clipped()
 #endif
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        clearSelectedAttachment()
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white, Color.black.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 4, y: -4)
             }
             .cornerRadius(6)
             .overlay(
@@ -541,6 +632,7 @@ public struct LLMTextInput: View {
         return HStack(alignment: .bottom, spacing: 6) {
             TextField(messagePlaceholder, text: $input_text, axis: .vertical)
                 .onSubmit {
+                    guard !disable_send() else { return }
                     sendMessageButtonPressed(img_path: imgCahcePath)
                 }
                 .textFieldStyle(.plain)
@@ -598,12 +690,39 @@ public struct LLMTextInput: View {
                     .onAppear {
                         messageViewHeight = proxy.size.height
                     }
-                    .onChange(of: input_text) { _ in
-                        messageViewHeight = proxy.size.height
+                    .onChange(of: proxy.size.height) { newHeight in
+                        messageViewHeight = newHeight
                     }
             }
         }
+        .task(id: selectedPhoto) {
+            guard let item = selectedPhoto,
+                  let data = try? await item.loadTransferable(type: Data.self) else {
+                return
+            }
+            isAttachmentPopoverPresented = false
+            selectedImageData = data
+#if os(macOS)
+            let loadedImage = NSImage(data: data)
+            platformImage = loadedImage
+            imgCahcePath = save_image_from_library_to_cache(loadedImage)
+#elseif os(iOS)
+            let loadedImage = UIImage(data: data)?.fixedOrientation
+            platformImage = loadedImage
+            imgCahcePath = save_image_from_library_to_cache(loadedImage)
+#endif
+        }
 #if os(iOS)
+        .sheet(isPresented: $isCameraPickerPresented) {
+            CameraImagePicker { capturedImage in
+                guard let capturedImage else { return }
+                let normalized = capturedImage.fixedOrientation
+                platformImage = normalized
+                selectedImageData = normalized.jpegData(compressionQuality: 0.9)
+                imgCahcePath = save_image_from_library_to_cache(normalized)
+            }
+            .ignoresSafeArea()
+        }
         .sheet(isPresented: $isImportingRagDoc) {
             RAGDocumentPickerView(
                 allowsMultipleSelection: (maxRagFilesPerChat - ragDocs.count) > 1,
@@ -633,6 +752,7 @@ public struct LLMTextInput: View {
 #endif
         .messageInputViewHeight(messageViewHeight)
         .onChange(of: enableRAG) { isEnabled in
+            aiChatModel.useRag = isEnabled
             if isEnabled {
                 isAttachmentPopoverPresented = false
                 openNewRagChatWithActiveModel()
@@ -640,6 +760,9 @@ public struct LLMTextInput: View {
                 isRagPanelExpanded = false
                 confirmingDeleteFileName = nil
             }
+        }
+        .onChange(of: enableWebSearch) { isEnabled in
+            aiChatModel.useWebSearch = isEnabled
         }
         .onChange(of: aiChatModel.chat_name) { _ in
             isRagPanelExpanded = false
@@ -651,7 +774,7 @@ public struct LLMTextInput: View {
     }
 
     private func disable_send() -> Bool {
-        if input_text.isEmpty &&
+        if input_text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             !aiChatModel.predicting &&
             imgCahcePath == nil {
             return true
@@ -676,21 +799,28 @@ public struct LLMTextInput: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
-                .task(id: selectedPhoto) {
-                    if let data = try? await selectedPhoto?.loadTransferable(type: Data.self) {
+
+#if os(iOS)
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button {
+                        focusedField.wrappedValue = nil
                         isAttachmentPopoverPresented = false
-                        selectedImageData = data
-                        if let imgData = selectedImageData {
-#if os(macOS)
-                            platformImage = NSImage(data: imgData)
-                            imgCahcePath = save_image_from_library_to_cache(platformImage)
-#elseif os(iOS)
-                            platformImage = UIImage(data: imgData)?.fixedOrientation
-                            imgCahcePath = save_image_from_library_to_cache(platformImage)
-#endif
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            isCameraPickerPresented = true
                         }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "camera")
+                                .frame(width: 22, alignment: .center)
+                            Text(NSLocalizedString("chat.attach.camera", comment: ""))
+                            Spacer()
+                        }
+                        .font(.subheadline)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.borderless)
                 }
+#endif
 
                 Divider()
             }
@@ -809,9 +939,7 @@ public struct LLMTextInput: View {
             } else {
                 let textToSend = input_text
                 input_text = ""
-                imgCahcePath = nil
-                image = nil
-                selectedPhoto = nil
+                clearSelectedAttachment()
                 autoScroll = true
                 await aiChatModel.Send(
                     message: textToSend,
