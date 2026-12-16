@@ -19,6 +19,7 @@ final class HomeAssistantDiscovery: NSObject, ObservableObject, NetServiceBrowse
         browser.delegate = self
         browser.searchForServices(ofType: "_home-assistant._tcp.", inDomain: "local.")
 
+        // Быстрая параллельная проверка стандартного mDNS-имени homeassistant.local:8123
         Task {
             if let url = URL(string: "http://homeassistant.local:8123/api/"),
                let (_, resp) = try? await URLSession.shared.data(from: url),
@@ -91,7 +92,7 @@ struct SmartHomeDashboardView: View {
 
     @State private var devices: [SmartDevice] = []
     @State private var wifiDevices: [CustomWiFiDeviceConfig] = []
-    @State private var selectedRoom: String = "Все"
+    @State private var selectedRoom: String = ""
     @State private var isSyncing: Bool = false
     @State private var activeDeviceIds: Set<String> = []
 
@@ -108,15 +109,19 @@ struct SmartHomeDashboardView: View {
         GridItem(.flexible(), spacing: 12)
     ]
 
+    private var allRoomsTag: String {
+        NSLocalizedString("ha.room.all", comment: "")
+    }
+
     private var rooms: [String] {
-        var unique = ["Все"]
+        var unique = [allRoomsTag]
         let extracted = Set(devices.map { $0.room }).sorted()
         unique.append(contentsOf: extracted)
         return unique
     }
 
     private var filteredDevices: [SmartDevice] {
-        if selectedRoom == "Все" {
+        if selectedRoom.isEmpty || selectedRoom == allRoomsTag {
             return devices
         }
         return devices.filter { $0.room == selectedRoom }
@@ -129,19 +134,22 @@ struct SmartHomeDashboardView: View {
                     .ignoresSafeArea()
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        // Компактная строка AI-команды появляется ТОЛЬКО если пользователь включил интеграцию с AI
+                    VStack(alignment: .leading, spacing: 20) {
+                        // Строка быстрой AI-команды появляется ТОЛЬКО при включённом тумблере AI
                         if haAIEnabled {
                             aiQuickCommandBar
                         }
 
+                        // Если ничего не подключено — мягкая Zero-Config карточка автопоиска
                         if devices.isEmpty && !isSyncing {
                             zeroConfigOnboardingCard
                         } else {
+                            // Фильтр комнат в стиле Apple Home
                             if rooms.count > 2 {
                                 roomFilterPills
                             }
 
+                            // Сетка плиток устройств
                             LazyVGrid(columns: gridColumns, spacing: 12) {
                                 ForEach(filteredDevices) { device in
                                     SmartDeviceTile(
@@ -149,6 +157,33 @@ struct SmartHomeDashboardView: View {
                                         isActive: isDeviceOn(device),
                                         onTap: { toggleDevice(device) }
                                     )
+                                    .contextMenu {
+                                        if device.domain == "light" {
+                                            Button {
+                                                setDeviceBrightness(device, percent: 100)
+                                            } label: {
+                                                Label(NSLocalizedString("ha.context.brightness100", comment: ""), systemImage: "sun.max.fill")
+                                            }
+                                            Button {
+                                                setDeviceBrightness(device, percent: 50)
+                                            } label: {
+                                                Label(NSLocalizedString("ha.context.brightness50", comment: ""), systemImage: "sun.min")
+                                            }
+                                            Button {
+                                                setDeviceBrightness(device, percent: 20)
+                                            } label: {
+                                                Label(NSLocalizedString("ha.context.brightness20", comment: ""), systemImage: "moon.fill")
+                                            }
+                                        }
+
+                                        if device.id.hasPrefix("wifi:") {
+                                            Button(role: .destructive) {
+                                                removeWiFiDevice(fullId: device.id)
+                                            } label: {
+                                                Label(NSLocalizedString("ha.context.deleteDevice", comment: ""), systemImage: "trash")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -161,37 +196,40 @@ struct SmartHomeDashboardView: View {
                     await refreshAllDevices()
                 }
             }
-            .navigationTitle("Мой дом")
+            .navigationTitle(NSLocalizedString("ha.title", comment: ""))
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Готово") {
+                    Button(NSLocalizedString("common.done", comment: "")) {
                         dismiss()
                     }
                     .fontWeight(.medium)
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    // Кнопка быстрого добавления прибора (+)
                     Button {
                         showAddDeviceSheet = true
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .accessibilityLabel("Добавить устройство")
+                    .accessibilityLabel(NSLocalizedString("ha.toolbar.addDevice", comment: ""))
 
+                    // Отдельная гиковская кнопка (инженерные настройки, GBNF, JSON-тест, логи)
                     Button {
                         showGeekSettingsSheet = true
                     } label: {
                         Image(systemName: "terminal")
                     }
-                    .accessibilityLabel("Инженерные настройки")
+                    .accessibilityLabel(NSLocalizedString("ha.toolbar.engineerSettings", comment: ""))
 
+                    // Кнопка простых настроек подключения (шестерёнка)
                     Button {
                         showQuickSetupSheet = true
                     } label: {
                         Image(systemName: "gearshape")
                     }
-                    .accessibilityLabel("Подключения")
+                    .accessibilityLabel(NSLocalizedString("ha.toolbar.connections", comment: ""))
                 }
             }
             .sheet(isPresented: $showQuickSetupSheet) {
@@ -249,6 +287,9 @@ struct SmartHomeDashboardView: View {
                 )
             }
             .onAppear {
+                if selectedRoom.isEmpty {
+                    selectedRoom = allRoomsTag
+                }
                 reloadStoredWiFiDevices()
                 if devices.isEmpty {
                     discovery.startScan()
@@ -267,7 +308,7 @@ struct SmartHomeDashboardView: View {
                     .foregroundStyle(microEngine.isModelLoaded ? .green : .orange)
                     .font(.subheadline.weight(.semibold))
 
-                TextField("Команда дому (напр. «включи свет»)", text: $quickCommandText)
+                TextField(NSLocalizedString("ha.quickCommand.placeholder", comment: ""), text: $quickCommandText)
                     .font(.subheadline)
                     .submitLabel(.send)
                     .onSubmit {
@@ -306,7 +347,7 @@ struct SmartHomeDashboardView: View {
         let query = quickCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
         quickCommandText = ""
-        quickCommandStatus = "Выполняю..."
+        quickCommandStatus = NSLocalizedString("ha.quickCommand.executing", comment: "")
 
         let resolvedModelPath = resolveEffectiveHAModelPath()
         let backend = buildActiveBackend()
@@ -337,7 +378,7 @@ struct SmartHomeDashboardView: View {
                 }
             }
         } else {
-            quickCommandStatus = "Выберите лёгкую модель в настройках дома или загрузите модель в чате."
+            quickCommandStatus = NSLocalizedString("ha.quickCommand.noModel", comment: "")
         }
     }
 
@@ -359,9 +400,9 @@ struct SmartHomeDashboardView: View {
                 .padding(.top, 8)
 
             VStack(spacing: 6) {
-                Text("Умный дом готов к работе")
+                Text(NSLocalizedString("ha.onboarding.title", comment: ""))
                     .font(.title3.weight(.semibold))
-                Text("Управляйте плитками без расхода батареи или включите AI-ассистента в настройках.")
+                Text(NSLocalizedString("ha.onboarding.subtitle", comment: ""))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -377,7 +418,7 @@ struct SmartHomeDashboardView: View {
                         } label: {
                             HStack {
                                 Image(systemName: "sparkle.magnifyingglass")
-                                Text("Найден дом: \(foundURL.replacingOccurrences(of: "http://", with: ""))")
+                                Text(String(format: NSLocalizedString("ha.onboarding.foundServer", comment: ""), foundURL.replacingOccurrences(of: "http://", with: "")))
                                     .fontWeight(.medium)
                                 Spacer()
                                 Image(systemName: "chevron.right")
@@ -393,7 +434,7 @@ struct SmartHomeDashboardView: View {
             } else if discovery.isSearching {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text("Поиск устройств в локальной сети...")
+                    Text(NSLocalizedString("ha.onboarding.scanning", comment: ""))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -403,7 +444,7 @@ struct SmartHomeDashboardView: View {
                 Button {
                     showAddDeviceSheet = true
                 } label: {
-                    Label("Добавить прибор", systemImage: "plus")
+                    Label(NSLocalizedString("ha.onboarding.addDevice", comment: ""), systemImage: "plus")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
@@ -415,7 +456,7 @@ struct SmartHomeDashboardView: View {
                 Button {
                     showQuickSetupSheet = true
                 } label: {
-                    Label("Настройки", systemImage: "slider.horizontal.3")
+                    Label(NSLocalizedString("ha.onboarding.connectHA", comment: ""), systemImage: "link")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
@@ -430,6 +471,8 @@ struct SmartHomeDashboardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(.horizontal, 16)
     }
+
+    // MARK: - Горизонтальные пилюли комнат
 
     private var roomFilterPills: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -456,6 +499,8 @@ struct SmartHomeDashboardView: View {
         }
     }
 
+    // MARK: - Логика состояния и переключения
+
     private func isDeviceOn(_ device: SmartDevice) -> Bool {
         if activeDeviceIds.contains(device.id) { return true }
         let s = device.state.lowercased()
@@ -481,7 +526,23 @@ struct SmartHomeDashboardView: View {
         let cmd = SmartHomeCommand(action: action, entity_id: device.id, value: "none", reply: "")
         Task {
             await executeCommandWithLogging(cmd)
+            reloadStoredWiFiDevices()
         }
+    }
+
+    private func setDeviceBrightness(_ device: SmartDevice, percent: Int) {
+        let cmd = SmartHomeCommand(action: "set_brightness", entity_id: device.id, value: "\(percent)", reply: "")
+        Task {
+            await executeCommandWithLogging(cmd)
+            reloadStoredWiFiDevices()
+        }
+    }
+
+    private func removeWiFiDevice(fullId: String) {
+        let rawId = String(fullId.dropFirst("wifi:".count))
+        wifiDevices.removeAll { $0.id == rawId }
+        DirectWiFiAndShortcutsBackend().saveDevices(wifiDevices)
+        Task { await refreshAllDevices() }
     }
 
     private func executeCommandWithLogging(_ cmd: SmartHomeCommand) async {
@@ -578,11 +639,13 @@ private struct SmartDeviceTile: View {
 
     private var statusText: String {
         if device.state == "ready" {
-            return isActive ? "Вкл." : "Готово"
+            return isActive
+                ? NSLocalizedString("ha.status.onShort", comment: "")
+                : NSLocalizedString("ha.status.ready", comment: "")
         }
         switch device.state.lowercased() {
-        case "on": return "Включено"
-        case "off": return "Выключено"
+        case "on": return NSLocalizedString("ha.status.on", comment: "")
+        case "off": return NSLocalizedString("ha.status.off", comment: "")
         default: return device.state
         }
     }
@@ -628,7 +691,7 @@ private struct SmartDeviceTile: View {
     }
 }
 
-// MARK: - Простая шторка подключения (Zero-Config + тумблер AI)
+// MARK: - Простая шторка подключения (Zero-Config + тумблер AI, по шестерёнке)
 
 private struct ZeroUIConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -651,28 +714,28 @@ private struct ZeroUIConnectionSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle("Интеграция с AI-ассистентом", isOn: $haAIEnabled.animation())
+                    Toggle(NSLocalizedString("ha.conn.ai.toggle", comment: ""), isOn: $haAIEnabled.animation())
 
                     if haAIEnabled {
-                        Picker("Лёгкая модель для дома", selection: $haDedicatedModelPath) {
-                            Text("Авто (самая компактная)").tag("")
+                        Picker(NSLocalizedString("ha.conn.ai.modelPicker", comment: ""), selection: $haDedicatedModelPath) {
+                            Text(NSLocalizedString("ha.conn.ai.modelAuto", comment: "")).tag("")
                             ForEach(compactModels, id: \.fullPath) { item in
-                                Text("\(item.fileName) (\(item.sizeMB) МБ)").tag(item.fullPath)
+                                Text("\(item.fileName) (\(item.sizeMB) MB)").tag(item.fullPath)
                             }
                         }
 
-                        Picker("Выгружать модель из памяти", selection: $haAutoUnloadSec) {
-                            Text("Сразу после команды").tag(0)
-                            Text("Через 30 секунд").tag(30)
-                            Text("Через 2 минуты").tag(120)
+                        Picker(NSLocalizedString("ha.conn.ai.unloadPicker", comment: ""), selection: $haAutoUnloadSec) {
+                            Text(NSLocalizedString("ha.conn.ai.unload8", comment: "")).tag(8)
+                            Text(NSLocalizedString("ha.conn.ai.unload30", comment: "")).tag(30)
+                            Text(NSLocalizedString("ha.conn.ai.unload120", comment: "")).tag(120)
                         }
                     }
                 } header: {
-                    Text("Голосовое и текстовое управление")
+                    Text(NSLocalizedString("ha.conn.ai.header", comment: ""))
                 } footer: {
                     Text(haAIEnabled
-                         ? "Компактная модель загружается только на момент команды и автоматически выгружается для экономии батареи."
-                         : "Выключено: нейросеть не загружается, управление работает только через плитки с нулевым расходом GPU.")
+                         ? NSLocalizedString("ha.conn.ai.footerOn", comment: "")
+                         : NSLocalizedString("ha.conn.ai.footerOff", comment: ""))
                 }
 
                 Section {
@@ -696,13 +759,13 @@ private struct ZeroUIConnectionSheet: View {
                             }
                         }
 
-                        TextField("Адрес сервера (http://...)", text: $haServerURL)
+                        TextField(NSLocalizedString("ha.conn.server.urlPlaceholder", comment: ""), text: $haServerURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
 
                         HStack {
-                            SecureField("Токен доступа", text: $haToken)
+                            SecureField(NSLocalizedString("ha.conn.server.tokenPlaceholder", comment: ""), text: $haToken)
                             #if os(iOS)
                             Button {
                                 if let clip = UIPasteboard.general.string {
@@ -716,21 +779,21 @@ private struct ZeroUIConnectionSheet: View {
                         }
                     }
                 } header: {
-                    Text("Домашний сервер")
+                    Text(NSLocalizedString("ha.conn.server.header", comment: ""))
                 }
 
                 Section {
-                    Toggle("Прямой Wi-Fi и Команды", isOn: $wifiDirectEnabled)
-                    Toggle("Apple HomeKit", isOn: $homeKitEnabled)
+                    Toggle(NSLocalizedString("ha.conn.protocols.wifiDirect", comment: ""), isOn: $wifiDirectEnabled)
+                    Toggle(NSLocalizedString("ha.conn.protocols.homeKit", comment: ""), isOn: $homeKitEnabled)
                 } header: {
-                    Text("Локальные протоколы")
+                    Text(NSLocalizedString("ha.conn.protocols.header", comment: ""))
                 }
             }
-            .navigationTitle("Настройки дома")
+            .navigationTitle(NSLocalizedString("ha.conn.title", comment: ""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Готово") {
+                    Button(NSLocalizedString("common.done", comment: "")) {
                         onApply()
                         dismiss()
                     }
@@ -747,7 +810,7 @@ private struct ZeroUIConnectionSheet: View {
     }
 }
 
-// MARK: - Гиковская шторка (иконка terminal: GBNF, JSON-консоль, микро-модель, логи)
+// MARK: - Гиковская шторка (иконка terminal: GBNF, JSON-консоль, шаблоны URL, логи)
 
 private struct GeekSmartHomeSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -789,35 +852,37 @@ private struct GeekSmartHomeSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("AI Микро-движок HA (Изолированный)") {
-                    Toggle("Включить AI для умного дома", isOn: $haAIEnabled)
-                    Picker("GGUF Модель", selection: $haDedicatedModelPath) {
-                        Text("Авто (минимальный размер)").tag("")
+                Section(NSLocalizedString("ha.geek.microEngine.section", comment: "")) {
+                    Toggle(NSLocalizedString("ha.geek.microEngine.toggle", comment: ""), isOn: $haAIEnabled)
+                    Picker(NSLocalizedString("ha.geek.microEngine.model", comment: ""), selection: $haDedicatedModelPath) {
+                        Text(NSLocalizedString("ha.geek.microEngine.modelAuto", comment: "")).tag("")
                         ForEach(compactModels, id: \.fullPath) { item in
                             Text("\(item.fileName) (\(item.sizeMB) MB)").tag(item.fullPath)
                         }
                     }
                     Picker("Idle Unload", selection: $haAutoUnloadSec) {
-                        Text("0 сек (сразу)").tag(0)
-                        Text("30 сек").tag(30)
-                        Text("120 сек").tag(120)
-                        Text("Никогда (-1)").tag(-1)
+                        Text(NSLocalizedString("ha.geek.microEngine.unload8", comment: "")).tag(8)
+                        Text(NSLocalizedString("ha.geek.microEngine.unload30", comment: "")).tag(30)
+                        Text(NSLocalizedString("ha.geek.microEngine.unload120", comment: "")).tag(120)
+                        Text(NSLocalizedString("ha.geek.microEngine.unloadNever", comment: "")).tag(-1)
                     }
                     HStack {
-                        Text("Статус RAM/Metal:")
+                        Text(NSLocalizedString("ha.geek.microEngine.ramStatus", comment: ""))
                         Spacer()
-                        Text(microEngine.isModelLoaded ? "Загружена (\(microEngine.activeModelFileName))" : "Выгружена (0 MB)")
+                        Text(microEngine.isModelLoaded
+                             ? String(format: NSLocalizedString("ha.geek.microEngine.loaded", comment: ""), microEngine.activeModelFileName)
+                             : NSLocalizedString("ha.geek.microEngine.unloaded", comment: ""))
                             .font(.caption.monospaced())
                             .foregroundStyle(microEngine.isModelLoaded ? .green : .secondary)
                     }
                     if microEngine.isModelLoaded {
-                        Button("Принудительно выгрузить из памяти", role: .destructive) {
+                        Button(NSLocalizedString("ha.geek.microEngine.forceUnload", comment: ""), role: .destructive) {
                             microEngine.unloadDedicatedModel()
                         }
                     }
                 }
 
-                Section("Сеть и API Endpoint") {
+                Section(NSLocalizedString("ha.geek.network.section", comment: "")) {
                     TextField("Base URL (LAN / Tailscale)", text: $haServerURL)
                         .font(.system(.footnote, design: .monospaced))
                         .textInputAutocapitalization(.never)
@@ -826,12 +891,12 @@ private struct GeekSmartHomeSettingsSheet: View {
                         .font(.system(.footnote, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Stepper("HTTP Timeout: \(Int(httpTimeout)) сек.", value: $httpTimeout, in: 1...30)
+                    Stepper(String(format: NSLocalizedString("ha.geek.network.timeout", comment: ""), Int(httpTimeout)), value: $httpTimeout, in: 1...30)
                 }
 
-                Section("LLM Tool Calling & GBNF Grammar") {
-                    Toggle("Строгая GBNF-грамматика сэмплера", isOn: $strictGBNFMode)
-                    DisclosureGroup("Предпросмотр активной GBNF-схемы", isExpanded: $showGBNFPreview) {
+                Section(NSLocalizedString("ha.geek.gbnf.section", comment: "")) {
+                    Toggle(NSLocalizedString("ha.geek.gbnf.strict", comment: ""), isOn: $strictGBNFMode)
+                    DisclosureGroup(NSLocalizedString("ha.geek.gbnf.preview", comment: ""), isExpanded: $showGBNFPreview) {
                         Text(generatedGBNFPreview)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -839,9 +904,9 @@ private struct GeekSmartHomeSettingsSheet: View {
                     }
                 }
 
-                Section("Ручной вызов JSON-команды (Debug)") {
+                Section(NSLocalizedString("ha.geek.debug.section", comment: "")) {
                     Picker("Entity ID", selection: $testEntityId) {
-                        Text("Выберите entity_id").tag("")
+                        Text(NSLocalizedString("ha.geek.debug.selectEntity", comment: "")).tag("")
                         ForEach(devices) { dev in
                             Text("\(dev.id) (\(dev.name))").tag(dev.id)
                         }
@@ -853,7 +918,7 @@ private struct GeekSmartHomeSettingsSheet: View {
                         Text("set_brightness").tag("set_brightness")
                         Text("set_temperature").tag("set_temperature")
                     }
-                    TextField("Value (напр. 50 или 22.5)", text: $testValue)
+                    TextField(NSLocalizedString("ha.geek.debug.valuePlaceholder", comment: ""), text: $testValue)
                         .font(.system(.footnote, design: .monospaced))
 
                     Button {
@@ -865,14 +930,14 @@ private struct GeekSmartHomeSettingsSheet: View {
                         )
                         Task { await onExecuteRawCommand(cmd) }
                     } label: {
-                        Label("Выполнить POST / HTTP запрос", systemImage: "play.fill")
+                        Label(NSLocalizedString("ha.geek.debug.run", comment: ""), systemImage: "play.fill")
                     }
                     .disabled(testEntityId.isEmpty)
                 }
 
-                Section("Реестр кастомных Wi-Fi / URL шаблонов (\(wifiDevices.count))") {
+                Section(String(format: NSLocalizedString("ha.geek.registry.section", comment: ""), wifiDevices.count)) {
                     if wifiDevices.isEmpty {
-                        Text("Нет кастомных устройств")
+                        Text(NSLocalizedString("ha.geek.registry.empty", comment: ""))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -914,7 +979,7 @@ private struct GeekSmartHomeSettingsSheet: View {
 
                 Section {
                     if debugLogs.isEmpty {
-                        Text("Лог пуст. Отправьте любую команду устройству.")
+                        Text(NSLocalizedString("ha.geek.logs.empty", comment: ""))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -926,10 +991,10 @@ private struct GeekSmartHomeSettingsSheet: View {
                     }
                 } header: {
                     HStack {
-                        Text("Лог запросов API")
+                        Text(NSLocalizedString("ha.geek.logs.header", comment: ""))
                         Spacer()
                         if !debugLogs.isEmpty {
-                            Button("Очистить") {
+                            Button(NSLocalizedString("ha.geek.logs.clear", comment: "")) {
                                 debugLogs.removeAll()
                             }
                             .font(.caption)
@@ -937,11 +1002,11 @@ private struct GeekSmartHomeSettingsSheet: View {
                     }
                 }
             }
-            .navigationTitle("Инженерный режим")
+            .navigationTitle(NSLocalizedString("ha.geek.title", comment: ""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Применить") {
+                    Button(NSLocalizedString("ha.geek.apply", comment: "")) {
                         onReload()
                         dismiss()
                     }
@@ -963,16 +1028,25 @@ private struct ZeroUIAddDeviceSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     enum PresetType: String, CaseIterable, Identifiable {
-        case shelly = "Shelly (Wi-Fi)"
-        case tasmota = "Tasmota (Wi-Fi)"
-        case wled = "WLED Лента"
-        case shortcut = "Быстрая команда"
+        case shelly = "shelly"
+        case tasmota = "tasmota"
+        case wled = "wled"
+        case shortcut = "shortcut"
         var id: String { rawValue }
+
+        var localizedTitle: String {
+            switch self {
+            case .shelly: return "Shelly (Wi-Fi)"
+            case .tasmota: return "Tasmota (Wi-Fi)"
+            case .wled: return "WLED"
+            case .shortcut: return NSLocalizedString("ha.add.preset.shortcut", comment: "")
+            }
+        }
     }
 
     @State private var preset: PresetType = .shelly
     @State private var name: String = ""
-    @State private var room: String = "Зал"
+    @State private var room: String = NSLocalizedString("ha.room.livingRoom", comment: "")
     @State private var ipAddress: String = "192.168.1."
     @State private var shortcutOnName: String = ""
     @State private var shortcutOffName: String = ""
@@ -983,34 +1057,34 @@ private struct ZeroUIAddDeviceSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Название (например, Торшер)", text: $name)
-                    TextField("Комната (например, Спальня)", text: $room)
+                    TextField(NSLocalizedString("ha.add.namePlaceholder", comment: ""), text: $name)
+                    TextField(NSLocalizedString("ha.add.roomPlaceholder", comment: ""), text: $room)
                 }
 
-                Section("Тип устройства") {
-                    Picker("Тип", selection: $preset) {
+                Section(NSLocalizedString("ha.add.typeSection", comment: "")) {
+                    Picker(NSLocalizedString("ha.add.typePicker", comment: ""), selection: $preset) {
                         ForEach(PresetType.allCases) { item in
-                            Text(item.rawValue).tag(item)
+                            Text(item.localizedTitle).tag(item)
                         }
                     }
 
                     if preset == .shortcut {
-                        TextField("Команда «Включить» из приложения Команды", text: $shortcutOnName)
-                        TextField("Команда «Выключить» (необязательно)", text: $shortcutOffName)
+                        TextField(NSLocalizedString("ha.add.shortcutOnPlaceholder", comment: ""), text: $shortcutOnName)
+                        TextField(NSLocalizedString("ha.add.shortcutOffPlaceholder", comment: ""), text: $shortcutOffName)
                     } else {
-                        TextField("IP-адрес устройства (192.168.1.45)", text: $ipAddress)
+                        TextField(NSLocalizedString("ha.add.ipPlaceholder", comment: ""), text: $ipAddress)
                             .keyboardType(.decimalPad)
                     }
                 }
             }
-            .navigationTitle("Новый прибор")
+            .navigationTitle(NSLocalizedString("ha.add.title", comment: ""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") { dismiss() }
+                    Button(NSLocalizedString("ha.add.cancel", comment: "")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Добавить") {
+                    Button(NSLocalizedString("ha.add.confirm", comment: "")) {
                         onSave(buildDeviceConfig())
                         dismiss()
                     }
