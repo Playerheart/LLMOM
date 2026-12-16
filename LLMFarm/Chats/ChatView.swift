@@ -399,7 +399,7 @@ struct ChatView: View {
 
             LLMTextInput(
                 messagePlaceholder: placeholderString,
-                show_attachment_btn: self.aiChatModel.is_mmodal,
+                show_attachment_btn: true,
                 focusedField: $focusedField,
                 auto_scroll: $autoScroll,
                 enableRAG: $enableRAG,
