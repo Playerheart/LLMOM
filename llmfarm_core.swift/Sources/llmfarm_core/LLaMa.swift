@@ -321,6 +321,16 @@ public final class LLaMa {
             return
         }
 
+        let loadedDraftVocab = llama_model_get_vocab(loadedDraft)
+        if let mainVocab = self.vocab, let dVocab = loadedDraftVocab {
+            let mainVocabSize = llama_vocab_n_tokens(mainVocab)
+            let draftVocabSize = llama_vocab_n_tokens(dVocab)
+            if mainVocabSize != draftVocabSize {
+                llama_model_free(loadedDraft)
+                return
+            }
+        }
+
         var dcparams = llama_context_default_params()
         let decodeThreads = optimalDecodeThreadCount()
         let batchThreads = optimalBatchThreadCount()
@@ -340,7 +350,7 @@ public final class LLaMa {
 
         self.draftModel = loadedDraft
         self.draftContext = loadedDraftCtx
-        self.draftVocab = llama_model_get_vocab(loadedDraft)
+        self.draftVocab = loadedDraftVocab
         self.nPastDraft = 0
     }
 
@@ -867,7 +877,7 @@ public final class LLaMa {
     }
 
     /// Сдвигает KV-кэш строго по зафиксированным границам ходов (`turnStartPositions`),
-    /// чтобы не разрезать реплики пополам и гарантировать повторную инъекцию актуального `systemPrompt`.
+    /// синхронно поддерживая основной и черновой (`draftContext`) кэши без разрезания сообщений пополам.
     private func shiftContextIfNeeded(incomingTokensCount: Int32, reservedOutputTokens: Int32) {
         contextLock.lock()
         defer { contextLock.unlock() }
@@ -875,6 +885,7 @@ public final class LLaMa {
         guard let ctx = context else { return }
         let nCtx = Int32(llama_n_ctx(ctx))
         let desiredReserve = max(384, min(reservedOutputTokens, nCtx / 2))
+        let previousNPast = nPast
 
         if nPast + incomingTokensCount + desiredReserve >= nCtx {
             let mem = llama_get_memory(ctx)
@@ -899,18 +910,33 @@ public final class LLaMa {
                     if pos >= snappedCutEnd { return pos - actualDiscard }
                     return nil
                 }
-                // Сбрасываем кэш применённой роли, чтобы после вытеснения середины
-                // активная системная инструкция гарантированно подставилась перед следующим ходом.
                 lastAppliedSystemPrompt = ""
+
+                if let dCtx = draftContext {
+                    let dMem = llama_get_memory(dCtx)
+                    let dCtxLen = Int32(llama_n_ctx(dCtx))
+                    if nPastDraft == previousNPast && nPastDraft - actualDiscard + incomingTokensCount + desiredReserve < dCtxLen {
+                        _ = llama_memory_seq_rm(dMem, 0, anchorEnd, snappedCutEnd)
+                        llama_memory_seq_add(dMem, 0, snappedCutEnd, nPastDraft, -actualDiscard)
+                        nPastDraft -= actualDiscard
+                    } else {
+                        llama_memory_clear(dMem, true)
+                        nPastDraft = 0
+                    }
+                }
             } else {
                 llama_memory_clear(mem, true)
                 nPast = 0
                 turnStartPositions.removeAll()
                 lastAppliedSystemPrompt = ""
-            }
-        }
 
-        if let dCtx = draftContext {
+                if let dCtx = draftContext {
+                    let dMem = llama_get_memory(dCtx)
+                    llama_memory_clear(dMem, true)
+                    nPastDraft = 0
+                }
+            }
+        } else if let dCtx = draftContext {
             let dCtxLen = Int32(llama_n_ctx(dCtx))
             if nPastDraft + incomingTokensCount + desiredReserve >= dCtxLen {
                 let dMem = llama_get_memory(dCtx)
@@ -924,7 +950,7 @@ public final class LLaMa {
         contextLock.lock()
         defer { contextLock.unlock() }
 
-        guard self.context != nil else { return }
+        guard self.context != nil || self.draftContext != nil else { return }
         let nCtx = Int32(llama_n_ctx(ctx))
         guard pos < nCtx - 2 else { return }
         batch.n_tokens = 1
@@ -948,6 +974,7 @@ public final class LLaMa {
         defer { contextLock.unlock() }
 
         guard self.context != nil, nPast > 0 else { return }
+        let wasDraftSynced = (draftContext != nil && nPastDraft == nPast)
         if hasUnclosedThink {
             let closeThinkTokens = tokenize(
                 text: "\n</think>\n",
@@ -956,11 +983,17 @@ public final class LLaMa {
             )
             for tok in closeThinkTokens {
                 decodeSingleTokenIntoCache(ctx: ctx, token: tok, pos: &nPast, batch: &batch)
+                if wasDraftSynced, let dCtx = draftContext {
+                    decodeSingleTokenIntoCache(ctx: dCtx, token: tok, pos: &nPastDraft, batch: &batch)
+                }
             }
         }
         let eos = llama_vocab_eos(vocab)
         if eos != LLAMA_TOKEN_NULL {
             decodeSingleTokenIntoCache(ctx: ctx, token: eos, pos: &nPast, batch: &batch)
+            if wasDraftSynced, let dCtx = draftContext {
+                decodeSingleTokenIntoCache(ctx: dCtx, token: eos, pos: &nPastDraft, batch: &batch)
+            }
         }
     }
 
@@ -1243,7 +1276,11 @@ public final class LLaMa {
             }
 
             if llama_vocab_is_eog(vocab, curToken) {
+                let wasSynced = (nPastDraft == nPast)
                 decodeSingleTokenIntoCache(ctx: ctx, token: curToken, pos: &nPast, batch: &batch)
+                if wasSynced {
+                    decodeSingleTokenIntoCache(ctx: dCtx, token: curToken, pos: &nPastDraft, batch: &batch)
+                }
                 break
             }
 
@@ -1266,6 +1303,7 @@ public final class LLaMa {
             }
 
             contextLock.lock()
+            let baseDraftPos = nPastDraft
             var draftTokens: [llama_token] = []
             var dLastToken = curToken
 
@@ -1350,7 +1388,8 @@ public final class LLaMa {
                 }
             }
 
-            let validTargetPast = baseTargetPos + Int32(nAccepted + 1)
+            let committedCount = Int32(nAccepted + 1)
+            let validTargetPast = baseTargetPos + committedCount
             let totalDecodedTargetPast = baseTargetPos + Int32(verifyTokens.count)
             if validTargetPast < totalDecodedTargetPast {
                 let mem = llama_get_memory(ctx)
@@ -1358,12 +1397,11 @@ public final class LLaMa {
             }
             nPast = validTargetPast
 
-            let unacceptedDrafts = draftTokens.count - nAccepted
-            if unacceptedDrafts > 0 {
+            let validDraftPast = baseDraftPos + committedCount
+            if validDraftPast < nPastDraft {
                 let dMem = llama_get_memory(dCtx)
-                let newDraftPast = max(0, nPastDraft - Int32(unacceptedDrafts))
-                _ = llama_memory_seq_rm(dMem, 0, newDraftPast, nPastDraft)
-                nPastDraft = newDraftPast
+                _ = llama_memory_seq_rm(dMem, 0, validDraftPast, nPastDraft)
+                nPastDraft = validDraftPast
             }
             contextLock.unlock()
 
@@ -1469,8 +1507,9 @@ public final class LLaMa {
         }
 
         contextLock.lock()
-        if turnStartPositions.last != nPast {
-            turnStartPositions.append(nPast)
+        let nPastBeforeTurn = nPast
+        if turnStartPositions.last != nPastBeforeTurn {
+            turnStartPositions.append(nPastBeforeTurn)
         }
         contextLock.unlock()
 
@@ -1498,12 +1537,14 @@ public final class LLaMa {
         }
         defer { llama_sampler_free(sampler) }
 
-        // 1. Speculative Decoding (External Draft model path)
+        // 1. Speculative Decoding (External Draft model path с сохранением истории KV-кэша между ходами)
         if let dCtx = draftContext, let dVocab = draftVocab, contextParams.draft_n_max > 0 {
             contextLock.lock()
-            let dMem = llama_get_memory(dCtx)
-            llama_memory_clear(dMem, true)
-            nPastDraft = 0
+            if nPastDraft != nPastBeforeTurn {
+                let dMem = llama_get_memory(dCtx)
+                llama_memory_clear(dMem, true)
+                nPastDraft = 0
+            }
             contextLock.unlock()
 
             if decodeTokensChunked(
