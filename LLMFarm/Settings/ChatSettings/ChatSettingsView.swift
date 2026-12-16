@@ -61,8 +61,10 @@ struct ChatSettingsView: View {
 
     @State private var enable_thinking: Bool = false
     @State private var supports_thinking: Bool = false
+    @State private var supports_draft_mtp: Bool = false
     @State private var is_draft_mtp_active: Bool = false
     @State private var use_mtp: Bool = false
+    @State private var draft_model_path: String = ""
     @State private var draft_n_max: Int32 = 0
     @State private var draft_p_min: Float = 0.75
 
@@ -114,6 +116,12 @@ struct ChatSettingsView: View {
     @State private var comparisonAlgorithm: SimilarityMetricType = .dotproduct
     @State private var chunkMethod: TextSplitterType = .recursive
 
+    private var initialChunkSize: Int = 850
+    private var initialChunkOverlap: Int = 160
+    private var initialEmbeddingModel: EmbeddingModelType = .minilmMultiQA
+    private var initialComparisonAlgorithm: SimilarityMetricType = .dotproduct
+    private var initialChunkMethod: TextSplitterType = .recursive
+
     @State private var tabIndex = 0
     @State private var showAdvancedSettings: Bool = false
 
@@ -155,9 +163,14 @@ struct ChatSettingsView: View {
             self._enable_thinking = State(initialValue: savedThinking)
             let detected = ModelPresetDetector.detect(from: model, filePath: fullModelPath, enableThinking: savedThinking)
             self._supports_thinking = State(initialValue: detected.supportsThinking)
-            let savedUseMtp = (chat_config["use_mtp"] as? Bool) ?? detected.supportsDraftMTP
-            let hasExternalDraft = ((chat_config["draft_model"] as? String) ?? "").isEmpty == false
-            let activeMTP = detected.supportsDraftMTP || hasExternalDraft || savedUseMtp
+
+            let savedDraftModel = (chat_config["draft_model"] as? String) ?? ""
+            self._draft_model_path = State(initialValue: savedDraftModel)
+            let hasExternalDraft = !savedDraftModel.isEmpty && savedDraftModel != "Select model"
+            let canUseMTP = detected.supportsDraftMTP || hasExternalDraft
+            self._supports_draft_mtp = State(initialValue: canUseMTP)
+
+            let activeMTP = (chat_config["use_mtp"] as? Bool) ?? canUseMTP
             self._is_draft_mtp_active = State(initialValue: activeMTP)
             self._use_mtp = State(initialValue: activeMTP)
             self._draft_n_max = State(initialValue: (chat_config["draft_n_max"] as? Int32) ?? detected.draftNMax)
@@ -240,18 +253,29 @@ struct ChatSettingsView: View {
         if let val = chat_config["save_load_state"] as? Bool { self._save_load_state = State(initialValue: val) }
         if let val = chat_config["chat_style"] as? String { self._chat_style = State(initialValue: val) }
 
-        self._chunkSize = State(initialValue: chat_config["chunk_size"] as? Int ?? self.chunkSize)
-        self._chunkOverlap = State(initialValue: chat_config["chunk_overlap"] as? Int ?? self.chunkOverlap)
-        self._ragTop = State(initialValue: chat_config["rag_top"] as? Int ?? self.ragTop)
+        let loadedChunkSize = chat_config["chunk_size"] as? Int ?? self.chunkSize
+        let loadedChunkOverlap = chat_config["chunk_overlap"] as? Int ?? self.chunkOverlap
+        let loadedRagTop = chat_config["rag_top"] as? Int ?? self.ragTop
+        self._chunkSize = State(initialValue: loadedChunkSize)
+        self._chunkOverlap = State(initialValue: loadedChunkOverlap)
+        self._ragTop = State(initialValue: loadedRagTop)
+        self.initialChunkSize = loadedChunkSize
+        self.initialChunkOverlap = loadedChunkOverlap
 
         if let curMdl = chat_config["current_model"] as? String {
-            self._currentModel = State(initialValue: getCurrentModelFromStr(curMdl))
+            let parsed = getCurrentModelFromStr(curMdl)
+            self._currentModel = State(initialValue: parsed)
+            self.initialEmbeddingModel = parsed
         }
         if let compAlg = chat_config["comparison_algorithm"] as? String {
-            self._comparisonAlgorithm = State(initialValue: getComparisonAlgorithmFromStr(compAlg))
+            let parsed = getComparisonAlgorithmFromStr(compAlg)
+            self._comparisonAlgorithm = State(initialValue: parsed)
+            self.initialComparisonAlgorithm = parsed
         }
         if let chunkMtd = chat_config["chunk_method"] as? String {
-            self._chunkMethod = State(initialValue: getChunkMethodFromStr(chunkMtd))
+            let parsed = getChunkMethodFromStr(chunkMtd)
+            self._chunkMethod = State(initialValue: parsed)
+            self.initialChunkMethod = parsed
         }
     }
 
@@ -259,6 +283,10 @@ struct ChatSettingsView: View {
         #if os(iOS)
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         #endif
+    }
+
+    private var availableDraftModels: [String] {
+        models_previews.filter { $0 != model_file_path && !$0.isEmpty }
     }
 
     private func applyDetectedPreset(for fileName: String, preserveManualThinking: Bool = false) {
@@ -276,16 +304,7 @@ struct ChatSettingsView: View {
             enableThinking: enable_thinking
         )
 
-        chat_settings_template.template_name = preset.familyName
         supports_thinking = preset.supportsThinking
-        is_draft_mtp_active = preset.supportsDraftMTP
-        use_mtp = preset.supportsDraftMTP
-        draft_n_max = preset.draftNMax
-        draft_p_min = preset.draftPMin
-
-        if preset.isVisionModel {
-            has_clip = true
-        }
         prompt_format = preset.promptFormat
         reverse_prompt = preset.reversePrompt
         skip_tokens = preset.skipTokens
@@ -301,8 +320,28 @@ struct ChatSettingsView: View {
         model_repeat_last_n = preset.repeatLastN
         mirostat = preset.mirostat
         model_sampling = "temperature"
+
+        // При переключении тумблера enable_thinking сохраняем пользовательские настройки контекста, KV-кэша и MTP
+        if preserveManualThinking {
+            return
+        }
+
+        chat_settings_template.template_name = preset.familyName
+        if draft_model_path == fileName {
+            draft_model_path = ""
+        }
+        let hasExternalDraft = !draft_model_path.isEmpty
+        supports_draft_mtp = preset.supportsDraftMTP || hasExternalDraft
+        is_draft_mtp_active = supports_draft_mtp
+        use_mtp = supports_draft_mtp
+        draft_n_max = preset.draftNMax
+        draft_p_min = preset.draftPMin
+
+        if preset.isVisionModel {
+            has_clip = true
+        }
         model_context = preset.recommendedContext
-        model_n_batch = 1024
+        model_n_batch = min(1024, preset.recommendedContext)
         kv_cache_type = preset.kvCacheType
         use_metal = hardware_arch == "x86_64" ? false : true
         flash_attn = true
@@ -318,7 +357,7 @@ struct ChatSettingsView: View {
         model_inference_inner = template.inference
         prompt_format = template.prompt_format
         model_context = ModelPresetDetector.deviceContextLength()
-        model_n_batch = template.n_batch
+        model_n_batch = min(template.n_batch, model_context)
         model_temp = template.temp
         model_top_k = template.top_k
         model_top_p = template.top_p
@@ -349,6 +388,80 @@ struct ChatSettingsView: View {
         run_after_delay(delay: 1200) { applying_template = false }
     }
 
+    private func validateAndNormalizeSettings() {
+        let deviceRecommended = ModelPresetDetector.deviceContextLength()
+        let maxSafeContext = max(deviceRecommended * 2, 32768)
+        model_context = min(max(model_context, 512), maxSafeContext)
+        model_n_batch = min(max(model_n_batch, 32), model_context)
+
+        let allowedKVCache = ["F16", "Q8_0", "Q4_0"]
+        if !allowedKVCache.contains(kv_cache_type) {
+            kv_cache_type = "Q8_0"
+        }
+        // llama.cpp требует Flash Attention для квантованного V-кэша
+        if kv_cache_type != "F16" && !flash_attn {
+            flash_attn = true
+        }
+
+        if !supports_thinking {
+            enable_thinking = false
+        }
+
+        if draft_model_path == model_file_path {
+            draft_model_path = ""
+        }
+        if !use_mtp {
+            is_draft_mtp_active = false
+        } else {
+            is_draft_mtp_active = true
+        }
+
+        if clip_model_file_path.isEmpty || clip_model_file_path == "Select Clip model" {
+            has_clip = false
+        }
+        if lora_file_path.isEmpty || lora_file_path == "Add LoRA adapter" {
+            has_lora = false
+        }
+
+        model_temp = max(0.0, model_temp)
+        model_top_p = min(max(0.0, model_top_p), 1.0)
+        model_min_p = min(max(0.0, model_min_p), 1.0)
+
+        chunkSize = max(128, chunkSize)
+        chunkOverlap = min(max(0, chunkOverlap), max(0, chunkSize - 32))
+        ragTop = min(max(1, ragTop), 20)
+    }
+
+    private func invalidateStaleRAGIndexIfNeeded() {
+        guard edit_chat_dialog, !chat_name.isEmpty else { return }
+        let ragConfigChanged =
+            chunkSize != initialChunkSize ||
+            chunkOverlap != initialChunkOverlap ||
+            currentModel != initialEmbeddingModel ||
+            comparisonAlgorithm != initialComparisonAlgorithm ||
+            chunkMethod != initialChunkMethod
+
+        guard ragConfigChanged else { return }
+
+        guard let docsRoot = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let chatRagDir = docsRoot
+            .appendingPathComponent("documents")
+            .appendingPathComponent(chat_name)
+
+        if let items = try? FileManager.default.contentsOfDirectory(
+            at: chatRagDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for item in items where item.lastPathComponent != "docs" {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+        aiChatModel.refreshRAGDocumentsState()
+    }
+
     func get_chat_options_dict(is_template: Bool = false) -> Dictionary<String, Any> {
         let trimmedFmt = prompt_format.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedAutoTemplate = (trimmedFmt.isEmpty || trimmedFmt == "{{prompt}}") ? auto_chat_template : false
@@ -357,6 +470,7 @@ struct ChatSettingsView: View {
             "model_settings_template": chat_settings_template.template_name,
             "enable_thinking": enable_thinking,
             "use_mtp": use_mtp,
+            "draft_model": draft_model_path,
             "draft_n_max": draft_n_max,
             "draft_p_min": draft_p_min,
             "clip_model": has_clip ? clip_model_file_path : "Select Clip model",
@@ -425,6 +539,8 @@ struct ChatSettingsView: View {
             clip_model_file_path = sandbox_path
         }
 
+        validateAndNormalizeSettings()
+
         lora_adapters.removeAll()
         if has_lora && !lora_file_path.isEmpty && lora_file_path != "Add LoRA adapter" {
             lora_adapters.append(["adapter": lora_file_path, "scale": lora_file_scale])
@@ -432,6 +548,7 @@ struct ChatSettingsView: View {
 
         let options = get_chat_options_dict()
         _ = CreateChat(options, edit_chat_dialog: self.edit_chat_dialog, chat_name: self.chat_name)
+        invalidateStaleRAGIndexIfNeeded()
         add_chat_dialog = false
         edit_chat_dialog = false
         after_chat_edit()
@@ -543,9 +660,7 @@ struct ChatSettingsView: View {
 
                         GroupBox(label: Text("chatSettings.autoSummary.title")) {
                             VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text("chatSettings.autoSummary.draftMode")
-                                    Spacer()
+                                Toggle(isOn: $use_mtp) {
                                     HStack(spacing: 6) {
                                         Circle()
                                             .fill(is_draft_mtp_active ? Color.green : Color.secondary.opacity(0.45))
@@ -554,15 +669,52 @@ struct ChatSettingsView: View {
                                                 color: is_draft_mtp_active ? Color.green.opacity(0.55) : Color.clear,
                                                 radius: 4
                                             )
-                                        Text(
-                                            is_draft_mtp_active
-                                                ? "chatSettings.autoSummary.draftActive"
-                                                : "chatSettings.autoSummary.draftInactive"
-                                        )
-                                        .foregroundColor(is_draft_mtp_active ? .primary : .secondary)
-                                        .fontWeight(is_draft_mtp_active ? .medium : .regular)
+                                        Text("chatSettings.autoSummary.draftMode")
                                     }
                                 }
+                                .onChange(of: use_mtp) { newValue in
+                                    is_draft_mtp_active = newValue
+                                }
+
+                                if use_mtp && !availableDraftModels.isEmpty {
+                                    HStack {
+                                        Text("Draft GGUF")
+                                            .foregroundColor(.secondary)
+                                        Spacer()
+                                        Menu {
+                                            Button {
+                                                draft_model_path = ""
+                                            } label: {
+                                                if draft_model_path.isEmpty {
+                                                    Label("Auto / Built-in MTP", systemImage: "checkmark")
+                                                } else {
+                                                    Text("Auto / Built-in MTP")
+                                                }
+                                            }
+                                            ForEach(availableDraftModels, id: \.self) { candidate in
+                                                Button {
+                                                    draft_model_path = candidate
+                                                } label: {
+                                                    if draft_model_path == candidate {
+                                                        Label(candidate, systemImage: "checkmark")
+                                                    } else {
+                                                        Text(candidate)
+                                                    }
+                                                }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text(draft_model_path.isEmpty ? "Auto / MTP" : draft_model_path)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Image(systemName: "chevron.up.chevron.down")
+                                                    .font(.caption2)
+                                            }
+                                            .foregroundColor(.accentColor)
+                                        }
+                                    }
+                                }
+
                                 Divider()
                                 HStack {
                                     Text("prediction.context")
