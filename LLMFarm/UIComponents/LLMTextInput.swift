@@ -160,12 +160,11 @@ public struct LLMTextInput: View {
     }
 
     private func refreshRagFilesList() {
-        Task {
-            await aiChatModel.refreshRAGDocumentsState()
-            if aiChatModel.ragDocuments.isEmpty {
-                isRagPanelExpanded = false
-                confirmingDeleteFileName = nil
-            }
+        // ИСПРАВЛЕНО: refreshRAGDocumentsState() синхронный
+        aiChatModel.refreshRAGDocumentsState()
+        if aiChatModel.ragDocuments.isEmpty {
+            isRagPanelExpanded = false
+            confirmingDeleteFileName = nil
         }
     }
 
@@ -173,7 +172,6 @@ public struct LLMTextInput: View {
         guard !isCreatingRagChat else { return }
         aiChatModel.useRag = true
 
-        // Если текущий чат уже является RAG-чатом (новым или с историей), не создаём дубликат
         if isCurrentChatAlreadyRAG {
             refreshRagFilesList()
             return
@@ -200,7 +198,8 @@ public struct LLMTextInput: View {
             aiChatModel.ResetRAGUrl()
             _ = await removeFileFromIndex(fileName: fileName, ragURL: aiChatModel.ragUrl)
             aiChatModel.ragIndexLoaded = false
-            await aiChatModel.refreshRAGDocumentsState()
+            // ИСПРАВЛЕНО: refreshRAGDocumentsState() синхронный
+            aiChatModel.refreshRAGDocumentsState()
             if aiChatModel.ragDocuments.isEmpty {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     isRagPanelExpanded = false
@@ -251,12 +250,11 @@ public struct LLMTextInput: View {
                 aiChatModel.ragIndexLoaded = true
                 aiChatModel.useRag = true
             }
-            await aiChatModel.refreshRAGDocumentsState()
+            // ИСПРАВЛЕНО: refreshRAGDocumentsState() синхронный
+            aiChatModel.refreshRAGDocumentsState()
             isIndexingRagDoc = false
         }
     }
-
-    // MARK: - Справка «ⓘ» по возможностям RAG с учётом размера документов и ОЗУ устройства
 
     private var ragCapabilitiesInfoPopover: some View {
         let totalBytes = ragDocs.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
@@ -325,8 +323,6 @@ public struct LLMTextInput: View {
         .presentationCompactAdaptation(.popover)
     }
 
-    // MARK: - Кнопка «+ Добавить файл»
-
     private var addRagFileCapsuleButton: some View {
         Button {
             focusedField.wrappedValue = nil
@@ -350,8 +346,6 @@ public struct LLMTextInput: View {
         .buttonStyle(.plain)
         .disabled(isIndexingRagDoc || !canAddMoreRagFiles)
     }
-
-    // MARK: - Строка управления конкретным RAG-файлом
 
     @ViewBuilder
     private func ragExpandedFileRow(for doc: RAGDocumentRecord) -> some View {
@@ -432,8 +426,6 @@ public struct LLMTextInput: View {
         }
         .frame(height: 26)
     }
-
-    // MARK: - Верхняя выноска RAG и Web Search
 
     @ViewBuilder
     private var activeToolsBanner: some View {
