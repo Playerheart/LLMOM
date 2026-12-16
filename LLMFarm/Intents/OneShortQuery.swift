@@ -38,7 +38,6 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int? = nil,
         } else {
             aiChatModel.messages = load_chat_history(chat + ".json") ?? []
             
-            // Извлекаем последние реплики из истории для контекстной маршрутизации и расчёта лимита
             if let lastUserMsg = aiChatModel.messages.last(where: { $0.sender == .user }) {
                 previousUserQuery = lastUserMsg.text
                 router.seedTopicFromHistory(userQuery: previousUserQuery)
@@ -59,7 +58,6 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int? = nil,
             aiChatModel.chat?.model?.contextParams.state_dump_path = get_state_path_by_chat_name(chat) ?? ""
         }
 
-        // Определяем категорию запроса и динамические параметры генерации (включая maxTokens) через PromptRouter
         let customSysPrompt = aiChatModel.chat?.model?.contextParams.system_prompt
         let routeResult = router.route(
             query: query,
@@ -70,13 +68,11 @@ func OneShortQuery(_ queryIn: String, _ chat: String, _ token_limit: Int? = nil,
             useRag: useRag
         )
 
-        // Применяем принудительную категорию (если передана из специализированного интента) или результат роутера
         let activeCategory = forceCategory ?? routeResult.category
         let activeOverrides = forceCategory != nil
             ? PromptRouter.generationOverrides(for: activeCategory, query: query)
             : routeResult.generationOverrides
 
-        // Если лимит токенов не задан вручную (или равен 0), берём расчётный maxTokens
         let effectiveTokenLimit: Int
         if let explicitLimit = token_limit, explicitLimit > 0 {
             effectiveTokenLimit = explicitLimit
