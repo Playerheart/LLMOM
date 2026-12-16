@@ -287,7 +287,7 @@
 "message.copied.all" = "Copied";
 "message.copy.code" = "Copy code";
 "message.copied.code" = "Code copied";
-/ Smart Home / Home Assistant */
+/ Smart Home */
 "ha.title" = "My Home";
 "ha.toolbar.smartHome" = "Smart Home";
 "ha.toolbar.addDevice" = "Add Device";
@@ -296,7 +296,7 @@
 "ha.room.all" = "All";
 "ha.room.default" = "Home";
 "ha.room.livingRoom" = "Living Room";
-"ha.quickCommand.placeholder" = "Home command (e.g. "turn on lights")";
+"ha.quickCommand.placeholder" = "Home command (e.g. turn on lights)";
 "ha.quickCommand.executing" = "Executing...";
 "ha.quickCommand.noModel" = "Select a lightweight model in Home settings or load a model in chat.";
 "ha.onboarding.title" = "Smart Home is Ready";
@@ -366,6 +366,6 @@
 "ha.add.typeSection" = "Device Type";
 "ha.add.typePicker" = "Type";
 "ha.add.preset.shortcut" = "Apple Shortcut";
-"ha.add.shortcutOnPlaceholder" = ""Turn On" Shortcut Name";
-"ha.add.shortcutOffPlaceholder" = ""Turn Off" Shortcut Name (optional)";
+"ha.add.shortcutOnPlaceholder" = "Turn On Shortcut Name";
+"ha.add.shortcutOffPlaceholder" = "Turn Off Shortcut Name (optional)";
 "ha.add.ipPlaceholder" = "Device IP Address (192.168.1.45)";
