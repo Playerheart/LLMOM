@@ -38,20 +38,19 @@ public final class LLaMa {
     public var nPastDraft: Int32 = 0
     public private(set) var hasNativeMTPLayers: Bool = false
     public private(set) var nativeMTPHeadCount: Int32 = 0
-    private let isNativeMTPEnabled: Bool = false
 
     public var isDraftMTPActive: Bool {
         if draftContext != nil && contextParams.draft_n_max > 0 {
             return true
         }
-        return isNativeMTPEnabled && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0
+        return contextParams.enable_native_mtp && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0
     }
 
     public var speculativeModeDescription: String {
         if draftContext != nil && contextParams.draft_n_max > 0 {
             return "draft-model"
         }
-        if isNativeMTPEnabled && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
+        if contextParams.enable_native_mtp && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
             return "native-mtp"
         }
         return "off"
@@ -197,7 +196,6 @@ public final class LLaMa {
         }
     }
 
-    /// Определяет количество физических производительных P-ядер Apple Silicon через sysctl
     private func physicalPerformanceCoreCount() -> Int {
         var perfCores: Int32 = 0
         var size = MemoryLayout<Int32>.size
@@ -208,8 +206,6 @@ public final class LLaMa {
         return max(2, min(total / 2, 4))
     }
 
-    /// Потоки для фазы пошаговой генерации (Decode): упирается в шину памяти, поэтому оптимально использовать P-ядра
-    /// без синхронизационных барьеров с медленными E-ядрами.
     private func optimalDecodeThreadCount() -> Int32 {
         if contextParams.numberOfThreads > 0 {
             return contextParams.numberOfThreads
@@ -218,7 +214,6 @@ public final class LLaMa {
         return Int32(max(2, min(perfCores, 4)))
     }
 
-    /// Потоки для пакетной обработки промпта и RAG-контекста (Prefill): использует максимум доступных ядер.
     private func optimalBatchThreadCount() -> Int32 {
         if contextParams.numberOfThreads > 0 {
             return contextParams.numberOfThreads
@@ -294,7 +289,6 @@ public final class LLaMa {
             }
         }
 
-        // Автоподбор локальной Draft-модели на устройствах с 12 ГБ RAM (iPhone Air / Pro)
         guard ProcessInfo.processInfo.physicalMemory >= 10_500_000_000 else {
             return nil
         }
@@ -306,7 +300,7 @@ public final class LLaMa {
               let files = try? FileManager.default.contentsOfDirectory(atPath: folderURL.path) else {
             return nil
         }
-        let families = ["qwen3", "qwen2.5", "qwen2", "llama-3", "llama3", "gemma-3", "gemma3", "deepseek"]
+        let families = ["qwen3", "qwen2.5", "qwen2", "llama-3", "llama3", "gemma-3", "gemma4", "gemma3", "deepseek"]
         let family = families.first { mainLower.contains($0) }
 
         let match = files.sorted().first { item in
@@ -476,36 +470,59 @@ public final class LLaMa {
         }
     }
 
+    // MARK: - Версионированный NVMe KV-кэш (защита при обновлении llama.xcframework)
+
+    private var sanitizedCoreVersion: String {
+        let raw = contextParams.core_version.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw.isEmpty ? ModelContextParams.currentCoreVersion : raw)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+    }
+
+    private func versionedStateDumpPath() -> String {
+        guard !contextParams.state_dump_path.isEmpty else { return "" }
+        let url = URL(fileURLWithPath: contextParams.state_dump_path)
+        let ext = url.pathExtension
+        let base = url.deletingPathExtension().lastPathComponent
+        let dir = url.deletingLastPathComponent()
+        let filename = ext.isEmpty
+            ? "\(base)_\(sanitizedCoreVersion)"
+            : "\(base)_\(sanitizedCoreVersion).\(ext)"
+        return dir.appendingPathComponent(filename).path
+    }
+
     public func save_state() {
         contextLock.lock()
         defer { contextLock.unlock() }
 
+        let targetPath = versionedStateDumpPath()
         guard contextParams.save_load_state,
-              !contextParams.state_dump_path.isEmpty,
+              !targetPath.isEmpty,
               let ctx = context,
               nPast > 0 else { return }
 
-        let dirURL = URL(fileURLWithPath: contextParams.state_dump_path).deletingLastPathComponent()
+        let dirURL = URL(fileURLWithPath: targetPath).deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
 
         var dummyTokens: [llama_token] = [0]
-        _ = llama_state_save_file(ctx, contextParams.state_dump_path, &dummyTokens, 0)
+        _ = llama_state_save_file(ctx, targetPath, &dummyTokens, 0)
     }
 
     private func restoreStateIfNeeded() {
         contextLock.lock()
         defer { contextLock.unlock() }
 
+        let targetPath = versionedStateDumpPath()
         guard contextParams.save_load_state,
-              !contextParams.state_dump_path.isEmpty,
-              FileManager.default.fileExists(atPath: contextParams.state_dump_path),
+              !targetPath.isEmpty,
+              FileManager.default.fileExists(atPath: targetPath),
               let ctx = context else { return }
 
         var tokensOut = [llama_token](repeating: 0, count: Int(contextParams.context))
         var nTokenCountOut: Int = 0
         let ok = llama_state_load_file(
             ctx,
-            contextParams.state_dump_path,
+            targetPath,
             &tokensOut,
             tokensOut.count,
             &nTokenCountOut
@@ -516,8 +533,6 @@ public final class LLaMa {
         }
     }
 
-    // MARK: - NVMe KV-кэш снимки для статического системного префикса (без утечки истории ходов)
-
     private func prefixSnapshotURL(for signature: String) -> URL? {
         guard !signature.isEmpty,
               let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
@@ -526,7 +541,7 @@ public final class LLaMa {
         let dir = cachesDir.appendingPathComponent("LLMFarmPrefixCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let modelTag = URL(fileURLWithPath: modelPath).deletingPathExtension().lastPathComponent
-        let safeName = "\(modelTag)_sys_\(signature).kvbin"
+        let safeName = "\(modelTag)_\(sanitizedCoreVersion)_sys_\(signature).kvbin"
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
         return dir.appendingPathComponent(safeName)
@@ -589,9 +604,21 @@ public final class LLaMa {
             at: dir,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
-        ), items.count > keepingMax else { return }
+        ) else { return }
 
-        let sorted = items.sorted { a, b in
+        // Удаляем снимки от старых версий ядра llama.cpp
+        let currentCoreMarker = "_\(sanitizedCoreVersion)_sys_"
+        var validItems: [URL] = []
+        for item in items {
+            if !item.lastPathComponent.contains(currentCoreMarker) {
+                try? FileManager.default.removeItem(at: item)
+            } else {
+                validItems.append(item)
+            }
+        }
+
+        guard validItems.count > keepingMax else { return }
+        let sorted = validItems.sorted { a, b in
             let dA = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let dB = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return dA > dB
@@ -904,8 +931,35 @@ public final class LLaMa {
         return chain
     }
 
-    /// Сдвигает KV-кэш строго по зафиксированным границам ходов (`turnStartPositions`),
-    /// синхронно поддерживая основной и черновой (`draftContext`) кэши без разрезания сообщений пополам.
+    /// Удобный хелпер для Tool Calling / Home Assistant: гарантированно генерирует строгий JSON
+    /// по переданной GBNF-грамматике, временно понижая температуру и восстанавливая исходные параметры после вызова.
+    public func generateStructuredJSON(
+        prompt: String,
+        systemPrompt: String?,
+        gbnfGrammar: String,
+        maxTokens: Int32 = 256,
+        shouldExit: @escaping () -> Bool,
+        onComplete: @escaping (String) -> Void
+    ) {
+        let prevGrammar = contextParams.grammar_str
+        let prevTemp = sampleParams.temp
+        contextParams.grammar_str = gbnfGrammar
+        sampleParams.temp = min(prevTemp, 0.15)
+
+        generate(
+            prompt: prompt,
+            systemPrompt: systemPrompt,
+            maxTokens: maxTokens,
+            shouldExit: shouldExit,
+            onToken: { _, _ in },
+            onComplete: { [weak self] rawOutput in
+                self?.contextParams.grammar_str = prevGrammar
+                self?.sampleParams.temp = prevTemp
+                onComplete(rawOutput)
+            }
+        )
+    }
+
     private func shiftContextIfNeeded(incomingTokensCount: Int32, reservedOutputTokens: Int32) {
         contextLock.lock()
         defer { contextLock.unlock() }
@@ -1516,8 +1570,6 @@ public final class LLaMa {
         var batch = llama_batch_init(Int32(batchSize), 0, 1)
         defer { llama_batch_free(batch) }
 
-        // Если это первый ход (nPast == 0) и задана подпись префикса, прогреваем и сохраняем
-        // на NVMe ТОЛЬКО токены системного промпта (без пользовательских сообщений и истории).
         let pendingSig = pendingPrefixSnapshotSignature
         pendingPrefixSnapshotSignature = ""
         if nPast == 0,
@@ -1553,8 +1605,6 @@ public final class LLaMa {
             }
         }
 
-        // Оцениваем длину промпта и при необходимости выполняем выровненный по границам реплик сдвиг KV-кэша
-        // до форматирования, чтобы при вытеснении старых сообщений заново подставился актуальный systemPrompt.
         var effectiveFormatted = formatPrompt(userPrompt: prompt, systemPrompt: systemPrompt)
         let preliminaryTokens = tokenize(
             text: effectiveFormatted,
@@ -1620,7 +1670,6 @@ public final class LLaMa {
         }
         defer { llama_sampler_free(sampler) }
 
-        // 1. Speculative Decoding (External Draft model path с сохранением истории KV-кэша между ходами)
         if let dCtx = draftContext, let dVocab = draftVocab, contextParams.draft_n_max > 0 {
             contextLock.lock()
             if nPastDraft != nPastBeforeTurn {
@@ -1657,8 +1706,7 @@ public final class LLaMa {
             }
         }
 
-        // 2. Native Multi-Token Prediction
-        if isNativeMTPEnabled && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
+        if contextParams.enable_native_mtp && hasNativeMTPLayers && contextParams.use_mtp && contextParams.draft_n_max > 0 {
             runNativeMTPLoop(
                 ctx: ctx,
                 vocab: vocab,
@@ -1674,7 +1722,6 @@ public final class LLaMa {
             return
         }
 
-        // 3. Standard autoregressive decoding loop
         let nCtx = Int32(llama_n_ctx(ctx))
         var fullResponse = ""
         var generatedTokensCount: Int32 = 0
