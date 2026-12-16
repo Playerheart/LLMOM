@@ -33,11 +33,9 @@ enum ModelLoadState {
     case webSearch
 }
 
-/// ВАЖНО: `RAGDocumentRecord` уже объявлен в `RAG/RAG.swift:48`.
-/// Здесь НЕ дублируем его. Используем существующий тип.
+/// ВАЖНО: `RAGDocumentRecord` уже объявлен в `RAG/RAG.swift:48`. Не дублируем.
 
 /// Потокобезопасный контейнер для одного значения.
-/// Синхронный доступ (в отличие от `actor`) — можно читать из C-колбэка llama.cpp.
 final class StateBox<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var _value: T
@@ -87,11 +85,7 @@ final class AIChatModel: ObservableObject {
 
     @Published var load_progress: Double = 0.0
     @Published var ragIndexLoaded: Bool = false
-
-    /// Использует существующий `RAGDocumentRecord` из `RAG/RAG.swift`.
     @Published var ragDocuments: [RAGDocumentRecord] = []
-
-    /// Пользовательский выбор документов (filename -> isSelected).
     @Published var ragDocumentsState: [String: Bool] = [:]
 
     // MARK: - Конфигурация
@@ -107,7 +101,7 @@ final class AIChatModel: ObservableObject {
     var modelConfig: [String: AnyObject] = [:]
     var detectedPreset: DetectedModelPreset? = nil
 
-    // MARK: - Потокобезопасные флаги (через StateBox)
+    // MARK: - Потокобезопасные флаги
 
     private let abortBox = StateBox(false)
     private let loopGuardBox = StateBox(false)
@@ -340,7 +334,6 @@ final class AIChatModel: ObservableObject {
         self.refreshRAGDocumentsState()
     }
 
-    /// Синхронное обновление списка RAG-документов через существующий `RAGChatManifest`.
     func refreshRAGDocumentsState() {
         guard let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             self.ragDocuments = []
@@ -354,9 +347,6 @@ final class AIChatModel: ObservableObject {
         var docs: [RAGDocumentRecord] = []
         if let data = try? Data(contentsOf: manifestURL),
            let manifest = try? JSONDecoder().decode(RAGChatManifest.self, from: data) {
-            // Пересобираем каждую запись с применением runtime-выбора пользователя.
-            // Реконструкция через полный init безопасна независимо от того,
-            // `let` или `var` поле isSelected в RAGDocumentRecord.
             docs = manifest.documents.map { doc in
                 RAGDocumentRecord(
                     fileName: doc.fileName,
@@ -376,7 +366,6 @@ final class AIChatModel: ObservableObject {
 
     func toggleRAGDocumentSelection(fileName: String, isSelected: Bool) {
         self.ragDocumentsState[fileName] = isSelected
-        // Реконструкция записи через полный init — работает и если isSelected `let`.
         self.ragDocuments = self.ragDocuments.map { doc in
             guard doc.fileName == fileName else { return doc }
             return RAGDocumentRecord(
@@ -521,7 +510,6 @@ final class AIChatModel: ObservableObject {
         aiInstance.model?.sampleParams = prepared.sampleParams
         aiInstance.model?.parse_skip_tokens()
 
-        // Захватываем StateBox (Sendable), а не self — убирает Swift 6 warning.
         let abortBox = self.abortBox
         aiInstance.model?.evalCallback = { _ in
             return abortBox.value
@@ -841,7 +829,6 @@ final class AIChatModel: ObservableObject {
                             systemPrompt: finalSystemPrompt,
                             maxTokens: maxTokensBudget,
                             generationID: generationID,
-                            message: &assistantMessage,
                             routeResult: capturedRoute
                         )
                         return
@@ -1018,16 +1005,21 @@ final class AIChatModel: ObservableObject {
         return true
     }
 
+    // MARK: - ⚠️ ИСПРАВЛЕНО: убран `inout message` — теперь локальный `workingMessage`
+
     private func executeAgenticSearchContinuation(
         searchQuery: String,
         originalPrompt: String,
         systemPrompt: String?,
         maxTokens: Int32,
         generationID: UUID,
-        message: inout Message,
         routeResult: PromptRouteResult
     ) async {
         guard let chatObj = self.chat, let chatModel = chatObj.model else { return }
+
+        // Локальная копия последнего сообщения — НЕ `inout` параметр.
+        // Это ключевое исправление ошибки "escaping closure captures 'inout' parameter".
+        var workingMessage = self.messages.last ?? Message(sender: .system, state: .predicting, text: "")
 
         let topicHint = ChatMemoryManager.shared.activeTopicHint(for: self.chat_name, excluding: searchQuery)
         let (snippets, effectiveSearchQuery) = await WebSearchService.searchSnippets(
@@ -1063,7 +1055,7 @@ final class AIChatModel: ObservableObject {
                     _ = self.processIncomingStreamToken(
                         str,
                         generationID: generationID,
-                        message: &message,
+                        message: &workingMessage,
                         sourcesFooter: footer,
                         routeResult: routeResult
                     )
@@ -1630,7 +1622,6 @@ final class AIChatModel: ObservableObject {
 
     // MARK: - Стоп-слова, форматирование
 
-    /// Internal — вызывается из OneShortQuery.swift.
     func check_stop_words(_ incoming: String, _ candidateText: inout String) -> Bool {
         guard let chatModel = self.chat?.model else { return true }
         let stops = chatModel.contextParams.reverse_prompt
