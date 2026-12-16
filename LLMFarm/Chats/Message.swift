@@ -1,6 +1,5 @@
 //
 //  Message.swift
-//  Created by guinmoon
 //
 
 import Foundation
