@@ -1,10 +1,6 @@
-//
-//  SemanticContextMap.swift
-//  LLMFarm
-//
-
 import Foundation
 import NaturalLanguage
+import Accelerate
 
 public struct SemanticBranch: Codable, Identifiable, Equatable {
     public let id: UUID
@@ -73,21 +69,8 @@ public final class SemanticContextMapManager {
     private var currentTurn: Int = 0
     private var storageURL: URL?
 
-    private let semanticAssociations: [String: Set<String>] = [
-        "блюдо": ["кулинария", "готовка", "рецепт", "пища", "еда", "приготовление", "жарка", "варка", "пюре"],
-        "рецепт": ["кулинария", "блюдо", "готовка", "приготовление"],
-        "готовить": ["кулинария", "блюдо", "рецепт", "приготовление"],
-        "витамин": ["состав", "химия", "нутриент", "польза", "элемент", "минерал", "миллиграмм"],
-        "калория": ["состав", "пищевой", "кулинария", "польза"],
-        "завод": ["промышленность", "производство", "переработка", "крахмал", "спирт"],
-        "предмет": ["договор", "глава", "страхование", "обязательство", "премия", "выплата", "иностранец"],
-        "договор": ["предмет", "страхование", "сторона", "срок", "расторжение", "премия", "выплата"],
-        "сумма": ["финансы", "оплата", "премия", "стоимость", "тариф", "приложение", "тенге", "мрп"],
-        "иин": ["реквизит", "застрахованный", "паспорт", "список", "приложение", "страхователь"],
-        "услуга": ["перечень", "помощь", "лечение", "диагностика", "приложение", "стационар"],
-        "выплата": ["страховой", "случай", "уведомление", "документ", "глава"],
-        "клиника": ["медицинский", "сеть", "приложение", "адрес", "телефон", "алматы", "ассистанс"]
-    ]
+    private lazy var ruSentenceEmbedding: NLEmbedding? = NLEmbedding.sentenceEmbedding(for: .russian)
+    private lazy var enSentenceEmbedding: NLEmbedding? = NLEmbedding.sentenceEmbedding(for: .english)
 
     public init() {}
 
@@ -125,7 +108,7 @@ public final class SemanticContextMapManager {
         }
     }
 
-    /// Сбрасывает бонус свежести у предыдущих диалоговых узлов при резкой смене темы в PromptRouter
+    /// Сдвигает счётчик ходов при смене темы в PromptRouter
     public func notifyTopicShift() {
         currentTurn += 2
     }
@@ -135,9 +118,10 @@ public final class SemanticContextMapManager {
         let cleanResponse = stripThinkBlocks(from: assistantResponse)
         guard !cleanResponse.isEmpty else { return }
 
-        let queryNouns = extractNounsAndLemmas(from: userQuery)
+        let baseUserQuery = stripFollowUpSuffix(from: userQuery)
+        let queryNouns = extractNounsAndLemmas(from: baseUserQuery)
         let responseFirstSentence = cleanResponse.components(separatedBy: CharacterSet(charactersIn: ".!\n")).first ?? ""
-        let rootCandidateTitle = extractPrimaryTopicTitle(from: userQuery, fallbackSentence: responseFirstSentence)
+        let rootCandidateTitle = extractPrimaryTopicTitle(from: baseUserQuery, fallbackSentence: responseFirstSentence)
 
         guard !rootCandidateTitle.isEmpty else { return }
         let rootLemmas = extractAllLemmas(from: rootCandidateTitle)
@@ -158,7 +142,7 @@ public final class SemanticContextMapManager {
             rootIndex = roots.count - 1
         }
 
-        let extractedBranches = extractBranchesFromText(cleanResponse)
+        let extractedBranches = extractMarkdownHeadingBranches(from: cleanResponse)
         for branch in extractedBranches {
             if let bIdx = roots[rootIndex].branches.firstIndex(where: {
                 !$0.keywords.isDisjoint(with: branch.keywords) && $0.title.lowercased() == branch.title.lowercased()
@@ -228,39 +212,44 @@ public final class SemanticContextMapManager {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .independentTopic }
 
-        let queryLemmas = expandedLemmas(for: trimmed)
-        let queryNouns = extractNounsAndLemmas(from: trimmed)
-        let isElliptical = isFollowUpOrEllipticalQuery(trimmed, nouns: queryNouns)
+        let normalizedQuery = stripFollowUpSuffix(from: trimmed)
+        let queryLemmas = extractAllLemmas(from: normalizedQuery)
+        let queryNouns = extractNounsAndLemmas(from: normalizedQuery)
+        let isElliptical = isFollowUpOrEllipticalQuery(normalizedQuery, nouns: queryNouns)
 
         let candidateRoots = roots.filter { !$0.isDocument || activeDocumentNames.contains($0.entityName) }
         guard !candidateRoots.isEmpty else { return .independentTopic }
 
+        let activeEmbedding = selectEmbedding(for: normalizedQuery)
         var scoredPaths: [(root: SemanticRootNode, branch: SemanticBranch?, score: Double)] = []
 
         for root in candidateRoots {
-            let rootOverlap = jaccardScore(queryLemmas, root.entityLemmas)
+            let rootOverlap = dampedOverlapScore(query: queryLemmas, target: root.entityLemmas)
             let recencyBonus = (!root.isDocument && root.lastActivatedTurn == currentTurn) ? 0.14 : 0.0
 
             if root.branches.isEmpty {
                 let total = rootOverlap + (isElliptical ? recencyBonus : 0.0)
-                if total > 0.25 {
+                if total > 0.28 {
                     scoredPaths.append((root, nil, total))
                 }
                 continue
             }
 
             for branch in root.branches {
-                let branchOverlap = jaccardScore(queryLemmas, branch.keywords)
+                let branchOverlap = dampedOverlapScore(query: queryLemmas, target: branch.keywords)
+                let semanticBonus = root.isDocument
+                    ? computeBranchSemanticBonus(query: normalizedQuery, branch: branch, embedding: activeEmbedding)
+                    : 0.0
                 let contextLinkBonus = (isElliptical && !root.isDocument && root.lastActivatedTurn == currentTurn) ? 0.18 : 0.0
                 let clauseNumberBonus: Double
-                if let cNum = branch.clauseNumber, trimmed.contains(cNum) {
-                    clauseNumberBonus = 0.45
+                if let cNum = branch.clauseNumber, containsExactClauseNumber(cNum, in: normalizedQuery) {
+                    clauseNumberBonus = 0.50
                 } else {
                     clauseNumberBonus = 0.0
                 }
 
-                let score = (branchOverlap * 1.4) + (rootOverlap * 0.75) + contextLinkBonus + recencyBonus + clauseNumberBonus
-                if score >= 0.35 {
+                let score = (branchOverlap * 1.25) + (rootOverlap * 0.55) + semanticBonus + contextLinkBonus + recencyBonus + clauseNumberBonus
+                if score >= 0.36 {
                     scoredPaths.append((root, branch, min(1.0, score)))
                 }
             }
@@ -271,13 +260,11 @@ public final class SemanticContextMapManager {
             return .independentTopic
         }
 
-        // Синхронизировано с PromptRouter: порог паритета 2.5% (0.025).
-        // Вместо провоцирования наводящего вопроса передаём лучшую ветку как основную, а вторую — как альтернативу.
         var altBranch: SemanticBranch? = nil
-        if scoredPaths.count >= 2 && isElliptical {
+        if best.root.isDocument && scoredPaths.count >= 2 {
             let second = scoredPaths[1]
             let isDifferentBranch = best.branch?.id != second.branch?.id
-            let isCloseScore = abs(best.score - second.score) <= 0.025
+            let isCloseScore = abs(best.score - second.score) <= 0.05
             let secondHasDirectMatch = !(second.branch?.keywords.isDisjoint(with: queryLemmas) ?? true)
 
             if isDifferentBranch && isCloseScore && secondHasDirectMatch {
@@ -291,6 +278,8 @@ public final class SemanticContextMapManager {
     public func formatContextHint(for resolution: SemanticResolutionResult) -> String? {
         switch resolution {
         case .resolved(let root, let branch, let altBranch, _):
+            guard root.isDocument else { return nil }
+
             if let branch {
                 let page = branch.pageHint.map { " [\($0)]" } ?? ""
                 let chapter = branch.chapterTitle.map { " | \($0)" } ?? ""
@@ -302,6 +291,91 @@ public final class SemanticContextMapManager {
         case .independentTopic:
             return nil
         }
+    }
+
+    // MARK: - Вспомогательные методы анализа
+
+    private func selectEmbedding(for text: String) -> NLEmbedding? {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        if recognizer.dominantLanguage == .english {
+            return enSentenceEmbedding ?? ruSentenceEmbedding
+        }
+        return ruSentenceEmbedding ?? enSentenceEmbedding
+    }
+
+    private func computeBranchSemanticBonus(query: String, branch: SemanticBranch, embedding: NLEmbedding?) -> Double {
+        guard let emb = embedding else { return 0.0 }
+        let candidateText = "\(branch.title). \(branch.summary)"
+        let dist = emb.distance(between: query, and: candidateText)
+        guard dist.isFinite else { return 0.0 }
+        let sim = max(0.0, min(1.0, 1.0 - (dist / 2.0)))
+        return sim > 0.55 ? (sim - 0.55) * 0.55 : 0.0
+    }
+
+    /// Аппаратно-ускоренный (Accelerate vDSP + NLEmbedding + точное совпадение пунктов/чисел) реранкер
+    /// для пересортировки чанков документа перед подачей в LLM.
+    public func rerankCandidateTexts(
+        query: String,
+        candidates: [(text: String, score: Float)],
+        topK: Int
+    ) -> [(text: String, score: Float)] {
+        guard candidates.count > 1 else { return candidates }
+        let queryLemmas = extractAllLemmas(from: query)
+        let embedding = selectEmbedding(for: query)
+
+        var baseScores = candidates.map { Double($0.score) }
+        var normFactor: Double = 1.0
+        if !baseScores.isEmpty {
+            var sumSq: Double = 0.0
+            vDSP_svesqD(baseScores, 1, &sumSq, vDSP_Length(baseScores.count))
+            let rms = sqrt(sumSq / Double(baseScores.count))
+            if rms > 0.0001 {
+                normFactor = rms
+            }
+        }
+
+        var rescored: [(text: String, score: Float, combined: Double)] = []
+        for (idx, item) in candidates.enumerated() {
+            let chunkLemmas = extractAllLemmas(from: item.text)
+            let lexicalScore = dampedOverlapScore(query: queryLemmas, target: chunkLemmas)
+
+            var semanticSim = 0.0
+            if let emb = embedding {
+                let sample = String(item.text.prefix(450))
+                let dist = emb.distance(between: query, and: sample)
+                if dist.isFinite {
+                    semanticSim = max(0.0, min(1.0, 1.0 - (dist / 2.0)))
+                }
+            }
+
+            let normalizedVectorScore = baseScores[idx] / normFactor
+            let combined = (normalizedVectorScore * 0.45) + (lexicalScore * 0.35) + (semanticSim * 0.20)
+            rescored.append((text: item.text, score: item.score, combined: combined))
+        }
+
+        return rescored
+            .sorted { $0.combined > $1.combined }
+            .prefix(max(1, topK))
+            .map { (text: $0.text, score: Float($0.combined)) }
+    }
+
+    private func containsExactClauseNumber(_ cNum: String, in text: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: cNum)
+        let pattern = "(?<![0-9.])\(escaped)(?![0-9.])"
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private func stripFollowUpSuffix(from text: String) -> String {
+        guard text.hasSuffix(")"),
+              let openParen = text.range(of: " (", options: .backwards) else {
+            return text
+        }
+        let base = String(text[..<openParen.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixStart = openParen.upperBound
+        let suffixEnd = text.index(before: text.endIndex)
+        let followUp = suffixStart < suffixEnd ? String(text[suffixStart..<suffixEnd]) : ""
+        return followUp.isEmpty ? base : "\(base) \(followUp)"
     }
 
     private func isFollowUpOrEllipticalQuery(_ query: String, nouns: Set<String>) -> Bool {
@@ -333,7 +407,7 @@ public final class SemanticContextMapManager {
         return ""
     }
 
-    private func extractBranchesFromText(_ text: String) -> [SemanticBranch] {
+    private func extractMarkdownHeadingBranches(from text: String) -> [SemanticBranch] {
         var result: [SemanticBranch] = []
         let lines = text.components(separatedBy: .newlines)
 
@@ -342,7 +416,7 @@ public final class SemanticContextMapManager {
 
         func flushBranch() {
             let body = currentBuffer.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard body.count >= 15 else {
+            guard body.count >= 20 else {
                 currentBuffer.removeAll()
                 return
             }
@@ -365,19 +439,6 @@ public final class SemanticContextMapManager {
                 flushBranch()
                 currentTitle = line.replacingOccurrences(of: "#", with: "")
                     .trimmingCharacters(in: CharacterSet(charactersIn: " :*"))
-            } else if let colonRange = line.range(of: ":") {
-                let prefix = String(line[..<colonRange.lowerBound])
-                    .replacingOccurrences(of: "*", with: "")
-                    .replacingOccurrences(of: "-", with: "")
-                    .trimmingCharacters(in: .whitespaces)
-                if prefix.count >= 3 && prefix.count <= 45 {
-                    flushBranch()
-                    currentTitle = prefix
-                    let rest = String(line[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    if !rest.isEmpty { currentBuffer.append(rest) }
-                } else {
-                    currentBuffer.append(line)
-                }
             } else {
                 currentBuffer.append(line)
             }
@@ -386,26 +447,15 @@ public final class SemanticContextMapManager {
         return result
     }
 
-    private func expandedLemmas(for text: String) -> Set<String> {
-        var lemmas = extractAllLemmas(from: text)
-        for lemma in lemmas {
-            if let related = semanticAssociations[lemma] {
-                lemmas.formUnion(related)
-            }
-        }
-        return lemmas
-    }
-
     private func extractAllLemmas(from text: String) -> Set<String> {
         var result = Set<String>()
-        let lowerText = text.lowercased()
-        let tagger = NLTagger(tagSchemes: [.lemma, .lexicalClass])
-        tagger.string = lowerText
+        let tagger = NLTagger(tagSchemes: [.lemma])
+        tagger.string = text
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .omitOther]
 
-        tagger.enumerateTags(in: lowerText.startIndex..<lowerText.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
-            let token = String(lowerText[range])
-            let lemma = (tag?.rawValue ?? token).lowercased()
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: options) { tag, range in
+            let rawWord = String(text[range])
+            let lemma = (tag?.rawValue ?? rawWord).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             if lemma.count >= 3 {
                 result.insert(lemma)
             }
@@ -416,16 +466,17 @@ public final class SemanticContextMapManager {
 
     private func extractNounsAndLemmas(from text: String) -> Set<String> {
         var result = Set<String>()
-        let lowerText = text.lowercased()
         let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
-        tagger.string = lowerText
+        tagger.string = text
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace]
 
-        tagger.enumerateTags(in: lowerText.startIndex..<lowerText.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
             if tag == .noun {
                 let (lemmaTag, _) = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
-                let val = (lemmaTag?.rawValue ?? String(lowerText[range])).lowercased()
-                if val.count >= 3 { result.insert(val) }
+                let val = (lemmaTag?.rawValue ?? String(text[range])).lowercased()
+                if val.count >= 3 {
+                    result.insert(val)
+                }
             }
             return true
         }
@@ -436,18 +487,20 @@ public final class SemanticContextMapManager {
         let genericStopNouns: Set<String> = [
             "процесс", "процес", "вопрос", "тема", "вещь", "дело", "случай",
             "момент", "этап", "часть", "вид", "тип", "способ", "метод",
-            "пример", "ответ", "слово", "год", "время", "день", "раз"
+            "пример", "ответ", "слово", "год", "время", "день", "раз",
+            "функция", "код", "скрипт", "ошибка", "баг", "план", "список",
+            "расчёт", "расчет", "задача", "формула", "разница", "отличие", "падение",
+            "цепочка", "шаг", "итог", "величина", "параметр", "значение", "данные"
         ]
         var result: [String] = []
-        let lowerText = text.lowercased()
         let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
-        tagger.string = lowerText
+        tagger.string = text
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace]
 
-        tagger.enumerateTags(in: lowerText.startIndex..<lowerText.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
             if tag == .noun {
                 let (lemmaTag, _) = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma)
-                let val = (lemmaTag?.rawValue ?? String(lowerText[range])).lowercased()
+                let val = (lemmaTag?.rawValue ?? String(text[range])).lowercased()
                 if val.count >= 3 && !genericStopNouns.contains(val) && !result.contains(val) {
                     result.append(val)
                 }
@@ -457,11 +510,14 @@ public final class SemanticContextMapManager {
         return result
     }
 
-    private func jaccardScore(_ a: Set<String>, _ b: Set<String>) -> Double {
-        guard !a.isEmpty && !b.isEmpty else { return 0.0 }
-        let intersection = a.intersection(b).count
+    private func dampedOverlapScore(query: Set<String>, target: Set<String>) -> Double {
+        guard !query.isEmpty && !target.isEmpty else { return 0.0 }
+        let intersection = query.intersection(target).count
         if intersection == 0 { return 0.0 }
-        return Double(intersection) / Double(min(a.count, b.count))
+
+        let queryCoverage = Double(intersection) / Double(max(query.count, 2))
+        let jaccard = Double(intersection) / Double(query.union(target).count)
+        return (queryCoverage * 0.7) + (jaccard * 0.3)
     }
 
     private func stripThinkBlocks(from text: String) -> String {
