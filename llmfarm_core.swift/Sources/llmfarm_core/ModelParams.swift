@@ -30,6 +30,7 @@ public struct ModelContextParams {
     public var parse_special_tokens: Bool = true
 
     public var grammar_path: String? = nil
+    public var grammar_str: String? = nil
     public var clip_model_path: String? = nil
     public var lora_adapters: [[String: Any]] = []
 
@@ -68,12 +69,19 @@ public func get_model_context_param_by_config(_ config: [String: AnyObject]) -> 
     var params = ModelContextParams()
 
     if let val = config["model_inference"] as? String { params.model_inference = val }
-    if let val = config["context"] as? Int32 { params.context = val }
-    else if let val = config["context"] as? Int { params.context = Int32(val) }
+    if let val = config["context"] as? Int32 { params.context = max(val, 512) }
+    else if let val = config["context"] as? Int { params.context = max(Int32(val), 512) }
 
-    if let val = config["n_batch"] as? Int32 { params.n_batch = val }
-    else if let val = config["n_batch"] as? Int { params.n_batch = Int32(val) }
-    params.n_ubatch = params.n_batch
+    if let val = config["n_batch"] as? Int32 { params.n_batch = max(val, 32) }
+    else if let val = config["n_batch"] as? Int { params.n_batch = max(Int32(val), 32) }
+
+    if let val = config["n_ubatch"] as? Int32 { params.n_ubatch = max(val, 32) }
+    else if let val = config["n_ubatch"] as? Int { params.n_ubatch = max(Int32(val), 32) }
+    else { params.n_ubatch = params.n_batch }
+
+    #if os(iOS)
+    params.n_ubatch = min(params.n_ubatch, 256)
+    #endif
 
     if let val = config["n_predict"] as? Int32 { params.n_predict = val }
     else if let val = config["n_predict"] as? Int { params.n_predict = Int32(val) }
@@ -85,6 +93,14 @@ public func get_model_context_param_by_config(_ config: [String: AnyObject]) -> 
         params.use_metal = val
         params.n_gpu_layers = val ? 99 : 0
     }
+    if params.use_metal {
+        if let layers = config["n_gpu_layers"] as? Int32 {
+            params.n_gpu_layers = max(0, layers)
+        } else if let layers = config["n_gpu_layers"] as? Int {
+            params.n_gpu_layers = max(0, Int32(layers))
+        }
+    }
+
     if let val = config["use_clip_metal"] as? Bool { params.use_clip_metal = val }
     if let val = config["mmap"] as? Bool { params.mmap = val }
 
@@ -123,6 +139,12 @@ public func get_model_context_param_by_config(_ config: [String: AnyObject]) -> 
     if let val = config["save_load_state"] as? Bool { params.save_load_state = val }
     if let val = config["state_dump_path"] as? String { params.state_dump_path = val }
 
+    if let grammar = config["grammar_path"] as? String, !grammar.isEmpty, grammar != "<None>" {
+        params.grammar_path = grammar
+    }
+    if let grammarStr = config["grammar_str"] as? String, !grammarStr.isEmpty {
+        params.grammar_str = grammarStr
+    }
     if let clip = config["clip_model"] as? String, !clip.isEmpty, clip != "<None>" {
         params.clip_model_path = clip
     }
@@ -164,11 +186,20 @@ public func get_model_sample_param_by_config(_ config: [String: AnyObject]) -> M
     if let val = config["typical_p"] as? Double { params.typical_p = Float(val) }
     else if let val = config["typical_p"] as? Float { params.typical_p = val }
 
+    if let val = config["tfs_z"] as? Double { params.tfs_z = Float(val) }
+    else if let val = config["tfs_z"] as? Float { params.tfs_z = val }
+
     if let val = config["repeat_penalty"] as? Double { params.repeat_penalty = Float(val) }
     else if let val = config["repeat_penalty"] as? Float { params.repeat_penalty = val }
 
     if let val = config["repeat_last_n"] as? Int32 { params.repeat_last_n = val }
     else if let val = config["repeat_last_n"] as? Int { params.repeat_last_n = Int32(val) }
+
+    if let val = config["frequency_penalty"] as? Double { params.frequency_penalty = Float(val) }
+    else if let val = config["frequency_penalty"] as? Float { params.frequency_penalty = val }
+
+    if let val = config["presence_penalty"] as? Double { params.presence_penalty = Float(val) }
+    else if let val = config["presence_penalty"] as? Float { params.presence_penalty = val }
 
     if let val = config["mirostat"] as? Int32 { params.mirostat = val }
     else if let val = config["mirostat"] as? Int { params.mirostat = Int32(val) }
@@ -178,6 +209,9 @@ public func get_model_sample_param_by_config(_ config: [String: AnyObject]) -> M
 
     if let val = config["mirostat_eta"] as? Double { params.mirostat_eta = Float(val) }
     else if let val = config["mirostat_eta"] as? Float { params.mirostat_eta = val }
+
+    if let val = config["seed"] as? UInt32 { params.seed = val }
+    else if let val = config["seed"] as? Int, val >= 0 { params.seed = UInt32(val) }
 
     return params
 }
