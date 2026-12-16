@@ -252,27 +252,43 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         guard streamingMessageID == messageID, isSpeaking else { return }
 
         let cleaned = sanitizeForSpeech(fullText)
-        guard cleaned.count > spokenCharacterOffset else { return }
+        let safeOffset = min(spokenCharacterOffset, cleaned.count)
+        guard cleaned.count > safeOffset else {
+            if isFinal {
+                streamingMessageID = nil
+                if !synthesizer.isSpeaking {
+                    isSpeaking = false
+                    speakingMessageID = nil
+                    deactivatePlaybackSession()
+                }
+            }
+            return
+        }
 
-        let startIndex = cleaned.index(cleaned.startIndex, offsetBy: spokenCharacterOffset)
+        let startIndex = cleaned.index(cleaned.startIndex, offsetBy: safeOffset)
         let pending = String(cleaned[startIndex...])
 
         if isFinal {
             let chunk = pending.trimmingCharacters(in: .whitespacesAndNewlines)
             spokenCharacterOffset = cleaned.count
             if !chunk.isEmpty {
-                enqueueUtterance(chunk, isCyrillic: containsCyrillic(chunk))
+                enqueueUtterance(chunk, isCyrillic: isDominantlyCyrillic(chunk))
+            } else if !synthesizer.isSpeaking {
+                isSpeaking = false
+                speakingMessageID = nil
+                deactivatePlaybackSession()
             }
             streamingMessageID = nil
             return
         }
 
-        if let boundaryRange = pending.range(of: "[.!?\\n]+\\s*", options: .regularExpression) {
+        // Разбиваем по границам предложений, не разрывая десятичные числа (например, «3.5 кВт» или «ПУЭ 7.1.34»)
+        if let boundaryRange = pending.range(of: #"(?:(?<!\d)\.(?!\d)|[!?]+|\n+)\s+"#, options: .regularExpression) {
             let sentence = String(pending[..<boundaryRange.upperBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             let consumedCount = pending.distance(from: pending.startIndex, to: boundaryRange.upperBound)
-            spokenCharacterOffset += consumedCount
+            spokenCharacterOffset = safeOffset + consumedCount
             if !sentence.isEmpty {
-                enqueueUtterance(sentence, isCyrillic: containsCyrillic(sentence))
+                enqueueUtterance(sentence, isCyrillic: isDominantlyCyrillic(sentence))
             }
         }
     }
@@ -301,7 +317,7 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         activatePlaybackSession()
         speakingMessageID = messageID
         isSpeaking = true
-        enqueueUtterance(cleanText, isCyrillic: containsCyrillic(cleanText))
+        enqueueUtterance(cleanText, isCyrillic: isDominantlyCyrillic(cleanText))
     }
 
     func previewCurrentVoice() {
@@ -317,6 +333,7 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         }
         isSpeaking = false
         speakingMessageID = nil
+        deactivatePlaybackSession()
     }
 
     private func activatePlaybackSession() {
@@ -328,6 +345,12 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
         } catch {
             print("AVAudioSession playback error: \(error.localizedDescription)")
         }
+        #endif
+    }
+
+    private func deactivatePlaybackSession() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #endif
     }
 
@@ -404,15 +427,54 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
     }
 
     private func sanitizeForSpeech(_ text: String) -> String {
-        return text
-            .replacingOccurrences(of: "<think>[\\s\\S]*?</think>", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "```[\\s\\S]*?```", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "[#*`_>•]", with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = text
+            // Удаляем блоки рассуждений (закрытые и незакрытые во время стриминга)
+            .replacingOccurrences(of: #"<think>[\s\S]*?(?:</think>|$)"#, with: " ", options: .regularExpression)
+            // Удаляем блоки кода (закрытые и незакрытые во время стриминга)
+            .replacingOccurrences(of: #"```[\s\S]*?(?:```|$)"#, with: " ", options: .regularExpression)
+            // Удаляем теги встроенного калькулятора, если встретился незакрытый фрагмент
+            .replacingOccurrences(of: #"\[\[eval:[^\]]*(?:\]\]|$)"#, with: " ", options: .regularExpression)
+            // Удаляем футер источников веб-поиска и RAG, чтобы синтезатор не зачитывал URL
+            .replacingOccurrences(of: #"\n{1,2}\*🔎[\s\S]*$"#, with: "", options: .regularExpression)
+            // Оставляем только видимый заголовок Markdown-ссылок [Заголовок](https://...)
+            .replacingOccurrences(of: #"\[([^\]]+)\]\(https?://[^\)]+\)"#, with: "$1", options: .regularExpression)
+            // Убираем голые ссылки
+            .replacingOccurrences(of: #"https?://\S+"#, with: "", options: .regularExpression)
+
+        // Адаптируем типовые LaTeX-формулы для естественного произношения
+        cleaned = cleaned
+            .replacingOccurrences(of: #"\\frac\{([^\}]+)\}\{([^\}]+)\}"#, with: "$1 / $2", options: .regularExpression)
+            .replacingOccurrences(of: #"\\sqrt\{([^\}]+)\}"#, with: "√($1)", options: .regularExpression)
+            .replacingOccurrences(of: #"\\approx"#, with: " ≈ ", options: .regularExpression)
+            .replacingOccurrences(of: #"\\times|\\cdot"#, with: " × ", options: .regularExpression)
+            .replacingOccurrences(of: #"\\le|\\leq"#, with: " ≤ ", options: .regularExpression)
+            .replacingOccurrences(of: #"\\ge|\\geq"#, with: " ≥ ", options: .regularExpression)
+            .replacingOccurrences(of: #"\\pm"#, with: " ± ", options: .regularExpression)
+            .replacingOccurrences(of: #"\\rightarrow|\\to"#, with: " → ", options: .regularExpression)
+            .replacingOccurrences(of: #"\\[a-zA-Z]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[\$\{\}]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?m)^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[#*`_>•|]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\n{2,}"#, with: "\n", options: .regularExpression)
+
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func containsCyrillic(_ text: String) -> Bool {
-        return text.range(of: "[А-Яа-яЁё]", options: .regularExpression) != nil
+    private func isDominantlyCyrillic(_ text: String) -> Bool {
+        var cyrillicCount = 0
+        var latinCount = 0
+        for scalar in text.unicodeScalars {
+            if (0x0400...0x04FF).contains(scalar.value) {
+                cyrillicCount += 1
+            } else if (0x0041...0x005A).contains(scalar.value) || (0x0061...0x007A).contains(scalar.value) {
+                latinCount += 1
+            }
+        }
+        if cyrillicCount == 0 && latinCount == 0 {
+            return true
+        }
+        return cyrillicCount >= max(1, latinCount / 2)
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
@@ -420,6 +482,7 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
             if !synthesizer.isSpeaking && self.streamingMessageID == nil {
                 self.isSpeaking = false
                 self.speakingMessageID = nil
+                self.deactivatePlaybackSession()
             }
         }
     }
@@ -429,6 +492,7 @@ final class VoiceAssistantManager: NSObject, ObservableObject, AVSpeechSynthesiz
             self.isSpeaking = false
             self.speakingMessageID = nil
             self.streamingMessageID = nil
+            self.deactivatePlaybackSession()
         }
     }
 }
