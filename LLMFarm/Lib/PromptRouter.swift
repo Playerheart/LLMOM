@@ -95,12 +95,6 @@ final class PromptRouter {
             Последовательно объясни физический/экономический смысл величин, перевод единиц, каждый шаг вычислений и итоговый вывод. \(mathToolRule) \(latexRule)
             """,
 
-        .detailedBreakdownYes:
-            """
-            Пользователь попросил подробный разбор предыдущей задачи. Отвечай строго на языке исходного запроса.
-            Последовательно объясни физический/экономический смысл величин, перевод единиц, каждый шаг вычислений и итоговый вывод. \(latexRule)
-            """,
-
         .continuation:
             "Продолжи предыдущий ответ на языке пользователя ровно с того места, где он остановился, сохраняя стиль и структуру.",
 
@@ -493,6 +487,8 @@ final class PromptRouter {
             if customSystemPrompt == nil {
                 resolvedSys += " При расчётах по данным документа приводи формулу, подстановку чисел и промежуточные шаги. \(Self.mathToolRule) \(Self.latexRule)"
             }
+        } else if finalCategory == .multiPartComplex && evaluation.calcSignal >= 0.45 && customSystemPrompt == nil {
+            resolvedSys += " \(Self.mathToolRule) \(Self.latexRule)"
         }
 
         return PromptRouteResult(
