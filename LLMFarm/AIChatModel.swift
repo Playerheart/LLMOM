@@ -146,6 +146,11 @@ final class AIChatModel: ObservableObject {
     private var agenticProbeBuffer: String = ""
     private var pendingAgenticSearchQuery: String? = nil
 
+    // MARK: - Агент умного дома (Home Assistant / Wi-Fi / HomeKit)
+
+    private var smartHomeAgent: HomeAssistantAgent? = nil
+    private var lastSmartHomeConfigSignature: String = ""
+
     // MARK: - Инициализация
 
     public init() {
@@ -621,6 +626,14 @@ final class AIChatModel: ObservableObject {
             consumePendingStates: true
         )
 
+        // Перехват команд умного дома работает ТОЛЬКО если пользователь явно включил интеграцию AI (ha_ai_enabled)
+        if attachment == nil, UserDefaults.standard.bool(forKey: "ha_ai_enabled"), self.shouldRouteToSmartHome(query: trimmed) {
+            Task {
+                await self.dispatchSmartHomeIntent(rawQuery: trimmed)
+            }
+            return
+        }
+
         if self.chat?.model == nil || !self.model_loaded {
             if !self.modelConfig.isEmpty {
                 load_model_by_chat_name(
@@ -644,6 +657,169 @@ final class AIChatModel: ObservableObject {
                 appendUserBubble: false
             )
         }
+    }
+
+    // MARK: - Маршрутизация и выполнение команд умного дома
+
+    private func buildSmartHomeBackendFromDefaults() -> (backend: CompositeSmartHomeBackend, signature: String, hasAnySource: Bool) {
+        let defaults = UserDefaults.standard
+        let haEnabled = defaults.bool(forKey: "ha_enabled")
+        let haURLStr = (defaults.string(forKey: "ha_server_url") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let haToken = defaults.string(forKey: "ha_long_lived_token") ?? ""
+        let wifiEnabled = defaults.object(forKey: "wifi_direct_enabled") == nil ? true : defaults.bool(forKey: "wifi_direct_enabled")
+        let hkEnabled = defaults.bool(forKey: "homekit_enabled")
+
+        var backends: [SmartHomeBackend] = []
+        var hasCustomWiFi = false
+
+        if wifiEnabled {
+            if let data = defaults.data(forKey: "com.llmfarm.custom_wifi_devices_v1"),
+               let decoded = try? JSONDecoder().decode([CustomWiFiDeviceConfig].self, from: data),
+               !decoded.isEmpty {
+                hasCustomWiFi = true
+                backends.append(DirectWiFiAndShortcutsBackend(initialDevices: decoded))
+            }
+        }
+
+        var haActive = false
+        if haEnabled, let url = URL(string: haURLStr), !haToken.isEmpty {
+            haActive = true
+            backends.append(HomeAssistantRESTBackend(baseURL: url, longLivedToken: haToken))
+        }
+
+        if hkEnabled {
+            backends.append(AppleHomeKitBackend())
+        }
+
+        let sig = "\(haActive)|\(haURLStr)|\(haToken.hashValue)|\(hasCustomWiFi)|\(hkEnabled)"
+        return (CompositeSmartHomeBackend(backends: backends), sig, haActive || hasCustomWiFi || hkEnabled)
+    }
+
+    private func resolveSmartHomeAgent() -> HomeAssistantAgent? {
+        let built = buildSmartHomeBackendFromDefaults()
+        guard built.hasAnySource else { return nil }
+        guard let chatObj = self.chat else { return nil }
+
+        if let existing = self.smartHomeAgent, self.lastSmartHomeConfigSignature == built.signature {
+            return existing
+        }
+
+        let agent = HomeAssistantAgent(aiEngine: chatObj, backend: built.backend)
+        self.smartHomeAgent = agent
+        self.lastSmartHomeConfigSignature = built.signature
+        return agent
+    }
+
+    private func shouldRouteToSmartHome(query: String) -> Bool {
+        guard UserDefaults.standard.bool(forKey: "ha_ai_enabled") else { return false }
+        let built = buildSmartHomeBackendFromDefaults()
+        guard built.hasAnySource else { return false }
+        let lower = query.lowercased()
+
+        // 1. Проверяем прямые совпадения с названиями или комнатами уже загруженных устройств
+        if let agent = self.smartHomeAgent, !agent.cachedDevices.isEmpty {
+            for dev in agent.cachedDevices {
+                let dName = dev.name.lowercased()
+                let dRoom = dev.room.lowercased()
+                if (dName.count >= 3 && lower.contains(dName)) || (dRoom.count >= 3 && lower.contains(dRoom)) {
+                    return true
+                }
+            }
+        }
+
+        // 2. Проверяем триггерные фразы управления умным домом
+        let actionKeywords = [
+            "включи", "выключи", "вруби", "выруби", "погаси", "зажги", "переключи",
+            "яркость", "температур", "термостат", "кондиционер", "обогревател",
+            "шторы", "жалюзи", "розетк", "люстр", "торшер", "подсветк", "чайник", "увлажнител",
+            "turn on", "turn off", "switch on", "switch off", "dim", "brightness"
+        ]
+        return actionKeywords.contains(where: { lower.contains($0) })
+    }
+
+    private func dispatchSmartHomeIntent(rawQuery: String) async {
+        let built = buildSmartHomeBackendFromDefaults()
+        guard built.hasAnySource else { return }
+
+        let defaults = UserDefaults.standard
+        let customModelPath = defaults.string(forKey: "ha_dedicated_model_path") ?? ""
+        let autoUnloadSec = defaults.object(forKey: "ha_auto_unload_sec") as? Int ?? 30
+        let resolvedMicroPath: String
+        if !customModelPath.isEmpty, FileManager.default.fileExists(atPath: customModelPath) {
+            resolvedMicroPath = customModelPath
+        } else {
+            resolvedMicroPath = DedicatedSmartHomeEngine.availableCompactModels().first?.fullPath ?? ""
+        }
+
+        let generationID = UUID()
+        self.activeGenerationID = generationID
+        self.abortRequestedForCurrentGeneration = false
+        self.AI_typing += 1
+        self.action_button_icon = "stop.circle.fill"
+
+        var assistantMessage = Message(sender: .system, state: .predicting, text: "Выполняю команду умного дома...")
+        self.messages.append(assistantMessage)
+        VoiceAssistantManager.shared.beginStreamingSession(for: assistantMessage.id)
+
+        // Если активна тяжёлая модель чата и не задана принудительная микро-модель — используем её с откатом nPast;
+        // иначе запускаем изолированный энергосберегающий микро-движок без загрузки тяжёлого чата!
+        if let chatModel = self.chat?.model, self.model_loaded, customModelPath.isEmpty, let agent = resolveSmartHomeAgent() {
+            let savedNPast = chatModel.nPast
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                agent.handleUserRequest(rawQuery) { [weak self] command, executed in
+                    Task { @MainActor in
+                        guard let self = self else {
+                            continuation.resume()
+                            return
+                        }
+                        chatModel.rewindContext(toPos: savedNPast)
+                        self.finishSmartHomeTurn(command: command, executed: executed, assistantMessage: &assistantMessage)
+                        continuation.resume()
+                    }
+                }
+            }
+            return
+        }
+
+        guard !resolvedMicroPath.isEmpty else {
+            let errCmd = SmartHomeCommand(action: "chat_only", entity_id: "none", value: "none", reply: "Не найдена компактная модель для умного дома.")
+            finishSmartHomeTurn(command: errCmd, executed: false, assistantMessage: &assistantMessage)
+            return
+        }
+
+        let result = await DedicatedSmartHomeEngine.shared.executeVoiceOrTextCommand(
+            rawQuery,
+            modelPath: resolvedMicroPath,
+            backend: built.backend,
+            backendSignature: built.signature,
+            autoUnloadSeconds: autoUnloadSec
+        )
+        finishSmartHomeTurn(command: result.command, executed: result.executed, assistantMessage: &assistantMessage)
+    }
+
+    private func finishSmartHomeTurn(command: SmartHomeCommand, executed: Bool, assistantMessage: inout Message) {
+        self.activeGenerationID = nil
+        self.AI_typing = max(0, self.AI_typing - 1)
+        self.action_button_icon = "paperplane"
+
+        let replyText: String
+        if command.action == "chat_only" {
+            replyText = command.reply
+        } else if executed {
+            replyText = command.reply.isEmpty ? "Готово." : command.reply
+        } else {
+            replyText = command.reply.isEmpty
+                ? "Не удалось выполнить команду для устройства \(command.entity_id)."
+                : "\(command.reply) (устройство не ответило)"
+        }
+
+        assistantMessage.text = replyText
+        assistantMessage.state = .typed
+        if !self.messages.isEmpty {
+            self.messages[self.messages.count - 1] = assistantMessage
+        }
+        VoiceAssistantManager.shared.appendStreamingText(replyText, messageID: assistantMessage.id, isFinal: true)
+        ChatMemoryManager.shared.recordAssistantTurn(chatName: self.chat_name, text: replyText)
     }
 
     private func dispatchPreparedGeneration(
