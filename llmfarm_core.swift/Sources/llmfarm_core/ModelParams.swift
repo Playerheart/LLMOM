@@ -4,6 +4,10 @@ import llama
 public typealias ModelAndContextParams = ModelContextParams
 
 public struct ModelContextParams {
+    // Версия ядра llama.cpp для безопасной инвалидации бинарного KV-кэша (.kvbin)
+    public static let currentCoreVersion: String = "v1.2.0"
+    public var core_version: String = ModelContextParams.currentCoreVersion
+
     public var model_inference: String = "llama"
     public var context: Int32 = 4096
     public var n_batch: Int32 = 512
@@ -34,11 +38,12 @@ public struct ModelContextParams {
     public var clip_model_path: String? = nil
     public var lora_adapters: [[String: Any]] = []
 
-    // Speculative Decoding (Draft model / MTP)
+    // Speculative Decoding (Draft model / Native MTP)
     public var draft_model_path: String? = nil
     public var draft_n_max: Int32 = 4
     public var draft_p_min: Float = 0.75
     public var use_mtp: Bool = true
+    public var enable_native_mtp: Bool = false
 
     public var save_load_state: Bool = false
     public var state_dump_path: String = ""
@@ -67,6 +72,10 @@ public struct ModelSampleParams {
 
 public func get_model_context_param_by_config(_ config: [String: AnyObject]) -> ModelContextParams {
     var params = ModelContextParams()
+
+    if let val = config["core_version"] as? String, !val.isEmpty {
+        params.core_version = val
+    }
 
     if let val = config["model_inference"] as? String { params.model_inference = val }
     if let val = config["context"] as? Int32 { params.context = max(val, 512) }
@@ -164,6 +173,7 @@ public func get_model_context_param_by_config(_ config: [String: AnyObject]) -> 
     else if let dPMin = config["draft_p_min"] as? Float { params.draft_p_min = dPMin }
 
     if let useMtp = config["use_mtp"] as? Bool { params.use_mtp = useMtp }
+    if let nativeMtp = config["enable_native_mtp"] as? Bool { params.enable_native_mtp = nativeMtp }
 
     return params
 }
