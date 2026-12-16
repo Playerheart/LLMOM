@@ -285,8 +285,11 @@ struct ChatSettingsView: View {
         #endif
     }
 
+    /// ИСПРАВЛЕНО: models_previews — [Dictionary<String, String>], поэтому извлекаем file_name.
     private var availableDraftModels: [String] {
-        models_previews.filter { $0 != model_file_path && !$0.isEmpty }
+        models_previews
+            .compactMap { $0["file_name"] }
+            .filter { $0 != model_file_path && !$0.isEmpty }
     }
 
     private func applyDetectedPreset(for fileName: String, preserveManualThinking: Bool = false) {
@@ -321,7 +324,6 @@ struct ChatSettingsView: View {
         mirostat = preset.mirostat
         model_sampling = "temperature"
 
-        // При переключении тумблера enable_thinking сохраняем пользовательские настройки контекста, KV-кэша и MTP
         if preserveManualThinking {
             return
         }
@@ -398,7 +400,6 @@ struct ChatSettingsView: View {
         if !allowedKVCache.contains(kv_cache_type) {
             kv_cache_type = "Q8_0"
         }
-        // llama.cpp требует Flash Attention для квантованного V-кэша
         if kv_cache_type != "F16" && !flash_attn {
             flash_attn = true
         }
