@@ -12,7 +12,8 @@ enum MemoryMonitor {
     /// с учётом Increased Memory Limit на iOS.
     static func availableMemoryBytes() -> UInt64 {
         #if os(iOS)
-        return UInt64(os_proc_available_memory())
+        let available = os_proc_available_memory()
+        return available > 0 ? UInt64(available) : 0
         #else
         return ProcessInfo.processInfo.physicalMemory
         #endif
@@ -30,41 +31,58 @@ enum MemoryMonitor {
     }
 }
 
-let demo_model_name = "Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
+let demo_model_name = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+
+private func extractInt32(_ value: Any?) -> Int32? {
+    if let number = value as? NSNumber {
+        return number.int32Value
+    }
+    return value as? Int32
+}
+
+private func extractFloat(_ value: Any?) -> Float? {
+    if let number = value as? NSNumber {
+        return number.floatValue
+    }
+    if let doubleVal = value as? Double {
+        return Float(doubleVal)
+    }
+    return value as? Float
+}
 
 func parse_model_setting_template(template_path: String) -> ChatSettingsTemplate {
     var tmp_template: ChatSettingsTemplate = ChatSettingsTemplate()
     do {
         let data = try Data(contentsOf: URL(fileURLWithPath: template_path), options: .mappedIfSafe)
         let jsonResult = try JSONSerialization.jsonObject(with: data, options: .mutableLeaves)
-        guard let jsonResult_dict = jsonResult as? Dictionary<String, AnyObject> else {
+        guard let jsonResult_dict = jsonResult as? [String: Any] else {
             return tmp_template
         }
-        if let templateName = jsonResult_dict["template_name"] as? String {
+        if let templateName = jsonResult_dict["template_name"] as? String, !templateName.isEmpty {
             tmp_template.template_name = templateName
         } else {
-            tmp_template.template_name = (template_path as NSString).lastPathComponent
+            tmp_template.template_name = URL(fileURLWithPath: template_path).lastPathComponent
         }
         if let val = jsonResult_dict["model_inference"] as? String { tmp_template.inference = val }
         if let val = jsonResult_dict["skip_tokens"] as? String { tmp_template.skip_tokens = val }
         if let val = jsonResult_dict["prompt_format"] as? String { tmp_template.prompt_format = val }
         if let val = jsonResult_dict["reverse_prompt"] as? String { tmp_template.reverse_prompt = val }
-        if let val = jsonResult_dict["context"] as? Int32 { tmp_template.context = val }
+        if let val = extractInt32(jsonResult_dict["context"]) { tmp_template.context = val }
         if let val = jsonResult_dict["use_metal"] as? Bool { tmp_template.use_metal = val }
         if let val = jsonResult_dict["use_clip_metal"] as? Bool { tmp_template.use_clip_metal = val }
-        if let val = jsonResult_dict["n_batch"] as? Int32 { tmp_template.n_batch = val }
-        if let val = jsonResult_dict["numberOfThreads"] as? Int32 { tmp_template.numberOfThreads = val }
-        if let val = jsonResult_dict["temp"] as? Double { tmp_template.temp = Float(val) }
-        if let val = jsonResult_dict["top_k"] as? Int32 { tmp_template.top_k = val }
-        if let val = jsonResult_dict["top_p"] as? Double { tmp_template.top_p = Float(val) }
-        if let val = jsonResult_dict["min_p"] as? Double { tmp_template.min_p = Float(val) }
-        if let val = jsonResult_dict["repeat_penalty"] as? Double { tmp_template.repeat_penalty = Float(val) }
-        if let val = jsonResult_dict["repeat_last_n"] as? Int32 { tmp_template.repeat_last_n = val }
-        if let val = jsonResult_dict["mirostat"] as? Int32 { tmp_template.mirostat = val }
-        if let val = jsonResult_dict["mirostat_tau"] as? Double { tmp_template.mirostat_tau = Float(val) }
-        if let val = jsonResult_dict["mirostat_eta"] as? Double { tmp_template.mirostat_eta = Float(val) }
-        if let val = jsonResult_dict["tfs_z"] as? Double { tmp_template.tfs_z = Float(val) }
-        if let val = jsonResult_dict["typical_p"] as? Double { tmp_template.typical_p = Float(val) }
+        if let val = extractInt32(jsonResult_dict["n_batch"]) { tmp_template.n_batch = val }
+        if let val = extractInt32(jsonResult_dict["numberOfThreads"]) { tmp_template.numberOfThreads = val }
+        if let val = extractFloat(jsonResult_dict["temp"]) { tmp_template.temp = val }
+        if let val = extractInt32(jsonResult_dict["top_k"]) { tmp_template.top_k = val }
+        if let val = extractFloat(jsonResult_dict["top_p"]) { tmp_template.top_p = val }
+        if let val = extractFloat(jsonResult_dict["min_p"]) { tmp_template.min_p = val }
+        if let val = extractFloat(jsonResult_dict["repeat_penalty"]) { tmp_template.repeat_penalty = val }
+        if let val = extractInt32(jsonResult_dict["repeat_last_n"]) { tmp_template.repeat_last_n = val }
+        if let val = extractInt32(jsonResult_dict["mirostat"]) { tmp_template.mirostat = val }
+        if let val = extractFloat(jsonResult_dict["mirostat_tau"]) { tmp_template.mirostat_tau = val }
+        if let val = extractFloat(jsonResult_dict["mirostat_eta"]) { tmp_template.mirostat_eta = val }
+        if let val = extractFloat(jsonResult_dict["tfs_z"]) { tmp_template.tfs_z = val }
+        if let val = extractFloat(jsonResult_dict["typical_p"]) { tmp_template.typical_p = val }
         if let val = jsonResult_dict["grammar"] as? String { tmp_template.grammar = val }
         if let val = jsonResult_dict["add_bos_token"] as? Bool { tmp_template.add_bos_token = val }
         if let val = jsonResult_dict["add_eos_token"] as? Bool { tmp_template.add_eos_token = val }
@@ -190,7 +208,7 @@ public func deleteChats(_ chats: [Dictionary<String, String>]) -> Bool {
             return false
         }
         let destinationURL = documentsPath.appendingPathComponent("chats")
-        
+
         for chat in chats {
             if let chatFile = chat["chat"] {
                 let path = destinationURL.appendingPathComponent(chatFile)
@@ -211,7 +229,7 @@ public func removeFile(_ files: [Dictionary<String, String>], dest: String = "mo
             return false
         }
         let destinationURL = documentsPath.appendingPathComponent(dest)
-        
+
         for file in files {
             if let fileName = file["file_name"] {
                 let path = destinationURL.appendingPathComponent(fileName)
@@ -262,7 +280,7 @@ public func create_demo_chat() {
         }
         let destinationURL = documentsPath.appendingPathComponent("chats")
         try FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true, attributes: nil)
-        FileManager.default.secureCopyItem(at: URL(fileURLWithPath: demo_chat_res_path), to: URL(fileURLWithPath: destinationURL.path + "/demo_chat.json"))
+        try FileManager.default.secureCopyItem(at: URL(fileURLWithPath: demo_chat_res_path), to: URL(fileURLWithPath: destinationURL.path + "/demo_chat.json"))
     } catch {
         print(error)
     }
@@ -293,11 +311,11 @@ public func get_chats_list() -> [Dictionary<String, String>]? {
                 var model = ""
                 var message = ""
                 var m_size: UInt64 = 0
-                
+
                 if let inf = info["model_inference"] as? String {
                     message = inf
                 }
-                if let ctx = info["context"] as? Int32 {
+                if let ctx = extractInt32(info["context"]) {
                     message += " ctx:" + ctx.description
                 }
                 if let mdl = info["model"] as? String {
@@ -309,7 +327,7 @@ public func get_chats_list() -> [Dictionary<String, String>]? {
                 if let clip = info["clip_model"] as? String, clip.hasSuffix(".gguf") {
                     mmodal = "1"
                 }
-                
+
                 let tmp_chat_info = [
                     "title": title,
                     "icon": icon,
@@ -382,7 +400,7 @@ public func getFileListByExts(dir: String = "models", exts: [String]) -> [Dictio
         if dir == "models" {
             res.append(["icon": "shippingbox.fill", "file_name": "[DEMO].gguf", "description": ""])
         }
-        
+
         for modelfile in files {
             for ext in exts {
                 if modelfile.lastPathComponent.hasSuffix(ext) {
@@ -449,9 +467,7 @@ func CreateChat(_ in_options: Dictionary<String, Any>, edit_chat_dialog: Bool = 
     do {
         var options: Dictionary<String, Any> = [:]
         for (key, value) in in_options {
-            if !save_as_template {
-                options[key] = value
-            } else if !exclude_from_settings_template_keys.contains(key) {
+            if !save_as_template || !exclude_from_settings_template_keys.contains(key) {
                 options[key] = value
             }
         }
@@ -464,15 +480,14 @@ func CreateChat(_ in_options: Dictionary<String, Any>, edit_chat_dialog: Bool = 
         let destinationURL = documentsPath.appendingPathComponent(target_dir)
         try fileManager.createDirectory(at: destinationURL, withIntermediateDirectories: true, attributes: nil)
         let salt = "_" + String(Int(Date().timeIntervalSince1970))
-        var fname = ""
-        if edit_chat_dialog {
+        let titleStr = (options["title"] as? String) ?? "Chat"
+        let fname: String
+        if save_as_template {
+            fname = chat_name.isEmpty ? (titleStr + salt + ".json") : chat_name
+        } else if edit_chat_dialog {
             fname = chat_name
         } else {
-            let titleStr = (options["title"] as? String) ?? "Chat"
             fname = titleStr + salt + ".json"
-        }
-        if save_as_template {
-            fname = chat_name
         }
         let path = destinationURL.appendingPathComponent(fname)
         try jsonData.write(to: path)
@@ -724,14 +739,14 @@ func clear_chat_history(_ messages_raw: [Message], _ fname: String) {
     save_chat_history(messages_raw, fname)
 }
 
-struct InputDoument: FileDocument {
+struct InputDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.plainText] }
     var input: String
-    
+
     init(input: String) {
         self.input = input
     }
-    
+
     init(configuration: FileDocumentReadConfiguration) throws {
         guard let data = configuration.file.regularFileContents,
               let string = String(data: data, encoding: .utf8)
@@ -740,7 +755,7 @@ struct InputDoument: FileDocument {
         }
         input = string
     }
-    
+
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         return FileWrapper(regularFileWithContents: input.data(using: .utf8) ?? Data())
     }
