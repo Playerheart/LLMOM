@@ -736,7 +736,7 @@ public final class DedicatedSmartHomeEngine: ObservableObject {
         if let bundlePath = Bundle.main.path(
             forResource: "Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004",
             ofType: "gguf"
-        ) {
+        if let bundlePath = get_path_by_short_name("[DEMO].gguf", dest: "models") {
             let size = (try? fm.attributesOfItem(atPath: bundlePath)[.size] as? Int64) ?? 0
             found.append(("Qwen2.5-0.5B (Встроенная)", bundlePath, Int(size / 1_048_576)))
         }
