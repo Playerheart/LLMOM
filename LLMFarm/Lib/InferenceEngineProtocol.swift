@@ -1,4 +1,5 @@
 import Foundation
+import llmfarm_core
 
 // MARK: - Общий протокол инференса (локальный LLaMa + удалённый llama-server)
 
@@ -197,6 +198,13 @@ public final class RemoteLlamaServerEngine: InferenceEngineProtocol {
         if !key.isEmpty {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
+    }
+
+    private func appendHistoryTurn(user: String, assistant: String) {
+        historyLock.lock()
+        conversationHistory.append(["role": "user", "content": user])
+        conversationHistory.append(["role": "assistant", "content": assistant])
+        historyLock.unlock()
     }
 
     /// Проверяет доступность сервера (`GET /health`) и возвращает задержку в миллисекундах.
@@ -410,10 +418,7 @@ public final class RemoteLlamaServerEngine: InferenceEngineProtocol {
                 }
 
                 if !fullResponse.isEmpty {
-                    self.historyLock.lock()
-                    self.conversationHistory.append(["role": "user", "content": prompt])
-                    self.conversationHistory.append(["role": "assistant", "content": fullResponse])
-                    self.historyLock.unlock()
+                    self.appendHistoryTurn(user: prompt, assistant: fullResponse)
                 }
             } catch {
                 // Ошибки сети/отмены возвращают накопленный текст (или пустую строку для автофоллбэка)
