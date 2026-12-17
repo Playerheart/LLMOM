@@ -9,6 +9,67 @@ import MatterSupport
 #endif
 
 // MARK: - Модели событий и обнаруженных устройств
+
+public struct LocalWebhookEvent: Identifiable, Sendable {
+    public let id = UUID()
+    public let timestamp: Date
+    public let path: String
+    public let method: String
+    public let payload: String
+
+    public init(timestamp: Date = Date(), path: String, method: String, payload: String) {
+        self.timestamp = timestamp
+        self.path = path
+        self.method = method
+        self.payload = payload
+    }
+}
+
+public struct DiscoveredLANDevice: Identifiable, Equatable, Sendable {
+    public enum DeviceBrand: String, CaseIterable, Identifiable, Sendable {
+        case shelly = "shelly"
+        case yeelight = "yeelight"
+        case wled = "wled"
+        case hue = "hue"
+
+        public var id: String { rawValue }
+
+        public var bonjourService: String {
+            switch self {
+            case .shelly: return "_shelly._tcp."
+            case .yeelight: return "_yeelight._tcp."
+            case .wled: return "_wled._tcp."
+            case .hue: return "_hue._tcp."
+            }
+        }
+    }
+
+    public let id: String
+    public let brand: DeviceBrand
+    public let name: String
+    public let host: String?
+    public let port: UInt16?
+    public let txtRecord: [String: String]
+
+    public init(
+        id: String,
+        brand: DeviceBrand,
+        name: String,
+        host: String?,
+        port: UInt16?,
+        txtRecord: [String: String] = [:]
+    ) {
+        self.id = id
+        self.brand = brand
+        self.name = name
+        self.host = host
+        self.port = port
+        self.txtRecord = txtRecord
+    }
+}
+
+// MARK: - 1. Встроенный локальный HTTP-приёмник событий и OpenAI-совместимый LLM-сервер
+
 /// Встроенный локальный HTTP-приёмник событий и OpenAI-совместимый LLM-сервер (`/v1/chat/completions`, `/v1/models`).
 /// Работает на указанном порту (по умолчанию 8080) только пока приложение активно.
 @MainActor
@@ -85,7 +146,9 @@ public final class LocalBrokerServer: ObservableObject {
             }
 
             newListener.newConnectionHandler = { [weak self] connection in
-                self?.handleConnection(connection)
+                Task { @MainActor [weak self] in
+                    self?.handleConnection(connection)
+                }
             }
 
             self.listener = newListener
@@ -351,8 +414,9 @@ public final class DirectDeviceDiscovery: ObservableObject {
 
             let browser = NWBrowser(for: descriptor, using: params)
             browser.browseResultsChangedHandler = { [weak self] results, _ in
-                guard let self else { return }
-                self.processResults(results, for: brand)
+                Task { @MainActor [weak self] in
+                    self?.processResults(results, for: brand)
+                }
             }
 
             browser.start(queue: queue)
