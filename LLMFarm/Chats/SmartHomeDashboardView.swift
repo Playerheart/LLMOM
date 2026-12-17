@@ -82,6 +82,7 @@ struct SmartHomeDashboardView: View {
     @AppStorage("ha_ai_enabled") private var haAIEnabled: Bool = false
     @AppStorage("ha_dedicated_model_path") private var haDedicatedModelPath: String = ""
     @AppStorage("ha_auto_unload_sec") private var haAutoUnloadSec: Int = 30
+    @AppStorage("ha_inference_mode") private var haInferenceModeRaw: String = InferenceBackendKind.local.rawValue
 
     // Гиковские параметры
     @AppStorage("ha_http_timeout") private var httpTimeout: Double = 6.0
@@ -125,6 +126,14 @@ struct SmartHomeDashboardView: View {
             return devices
         }
         return devices.filter { $0.room == selectedRoom }
+    }
+
+    private var activeInferenceBadge: String {
+        switch InferenceBackendKind(rawValue: haInferenceModeRaw) ?? .local {
+        case .local: return "📱"
+        case .remote: return "🖥️"
+        case .auto: return "⚡"
+        }
     }
 
     var body: some View {
@@ -242,6 +251,7 @@ struct SmartHomeDashboardView: View {
                     haAIEnabled: $haAIEnabled,
                     haDedicatedModelPath: $haDedicatedModelPath,
                     haAutoUnloadSec: $haAutoUnloadSec,
+                    haInferenceModeRaw: $haInferenceModeRaw,
                     discovery: discovery,
                     onApply: {
                         if !haAIEnabled {
@@ -304,6 +314,13 @@ struct SmartHomeDashboardView: View {
     private var aiQuickCommandBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
+                Text(activeInferenceBadge)
+                    .font(.caption)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color(.tertiarySystemFill))
+                    .clipShape(Capsule())
+
                 Image(systemName: microEngine.isModelLoaded ? "bolt.fill" : "sparkles")
                     .foregroundStyle(microEngine.isModelLoaded ? .green : .orange)
                     .font(.subheadline.weight(.semibold))
@@ -691,6 +708,165 @@ private struct SmartDeviceTile: View {
     }
 }
 
+// MARK: - Компактный Zero-UI индикатор статуса и пинга удалённого сервера
+
+private struct RemoteServerPingRow: View {
+    @State private var isChecking = false
+    @State private var isReachable: Bool? = nil
+    @State private var latencyMs: Int? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 8, height: 8)
+
+            Text(statusText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            if isChecking {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Button("Проверить") {
+                    Task { await runPing() }
+                }
+                .font(.caption.weight(.medium))
+            }
+        }
+        .task { await runPing() }
+    }
+
+    private var statusColor: Color {
+        guard let ok = isReachable else { return .secondary }
+        return ok ? .green : .orange
+    }
+
+    private var statusText: String {
+        guard let ok = isReachable else { return "Проверка домашнего сервера..." }
+        if ok {
+            return latencyMs.map { "Сервер доступен (\($0) мс)" } ?? "Сервер доступен"
+        }
+        return "Недоступен — работает на iPhone"
+    }
+
+    private func runPing() async {
+        isChecking = true
+        let engine = RemoteLlamaServerEngine(config: .load())
+        let result = await engine.pingHealth(timeout: 2.0)
+        isReachable = result.isReachable
+        latencyMs = result.latencyMs
+        isChecking = false
+    }
+}
+
+// MARK: - Продвинутая секция Remote llama-server в инженерной панели (terminal)
+
+private struct GeekRemoteLlamaServerSection: View {
+    @State private var config: RemoteLlamaServerConfig = .load()
+    @State private var availableModels: [String] = []
+    @State private var isLoadingModels = false
+    @State private var isBenchmarking = false
+    @State private var benchmarkStatus: String = ""
+
+    var body: some View {
+        Section("Remote llama-server (LAN / Tailscale)") {
+            TextField("Base URL (http://192.168.1.100:8080)", text: $config.baseURLString)
+                .font(.system(.footnote, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onChange(of: config.baseURLString) { _ in config.save() }
+
+            SecureField("Bearer API Key (необязательно)", text: $config.apiKey)
+                .font(.system(.footnote, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onChange(of: config.apiKey) { _ in config.save() }
+
+            Toggle("Доверять локальным HTTPS / Tailscale", isOn: $config.allowInsecureLocalHTTPS)
+                .onChange(of: config.allowInsecureLocalHTTPS) { _ in config.save() }
+
+            Toggle("Автофоллбэк на локальную модель", isOn: $config.autoFallbackToLocal)
+                .onChange(of: config.autoFallbackToLocal) { _ in config.save() }
+
+            Stepper("Таймаут: \(Int(config.requestTimeout)) с", value: $config.requestTimeout, in: 2...120)
+                .onChange(of: config.requestTimeout) { _ in config.save() }
+
+            if !availableModels.isEmpty {
+                Picker("Модель (service mode)", selection: $config.modelName) {
+                    Text("По умолчанию на сервере").tag("")
+                    ForEach(availableModels, id: \.self) { modelId in
+                        Text(modelId).tag(modelId)
+                    }
+                }
+                .onChange(of: config.modelName) { _ in config.save() }
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    Task { await loadModels() }
+                } label: {
+                    if isLoadingModels {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Список моделей", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .buttonStyle(.borderless)
+
+                Spacer()
+
+                Button {
+                    Task { await runBenchmark() }
+                } label: {
+                    if isBenchmarking {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Проверить скорость", systemImage: "speedometer")
+                    }
+                }
+                .buttonStyle(.borderless)
+            }
+
+            if !benchmarkStatus.isEmpty {
+                Text(benchmarkStatus)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func loadModels() async {
+        isLoadingModels = true
+        config.save()
+        let engine = RemoteLlamaServerEngine(config: config)
+        let list = await engine.fetchAvailableModels()
+        availableModels = list
+        if config.modelName.isEmpty, let first = list.first {
+            config.modelName = first
+            config.save()
+        }
+        isLoadingModels = false
+    }
+
+    private func runBenchmark() async {
+        isBenchmarking = true
+        benchmarkStatus = "Тестирование..."
+        config.save()
+        let engine = RemoteLlamaServerEngine(config: config)
+        let res = await engine.runQuickBenchmark()
+        if res.ok {
+            benchmarkStatus = String(format: "OK | TTFT: %d мс | Скорость: %.1f tok/s", res.ttftMs, res.tokensPerSec)
+        } else {
+            benchmarkStatus = "Ошибка: сервер недоступен или пустой ответ."
+        }
+        isBenchmarking = false
+    }
+}
+
 // MARK: - Простая шторка подключения (Zero-Config + тумблер AI, по шестерёнке)
 
 private struct ZeroUIConnectionSheet: View {
@@ -704,6 +880,7 @@ private struct ZeroUIConnectionSheet: View {
     @Binding var haAIEnabled: Bool
     @Binding var haDedicatedModelPath: String
     @Binding var haAutoUnloadSec: Int
+    @Binding var haInferenceModeRaw: String
 
     @ObservedObject var discovery: HomeAssistantDiscovery
     let onApply: () -> Void
@@ -717,17 +894,30 @@ private struct ZeroUIConnectionSheet: View {
                     Toggle(NSLocalizedString("ha.conn.ai.toggle", comment: ""), isOn: $haAIEnabled.animation())
 
                     if haAIEnabled {
-                        Picker(NSLocalizedString("ha.conn.ai.modelPicker", comment: ""), selection: $haDedicatedModelPath) {
-                            Text(NSLocalizedString("ha.conn.ai.modelAuto", comment: "")).tag("")
-                            ForEach(compactModels, id: \.fullPath) { item in
-                                Text("\(item.fileName) (\(item.sizeMB) MB)").tag(item.fullPath)
-                            }
+                        Picker("Где думать ассистенту", selection: $haInferenceModeRaw) {
+                            Text("📱 На iPhone").tag(InferenceBackendKind.local.rawValue)
+                            Text("🖥️ Домашний сервер").tag(InferenceBackendKind.remote.rawValue)
+                            Text("⚡ Авто").tag(InferenceBackendKind.auto.rawValue)
+                        }
+                        .pickerStyle(.segmented)
+
+                        if haInferenceModeRaw != InferenceBackendKind.local.rawValue {
+                            RemoteServerPingRow()
                         }
 
-                        Picker(NSLocalizedString("ha.conn.ai.unloadPicker", comment: ""), selection: $haAutoUnloadSec) {
-                            Text(NSLocalizedString("ha.conn.ai.unload8", comment: "")).tag(8)
-                            Text(NSLocalizedString("ha.conn.ai.unload30", comment: "")).tag(30)
-                            Text(NSLocalizedString("ha.conn.ai.unload120", comment: "")).tag(120)
+                        if haInferenceModeRaw != InferenceBackendKind.remote.rawValue {
+                            Picker(NSLocalizedString("ha.conn.ai.modelPicker", comment: ""), selection: $haDedicatedModelPath) {
+                                Text(NSLocalizedString("ha.conn.ai.modelAuto", comment: "")).tag("")
+                                ForEach(compactModels, id: \.fullPath) { item in
+                                    Text("\(item.fileName) (\(item.sizeMB) MB)").tag(item.fullPath)
+                                }
+                            }
+
+                            Picker(NSLocalizedString("ha.conn.ai.unloadPicker", comment: ""), selection: $haAutoUnloadSec) {
+                                Text(NSLocalizedString("ha.conn.ai.unload8", comment: "")).tag(8)
+                                Text(NSLocalizedString("ha.conn.ai.unload30", comment: "")).tag(30)
+                                Text(NSLocalizedString("ha.conn.ai.unload120", comment: "")).tag(120)
+                            }
                         }
                     }
                 } header: {
@@ -882,6 +1072,8 @@ private struct GeekSmartHomeSettingsSheet: View {
                     }
                 }
 
+                GeekRemoteLlamaServerSection()
+
                 Section(NSLocalizedString("ha.geek.network.section", comment: "")) {
                     TextField("Base URL (LAN / Tailscale)", text: $haServerURL)
                         .font(.system(.footnote, design: .monospaced))
@@ -956,6 +1148,14 @@ private struct GeekSmartHomeSettingsSheet: View {
                                 TextField("turn_off URL", text: Binding(
                                     get: { dev.turnOffURL ?? "" },
                                     set: { dev.turnOffURL = $0.isEmpty ? nil : $0 }
+                                ))
+                                .font(.system(size: 11, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+
+                                TextField("status URL", text: Binding(
+                                    get: { dev.statusURL ?? "" },
+                                    set: { dev.statusURL = $0.isEmpty ? nil : $0 }
                                 ))
                                 .font(.system(size: 11, design: .monospaced))
                                 .textInputAutocapitalization(.never)
@@ -1111,7 +1311,8 @@ private struct ZeroUIAddDeviceSheet: View {
                 domain: "switch",
                 turnOnURL: "http://\(cleanIP)/relay/0?turn=on",
                 turnOffURL: "http://\(cleanIP)/relay/0?turn=off",
-                toggleURL: "http://\(cleanIP)/relay/0?turn=toggle"
+                toggleURL: "http://\(cleanIP)/relay/0?turn=toggle",
+                statusURL: "http://\(cleanIP)/relay/0"
             )
         case .tasmota:
             return CustomWiFiDeviceConfig(
@@ -1121,7 +1322,8 @@ private struct ZeroUIAddDeviceSheet: View {
                 domain: "switch",
                 turnOnURL: "http://\(cleanIP)/cm?cmnd=Power%20On",
                 turnOffURL: "http://\(cleanIP)/cm?cmnd=Power%20Off",
-                toggleURL: "http://\(cleanIP)/cm?cmnd=Power%20Toggle"
+                toggleURL: "http://\(cleanIP)/cm?cmnd=Power%20Toggle",
+                statusURL: "http://\(cleanIP)/cm?cmnd=Power"
             )
         case .wled:
             return CustomWiFiDeviceConfig(
