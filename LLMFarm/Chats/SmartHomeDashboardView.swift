@@ -755,7 +755,7 @@ private struct RemoteServerPingRow: View {
 
     private func runPing() async {
         isChecking = true
-        let engine = RemoteLlamaServerEngine(config: .load())
+        let engine = RemoteLlamaServerEngine(config: RemoteLlamaServerConfig.load())
         let result = await engine.pingHealth(timeout: 2.0)
         isReachable = result.isReachable
         latencyMs = result.latencyMs
