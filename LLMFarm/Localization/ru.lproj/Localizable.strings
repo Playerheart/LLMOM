@@ -330,6 +330,11 @@
 "ha.conn.protocols.header" = "Локальные протоколы";
 "ha.conn.protocols.wifiDirect" = "Прямой Wi-Fi и Команды";
 "ha.conn.protocols.homeKit" = "Apple HomeKit";
+"ha.conn.localServer.header" = "Локальный сервер";
+"ha.conn.localServer.toggle" = "Локальный сервер на iPhone";
+"ha.conn.localServer.port" = "Порт";
+"ha.conn.localServer.address" = "Адрес";
+"ha.conn.localServer.footer" = "Доступны /health, /v1/models и POST /v1/chat/completions. Экран не гаснет, пока сервер запущен.";
 "ha.geek.title" = "Инженерный режим";
 "ha.geek.apply" = "Применить";
 "ha.geek.microEngine.section" = "AI Микро-движок HA (Изолированный)";
