@@ -426,20 +426,10 @@ final class AIChatModel: ObservableObject {
         let resolvedPath: String
         if FileManager.default.fileExists(atPath: rawModelFile) {
             resolvedPath = rawModelFile
-        } else if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
-                  FileManager.default.fileExists(atPath: docs.appendingPathComponent("models").appendingPathComponent(rawModelFile).path) {
+        } else if let helperPath = get_path_by_short_name(rawModelFile, dest: "models") {
+            resolvedPath = helperPath
+        } else if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             resolvedPath = docs.appendingPathComponent("models").appendingPathComponent(rawModelFile).path
-        } else if let bundlePath = Bundle.main.path(
-            forResource: URL(fileURLWithPath: rawModelFile).deletingPathExtension().lastPathComponent,
-            ofType: URL(fileURLWithPath: rawModelFile).pathExtension.isEmpty ? nil : URL(fileURLWithPath: rawModelFile).pathExtension
-        ) {
-            resolvedPath = bundlePath
-        } else if rawModelFile.contains("DEMO"),
-                  let demoPath = Bundle.main.path(
-                    forResource: "Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004",
-                    ofType: "gguf"
-                  ) {
-            resolvedPath = demoPath
         } else {
             resolvedPath = rawModelFile
         }
