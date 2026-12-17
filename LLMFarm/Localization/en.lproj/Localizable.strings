@@ -330,6 +330,11 @@
 "ha.conn.protocols.header" = "Local Protocols";
 "ha.conn.protocols.wifiDirect" = "Direct Wi-Fi & Shortcuts";
 "ha.conn.protocols.homeKit" = "Apple HomeKit";
+"ha.conn.localServer.header" = "Local Server";
+"ha.conn.localServer.toggle" = "Local server on iPhone";
+"ha.conn.localServer.port" = "Port";
+"ha.conn.localServer.address" = "Address";
+"ha.conn.localServer.footer" = "Endpoints /health, /v1/models and POST /v1/chat/completions are available. The screen stays awake while the server is running.";
 "ha.geek.title" = "Developer Mode";
 "ha.geek.apply" = "Apply";
 "ha.geek.microEngine.section" = "HA AI Micro-Engine (Isolated)";
