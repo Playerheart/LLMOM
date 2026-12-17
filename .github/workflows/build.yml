@@ -139,6 +139,13 @@ jobs:
           /usr/libexec/PlistBuddy -c "Delete :LSApplicationQueriesSchemes" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes:0 string shortcuts" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Delete :NSBonjourServices" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _home-assistant._tcp." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:1 string _shelly._tcp." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:2 string _yeelight._tcp." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:3 string _wled._tcp." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:4 string _hue._tcp." "$PLIST"
 
       - name: Prepare demo model and stubs
         run: |
@@ -310,6 +317,13 @@ jobs:
           /usr/libexec/PlistBuddy -c "Delete :LSApplicationQueriesSchemes" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes:0 string shortcuts" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Delete :NSBonjourServices" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _home-assistant._tcp." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:1 string _shelly._tcp." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:2 string _yeelight._tcp." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:3 string _wled._tcp." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:4 string _hue._tcp." "$PLIST"
           ACTUAL_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST" 2>/dev/null || echo "")
           ACTUAL_BUNDLE_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST" 2>/dev/null || echo "")
           echo "=== Итоговая версия в .app: Short=${ACTUAL_SHORT_VER}, Bundle=${ACTUAL_BUNDLE_VER}, Core=${CORE_TAG} ==="
