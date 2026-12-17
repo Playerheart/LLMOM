@@ -885,6 +885,8 @@ private struct ZeroUIConnectionSheet: View {
     @ObservedObject var discovery: HomeAssistantDiscovery
     let onApply: () -> Void
 
+    @ObservedObject private var localServer = LocalBrokerServer.shared
+    @State private var localServerPort: String = "8080"
     @State private var compactModels: [(fileName: String, fullPath: String, sizeMB: Int)] = []
 
     var body: some View {
@@ -977,6 +979,51 @@ private struct ZeroUIConnectionSheet: View {
                     Toggle(NSLocalizedString("ha.conn.protocols.homeKit", comment: ""), isOn: $homeKitEnabled)
                 } header: {
                     Text(NSLocalizedString("ha.conn.protocols.header", comment: ""))
+                }
+
+                Section {
+                    Toggle("Локальный сервер на iPhone", isOn: Binding(
+                        get: { localServer.isRunning },
+                        set: { shouldRun in
+                            if shouldRun {
+                                let port = UInt16(localServerPort) ?? 8080
+                                localServer.start(port: port)
+                            } else {
+                                localServer.stop()
+                            }
+                        }
+                    ))
+
+                    if !localServer.isRunning {
+                        HStack {
+                            Text("Порт")
+                            Spacer()
+                            TextField("8080", text: $localServerPort)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .font(.system(.footnote, design: .monospaced))
+                                .frame(width: 80)
+                        }
+                    } else if !localServer.serverAddress.isEmpty {
+                        HStack {
+                            Text("Адрес")
+                            Spacer()
+                            Text(localServer.serverAddress)
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundStyle(.green)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    if let err = localServer.lastError {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Локальный сервер")
+                } footer: {
+                    Text("Доступны /health, /v1/models и POST /v1/chat/completions. Экран не гаснет, пока сервер запущен.")
                 }
             }
             .navigationTitle(NSLocalizedString("ha.conn.title", comment: ""))
