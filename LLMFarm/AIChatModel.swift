@@ -426,8 +426,20 @@ final class AIChatModel: ObservableObject {
         let resolvedPath: String
         if FileManager.default.fileExists(atPath: rawModelFile) {
             resolvedPath = rawModelFile
-        } else if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+        } else if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+                  FileManager.default.fileExists(atPath: docs.appendingPathComponent("models").appendingPathComponent(rawModelFile).path) {
             resolvedPath = docs.appendingPathComponent("models").appendingPathComponent(rawModelFile).path
+        } else if let bundlePath = Bundle.main.path(
+            forResource: URL(fileURLWithPath: rawModelFile).deletingPathExtension().lastPathComponent,
+            ofType: URL(fileURLWithPath: rawModelFile).pathExtension.isEmpty ? nil : URL(fileURLWithPath: rawModelFile).pathExtension
+        ) {
+            resolvedPath = bundlePath
+        } else if rawModelFile.contains("DEMO"),
+                  let demoPath = Bundle.main.path(
+                    forResource: "Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004",
+                    ofType: "gguf"
+                  ) {
+            resolvedPath = demoPath
         } else {
             resolvedPath = rawModelFile
         }
@@ -450,6 +462,11 @@ final class AIChatModel: ObservableObject {
         var sanitizedConfig = config
         if sanitizedConfig["context"] == nil { sanitizedConfig["context"] = preset.recommendedContext as AnyObject }
         if sanitizedConfig["kv_cache_type"] == nil { sanitizedConfig["kv_cache_type"] = preset.kvCacheType as AnyObject }
+        if self.model_name.contains("DEMO") || rawModelFile.contains("DEMO") {
+            sanitizedConfig["context"] = 4096 as AnyObject
+            sanitizedConfig["flash_attn"] = false as AnyObject
+            sanitizedConfig["kv_cache_type"] = "F16" as AnyObject
+        }
         #if os(iOS)
         sanitizedConfig["mlock"] = false as AnyObject
         if let ubatch = sanitizedConfig["n_ubatch"] as? Int, ubatch > 256 {
