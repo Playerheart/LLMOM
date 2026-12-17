@@ -147,17 +147,12 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:3 string _wled._tcp." "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:4 string _hue._tcp." "$PLIST"
 
-      - name: Prepare demo model and stubs
+      - name: Prepare demo model
         run: |
-          MODEL_PATH="LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00001-of-00004.gguf"
-          echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M под именем Pythia-00001 ==="
-          curl -L --retry 3 --fail -o "$MODEL_PATH" "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
-          ls -lh "$MODEL_PATH"
-          echo "=== Создаём пустые заглушки для частей 2-4 ==="
-          touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00002-of-00004.gguf"
-          touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00003-of-00004.gguf"
-          touch "LLMFarm/Settings/Pythia410m-V0-Instruct.Q6_K_split.gguf-00004-of-00004.gguf"
-          SIZE=$(stat -f%z "$MODEL_PATH" 2>/dev/null || stat -c%s "$MODEL_PATH")
+          echo "=== Скачиваем Qwen2.5-0.5B-Instruct Q4_K_M ==="
+          curl -L --retry 3 --fail -o "LLMFarm/Settings/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf?download=true"
+          ls -lh "LLMFarm/Settings/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+          SIZE=$(stat -f%z "LLMFarm/Settings/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" 2>/dev/null || stat -c%s "LLMFarm/Settings/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
           if [ "$SIZE" -lt 100000000 ]; then
             echo "ОШИБКА: файл меньше 100 МБ"
             exit 1
@@ -280,11 +275,18 @@ jobs:
             xcode_build.log
           if-no-files-found: ignore
 
-      - name: Inject localizations and permissions into .app
+      - name: Inject localizations, demo model and permissions into .app
         run: |
           APP_PATH=$(find ./build/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -1)
           if [ -z "$APP_PATH" ]; then
             echo "ОШИБКА: .app не найден"
+            exit 1
+          fi
+          if [ -f "LLMFarm/Settings/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
+            cp -f "LLMFarm/Settings/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" "$APP_PATH/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+            echo "=== Демо-модель Qwen2.5-0.5B-Instruct-Q4_K_M.gguf скопирована в .app ==="
+          else
+            echo "ОШИБКА: Qwen2.5-0.5B-Instruct-Q4_K_M.gguf не найдена!"
             exit 1
           fi
           rm -f "$APP_PATH/Localizable.loctable"
