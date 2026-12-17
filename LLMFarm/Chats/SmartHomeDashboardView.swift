@@ -982,7 +982,7 @@ private struct ZeroUIConnectionSheet: View {
                 }
 
                 Section {
-                    Toggle("Локальный сервер на iPhone", isOn: Binding(
+                    Toggle(NSLocalizedString("ha.conn.localServer.toggle", comment: ""), isOn: Binding(
                         get: { localServer.isRunning },
                         set: { shouldRun in
                             if shouldRun {
@@ -996,7 +996,7 @@ private struct ZeroUIConnectionSheet: View {
 
                     if !localServer.isRunning {
                         HStack {
-                            Text("Порт")
+                            Text(NSLocalizedString("ha.conn.localServer.port", comment: ""))
                             Spacer()
                             TextField("8080", text: $localServerPort)
                                 .keyboardType(.numberPad)
@@ -1006,7 +1006,7 @@ private struct ZeroUIConnectionSheet: View {
                         }
                     } else if !localServer.serverAddress.isEmpty {
                         HStack {
-                            Text("Адрес")
+                            Text(NSLocalizedString("ha.conn.localServer.address", comment: ""))
                             Spacer()
                             Text(localServer.serverAddress)
                                 .font(.system(.footnote, design: .monospaced))
@@ -1021,9 +1021,9 @@ private struct ZeroUIConnectionSheet: View {
                             .foregroundStyle(.red)
                     }
                 } header: {
-                    Text("Локальный сервер")
+                    Text(NSLocalizedString("ha.conn.localServer.header", comment: ""))
                 } footer: {
-                    Text("Доступны /health, /v1/models и POST /v1/chat/completions. Экран не гаснет, пока сервер запущен.")
+                    Text(NSLocalizedString("ha.conn.localServer.footer", comment: ""))
                 }
             }
             .navigationTitle(NSLocalizedString("ha.conn.title", comment: ""))
