@@ -156,11 +156,49 @@ public final class RemoteLlamaServerEngine: InferenceEngineProtocol {
         didSet { rebuildSession() }
     }
 
+    private var session: URLSession!
+    private var delegate: RemoteLocalHTTPSDelegate!
+    private var conversationHistory: [[String: String]] = []
+    private let historyLock = NSLock()
+    private var activeTask: Task<Void, Never>? = nil
+
+    public var isReady: Bool {
+        config.normalizedBaseURL != nil
+    }
+
     public var displayName: String {
         if !config.modelName.isEmpty {
             return config.modelName
         }
         return config.normalizedBaseURL?.host ?? "Remote llama-server"
+    }
+
+    public init(
+        config: RemoteLlamaServerConfig = .load(),
+        contextParams: ModelContextParams = ModelContextParams(),
+        sampleParams: ModelSampleParams = ModelSampleParams()
+    ) {
+        self.config = config
+        self.contextParams = contextParams
+        self.sampleParams = sampleParams
+        rebuildSession()
+    }
+
+    private func rebuildSession() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = max(2.0, config.requestTimeout)
+        cfg.timeoutIntervalForResource = max(5.0, config.requestTimeout * 2.0)
+        self.delegate = RemoteLocalHTTPSDelegate(allowInsecureLocal: config.allowInsecureLocalHTTPS)
+        self.session = URLSession(configuration: cfg, delegate: self.delegate, delegateQueue: nil)
+    }
+
+    private func applyAuth(to request: inout URLRequest) {
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+    }
+
     /// Проверяет доступность сервера (`GET /health`) и возвращает задержку в миллисекундах.
     public func pingHealth(timeout: TimeInterval = 2.0) async -> (isReachable: Bool, latencyMs: Int?) {
         guard let base = config.normalizedBaseURL else { return (false, nil) }
