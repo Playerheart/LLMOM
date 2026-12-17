@@ -3,7 +3,41 @@ import HomeKit
 import llmfarm_core
 #if os(iOS)
 import UIKit
+import AVFoundation
 #endif
+
+// MARK: - Доверие локальным HTTPS / Self-Signed сертификатам (LAN + Tailscale)
+
+private final class LocalHTTPSDelegate: NSObject, URLSessionDelegate {
+    private func isPrivateOrLocalHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower == "localhost" || lower.hasSuffix(".local") || lower.hasSuffix(".ts.net") {
+            return true
+        }
+        let parts = lower.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        let (a, b) = (parts[0], parts[1])
+        if a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 100 && (64...127).contains(b) { return true } // Tailscale CGNAT
+        return false
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust,
+           isPrivateOrLocalHost(challenge.protectionSpace.host) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
 
 // MARK: - Общие модели данных умного дома
 
@@ -45,13 +79,14 @@ public final class HomeAssistantRESTBackend: SmartHomeBackend {
     private let baseURL: URL
     private let longLivedToken: String
     private let session: URLSession
+    private let delegate = LocalHTTPSDelegate()
 
     public init(baseURL: URL, longLivedToken: String, timeout: TimeInterval = 8.0) {
         self.baseURL = baseURL
         self.longLivedToken = longLivedToken
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = timeout
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
     /// Запрашивает привязку сущностей к комнатам (Areas) через Jinja2-шаблон HA /api/template
@@ -178,6 +213,7 @@ public struct CustomWiFiDeviceConfig: Codable, Identifiable {
     public var turnOnURL: String?
     public var turnOffURL: String?
     public var toggleURL: String?
+    public var statusURL: String?
     public var brightnessURLTemplate: String?
 
     public var shortcutOnName: String?
@@ -193,6 +229,7 @@ public struct CustomWiFiDeviceConfig: Codable, Identifiable {
         turnOnURL: String? = nil,
         turnOffURL: String? = nil,
         toggleURL: String? = nil,
+        statusURL: String? = nil,
         brightnessURLTemplate: String? = nil,
         shortcutOnName: String? = nil,
         shortcutOffName: String? = nil,
@@ -205,6 +242,7 @@ public struct CustomWiFiDeviceConfig: Codable, Identifiable {
         self.turnOnURL = turnOnURL
         self.turnOffURL = turnOffURL
         self.toggleURL = toggleURL
+        self.statusURL = statusURL
         self.brightnessURLTemplate = brightnessURLTemplate
         self.shortcutOnName = shortcutOnName
         self.shortcutOffName = shortcutOffName
@@ -220,7 +258,7 @@ public final class DirectWiFiAndShortcutsBackend: SmartHomeBackend {
 
     public init(initialDevices: [CustomWiFiDeviceConfig] = []) {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 4.0
+        cfg.timeoutIntervalForRequest = 3.0
         self.session = URLSession(configuration: cfg)
 
         if let saved = Self.loadFromStorage(key: storageKey), !saved.isEmpty {
@@ -251,22 +289,62 @@ public final class DirectWiFiAndShortcutsBackend: SmartHomeBackend {
         return try? JSONDecoder().decode([CustomWiFiDeviceConfig].self, from: data)
     }
 
+    /// Опрашивает реальный статус Tasmota / Shelly по `statusURL`
+    private func probeLiveState(for cfg: CustomWiFiDeviceConfig) async -> Bool? {
+        guard let raw = cfg.statusURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              let (data, resp) = try? await session.data(from: url),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let power = json["POWER"] as? String {
+            return power.uppercased() == "ON"
+        }
+        if let ison = json["ison"] as? Bool {
+            return ison
+        }
+        if let output = json["output"] as? Bool {
+            return output
+        }
+        return nil
+    }
+
     public func fetchDevices() async throws -> [SmartDevice] {
-        return configs.map { cfg in
+        var result: [SmartDevice] = []
+        var updatedConfigs = configs
+        var didChange = false
+
+        for idx in updatedConfigs.indices {
+            var cfg = updatedConfigs[idx]
+            if let live = await probeLiveState(for: cfg) {
+                if cfg.lastKnownIsOn != live {
+                    cfg.lastKnownIsOn = live
+                    updatedConfigs[idx] = cfg
+                    didChange = true
+                }
+            }
             let stateStr: String
             if let isOn = cfg.lastKnownIsOn {
                 stateStr = isOn ? "on" : "off"
             } else {
                 stateStr = "ready"
             }
-            return SmartDevice(
+            result.append(SmartDevice(
                 id: backendPrefix + cfg.id,
                 name: cfg.name,
                 room: cfg.room,
                 domain: cfg.domain,
                 state: stateStr
-            )
+            ))
         }
+
+        if didChange {
+            saveDevices(updatedConfigs)
+        }
+        return result
     }
 
     public func execute(command: SmartHomeCommand) async throws -> Bool {
@@ -338,6 +416,11 @@ public final class DirectWiFiAndShortcutsBackend: SmartHomeBackend {
     @MainActor
     private func runAppleShortcut(named name: String) -> Bool {
         #if os(iOS)
+        // Сохраняем озвучку ассистента активной с приглушением фоновых звуков
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(.playback, options: [.duckOthers, .mixWithOthers])
+        try? audioSession.setActive(true)
+
         guard let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") else {
             return false
