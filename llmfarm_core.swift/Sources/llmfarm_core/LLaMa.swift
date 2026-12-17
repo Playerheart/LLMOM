@@ -945,6 +945,10 @@ public final class LLaMa {
         let prevTemp = sampleParams.temp
         contextParams.grammar_str = gbnfGrammar
         sampleParams.temp = min(prevTemp, 0.15)
+        defer {
+            contextParams.grammar_str = prevGrammar
+            sampleParams.temp = prevTemp
+        }
 
         generate(
             prompt: prompt,
@@ -952,11 +956,7 @@ public final class LLaMa {
             maxTokens: maxTokens,
             shouldExit: shouldExit,
             onToken: { _, _ in },
-            onComplete: { [weak self] rawOutput in
-                self?.contextParams.grammar_str = prevGrammar
-                self?.sampleParams.temp = prevTemp
-                onComplete(rawOutput)
-            }
+            onComplete: onComplete
         )
     }
 
