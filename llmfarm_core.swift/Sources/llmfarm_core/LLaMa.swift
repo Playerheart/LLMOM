@@ -1114,6 +1114,7 @@ public final class LLaMa {
             contextLock.unlock()
 
             if decodeStatus != 0 {
+                print("[LLaMa] decodeTokensChunked failed: status=\(decodeStatus), startPos=\(startPos), chunkSize=\(chunkEnd - idx), nCtx=\(llama_n_ctx(ctx)), model=\(URL(fileURLWithPath: modelPath).lastPathComponent)")
                 return false
             }
             idx = chunkEnd
@@ -1249,6 +1250,7 @@ public final class LLaMa {
             }
 
             if llama_decode(ctx, batch) != 0 {
+                print("[LLaMa] runNativeMTPLoop decode failed: nPast=\(nPast), nCtx=\(nCtx)")
                 contextLock.unlock()
                 break
             }
@@ -1445,6 +1447,7 @@ public final class LLaMa {
             }
 
             if llama_decode(ctx, batch) != 0 {
+                print("[LLaMa] runSpeculativeLoop decode failed: nPast=\(nPast), nCtx=\(nCtx)")
                 contextLock.unlock()
                 break
             }
@@ -1559,6 +1562,7 @@ public final class LLaMa {
         onComplete: @escaping (String) -> Void
     ) {
         guard let ctx = context, let vocab = vocab else {
+            print("[LLaMa] generate aborted: context or vocab is nil")
             onComplete("")
             return
         }
@@ -1613,6 +1617,7 @@ public final class LLaMa {
         )
 
         guard !preliminaryTokens.isEmpty else {
+            print("[LLaMa] generate aborted: preliminaryTokens is empty")
             onComplete("")
             return
         }
@@ -1636,6 +1641,7 @@ public final class LLaMa {
         }
 
         guard !promptTokens.isEmpty else {
+            print("[LLaMa] generate aborted: promptTokens is empty")
             onComplete("")
             return
         }
@@ -1659,6 +1665,14 @@ public final class LLaMa {
             logitsOnLastOnly: true,
             shouldExit: shouldExit
         ) {
+            print("[LLaMa] generate aborted: prompt decodeTokensChunked returned false (tokens=\(promptTokens.count), nPast=\(nPast))")
+            onComplete("")
+            return
+        }
+        _ = evalCallback?(0)
+
+        guard let sampler = buildSamplerChain() else {
+            print("[LLaMa] generate aborted: buildSamplerChain returned nil")
             onComplete("")
             return
         }
@@ -1782,6 +1796,8 @@ public final class LLaMa {
             let decodeStatus = llama_decode(ctx, batch)
             if decodeStatus == 0 {
                 nPast += 1
+            } else {
+                print("[LLaMa] generate loop llama_decode failed: status=\(decodeStatus), nPast=\(nPast), nCtx=\(nCtx)")
             }
             contextLock.unlock()
 
