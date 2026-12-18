@@ -1459,7 +1459,13 @@ final class AIChatModel: ObservableObject {
         if !self.messages.isEmpty {
             var lastMsg = self.messages[self.messages.count - 1]
             lastMsg.text = fullDisplayedText
-            lastMsg.state = isError ? .error : .typed
+            if isError {
+                lastMsg.state = .error
+            } else {
+                lastMsg.tokens_count = self.numberOfTokens
+                lastMsg.tok_sec = self.total_sec > 0 ? Double(self.numberOfTokens) / self.total_sec : 0.0
+                lastMsg.state = .predicted(totalSecond: self.total_sec)
+            }
             self.messages[self.messages.count - 1] = lastMsg
             if wasUserAborted {
                 VoiceAssistantManager.shared.stopSpeaking()
