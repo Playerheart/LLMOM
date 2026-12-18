@@ -63,6 +63,9 @@ public final class LLaMa {
     public var nPast: Int32 = 0
     public var skipTokens: Set<llama_token> = []
 
+    /// Последняя диагностическая ошибка инференса / llama_decode для передачи в AIChatModel и JSON-лог
+    public private(set) var lastError: String? = nil
+
     /// Подпись для сохранения системного KV-префикса на первом ходе (до декодирования сообщений пользователя)
     public var pendingPrefixSnapshotSignature: String = ""
 
@@ -89,6 +92,27 @@ public final class LLaMa {
 
     deinit {
         unload()
+    }
+
+    private func setLastError(_ message: String?) {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+        lastError = message
+    }
+
+    public func clearLastError() {
+        setLastError(nil)
+    }
+
+    private func formatDecodeError(
+        stage: String,
+        status: Int32,
+        pos: Int32,
+        chunkSize: Int,
+        nCtx: UInt32
+    ) -> String {
+        let modelName = URL(fileURLWithPath: modelPath).lastPathComponent
+        return "llama_decode_failed(\(stage)): status=\(status), pos=\(pos), chunk=\(chunkSize), nCtx=\(nCtx), model=\(modelName)"
     }
 
     public static func ensureBackendInitialized() {
@@ -363,6 +387,7 @@ public final class LLaMa {
     public func loadModelSync() throws {
         Self.ensureBackendInitialized()
         unload()
+        clearLastError()
 
         var mparams = llama_model_default_params()
         mparams.n_gpu_layers = contextParams.use_metal ? contextParams.n_gpu_layers : 0
@@ -389,6 +414,7 @@ public final class LLaMa {
 
         guard let loadedModel = llama_model_load_from_file(modelPath, mparams) else {
             let errMsg = "Failed to load GGUF model at \(modelPath)"
+            setLastError(errMsg)
             modelLoadCompleteCallback?(errMsg)
             throw LLaMaError.modelLoadFailed(errMsg)
         }
@@ -421,7 +447,9 @@ public final class LLaMa {
         guard let loadedCtx = llama_init_from_model(loadedModel, cparams) else {
             llama_model_free(loadedModel)
             self.model = nil
-            modelLoadCompleteCallback?("Failed to allocate llama_context")
+            let errMsg = "Failed to allocate llama_context"
+            setLastError(errMsg)
+            modelLoadCompleteCallback?(errMsg)
             throw LLaMaError.contextInitFailed
         }
         self.context = loadedCtx
@@ -606,7 +634,6 @@ public final class LLaMa {
             options: [.skipsHiddenFiles]
         ) else { return }
 
-        // Удаляем снимки от старых версий ядра llama.cpp
         let currentCoreMarker = "_\(sanitizedCoreVersion)_sys_"
         var validItems: [URL] = []
         for item in items {
@@ -931,8 +958,6 @@ public final class LLaMa {
         return chain
     }
 
-    /// Удобный хелпер для Tool Calling / Home Assistant: гарантированно генерирует строгий JSON
-    /// по переданной GBNF-грамматике, временно понижая температуру и восстанавливая исходные параметры после вызова.
     public func generateStructuredJSON(
         prompt: String,
         systemPrompt: String?,
@@ -1086,17 +1111,25 @@ public final class LLaMa {
         batch: inout llama_batch,
         batchSize: Int,
         logitsOnLastOnly: Bool,
-        shouldExit: () -> Bool
+        shouldExit: () -> Bool,
+        errorMessage: inout String?
     ) -> Bool {
         var idx = 0
         while idx < tokens.count {
-            if shouldExit() { return false }
+            if shouldExit() {
+                errorMessage = "cancelled_by_should_exit"
+                return false
+            }
             let chunkEnd = min(idx + batchSize, tokens.count)
+            let chunkLen = chunkEnd - idx
             contextLock.lock()
             guard self.context != nil else {
                 contextLock.unlock()
+                errorMessage = "context_nil_during_decode"
                 return false
             }
+            let nCtx = llama_n_ctx(ctx)
+            let currentPos = startPos
             batch.n_tokens = 0
             for i in idx..<chunkEnd {
                 let pos = Int(batch.n_tokens)
@@ -1109,12 +1142,21 @@ public final class LLaMa {
             }
             let decodeStatus = llama_decode(ctx, batch)
             if decodeStatus == 0 {
-                startPos += Int32(chunkEnd - idx)
+                startPos += Int32(chunkLen)
             }
             contextLock.unlock()
 
             if decodeStatus != 0 {
-                print("[LLaMa] decodeTokensChunked failed: status=\(decodeStatus), startPos=\(startPos), chunkSize=\(chunkEnd - idx), nCtx=\(llama_n_ctx(ctx)), model=\(URL(fileURLWithPath: modelPath).lastPathComponent)")
+                let msg = formatDecodeError(
+                    stage: "chunked",
+                    status: decodeStatus,
+                    pos: currentPos,
+                    chunkSize: chunkLen,
+                    nCtx: nCtx
+                )
+                errorMessage = msg
+                setLastError(msg)
+                print("[LLaMa] \(msg)")
                 return false
             }
             idx = chunkEnd
@@ -1249,8 +1291,17 @@ public final class LLaMa {
                 batch.n_tokens += 1
             }
 
-            if llama_decode(ctx, batch) != 0 {
-                print("[LLaMa] runNativeMTPLoop decode failed: nPast=\(nPast), nCtx=\(nCtx)")
+            let decodeStatus = llama_decode(ctx, batch)
+            if decodeStatus != 0 {
+                let msg = formatDecodeError(
+                    stage: "native_mtp",
+                    status: decodeStatus,
+                    pos: basePos,
+                    chunkSize: verifyTokens.count,
+                    nCtx: UInt32(nCtx)
+                )
+                lastError = msg
+                print("[LLaMa] \(msg)")
                 contextLock.unlock()
                 break
             }
@@ -1402,7 +1453,19 @@ public final class LLaMa {
                 batch.seq_id[0]![0] = 0
                 batch.logits[0] = 1
 
-                if llama_decode(dCtx, batch) != 0 { break }
+                let draftStatus = llama_decode(dCtx, batch)
+                if draftStatus != 0 {
+                    let msg = formatDecodeError(
+                        stage: "draft_speculative",
+                        status: draftStatus,
+                        pos: nPastDraft,
+                        chunkSize: 1,
+                        nCtx: UInt32(dCtxLen)
+                    )
+                    lastError = msg
+                    print("[LLaMa] \(msg)")
+                    break
+                }
                 nPastDraft += 1
 
                 guard let dLogits = llama_get_logits_ith(dCtx, 0) else { break }
@@ -1446,8 +1509,17 @@ public final class LLaMa {
                 batch.n_tokens += 1
             }
 
-            if llama_decode(ctx, batch) != 0 {
-                print("[LLaMa] runSpeculativeLoop decode failed: nPast=\(nPast), nCtx=\(nCtx)")
+            let decodeStatus = llama_decode(ctx, batch)
+            if decodeStatus != 0 {
+                let msg = formatDecodeError(
+                    stage: "speculative_verify",
+                    status: decodeStatus,
+                    pos: baseTargetPos,
+                    chunkSize: verifyTokens.count,
+                    nCtx: UInt32(nCtx)
+                )
+                lastError = msg
+                print("[LLaMa] \(msg)")
                 contextLock.unlock()
                 break
             }
@@ -1561,8 +1633,12 @@ public final class LLaMa {
         onToken: @escaping (String, Double) -> Void,
         onComplete: @escaping (String) -> Void
     ) {
+        clearLastError()
+
         guard let ctx = context, let vocab = vocab else {
-            print("[LLaMa] generate aborted: context or vocab is nil")
+            let msg = "generate_aborted: context_or_vocab_nil"
+            setLastError(msg)
+            print("[LLaMa] \(msg)")
             onComplete("")
             return
         }
@@ -1593,6 +1669,7 @@ public final class LLaMa {
                     addBos: contextParams.add_bos_token,
                     parseSpecial: contextParams.parse_special_tokens
                 )
+                var prefixDecodeError: String? = nil
                 if !sysTokens.isEmpty && decodeTokensChunked(
                     ctx: ctx,
                     tokens: sysTokens,
@@ -1600,7 +1677,8 @@ public final class LLaMa {
                     batch: &batch,
                     batchSize: batchSize,
                     logitsOnLastOnly: false,
-                    shouldExit: shouldExit
+                    shouldExit: shouldExit,
+                    errorMessage: &prefixDecodeError
                 ) {
                     lastAppliedSystemPrompt = sys
                     turnStartPositions = [0, nPast]
@@ -1617,7 +1695,9 @@ public final class LLaMa {
         )
 
         guard !preliminaryTokens.isEmpty else {
-            print("[LLaMa] generate aborted: preliminaryTokens is empty")
+            let msg = "generate_aborted: preliminary_tokens_empty"
+            setLastError(msg)
+            print("[LLaMa] \(msg)")
             onComplete("")
             return
         }
@@ -1641,7 +1721,9 @@ public final class LLaMa {
         }
 
         guard !promptTokens.isEmpty else {
-            print("[LLaMa] generate aborted: promptTokens is empty")
+            let msg = "generate_aborted: prompt_tokens_empty"
+            setLastError(msg)
+            print("[LLaMa] \(msg)")
             onComplete("")
             return
         }
@@ -1656,6 +1738,7 @@ public final class LLaMa {
         }
         contextLock.unlock()
 
+        var promptDecodeError: String? = nil
         if !decodeTokensChunked(
             ctx: ctx,
             tokens: promptTokens,
@@ -1663,22 +1746,21 @@ public final class LLaMa {
             batch: &batch,
             batchSize: batchSize,
             logitsOnLastOnly: true,
-            shouldExit: shouldExit
+            shouldExit: shouldExit,
+            errorMessage: &promptDecodeError
         ) {
-            print("[LLaMa] generate aborted: prompt decodeTokensChunked returned false (tokens=\(promptTokens.count), nPast=\(nPast))")
+            let msg = promptDecodeError ?? "prompt_decode_failed(tokens=\(promptTokens.count), nPast=\(nPast))"
+            setLastError(msg)
+            print("[LLaMa] generate aborted: \(msg)")
             onComplete("")
             return
         }
         _ = evalCallback?(0)
 
         guard let sampler = buildSamplerChain() else {
-            print("[LLaMa] generate aborted: buildSamplerChain returned nil")
-            onComplete("")
-            return
-        }
-        _ = evalCallback?(0)
-
-        guard let sampler = buildSamplerChain() else {
+            let msg = "generate_aborted: sampler_chain_nil"
+            setLastError(msg)
+            print("[LLaMa] \(msg)")
             onComplete("")
             return
         }
@@ -1693,6 +1775,7 @@ public final class LLaMa {
             }
             contextLock.unlock()
 
+            var draftPromptError: String? = nil
             if decodeTokensChunked(
                 ctx: dCtx,
                 tokens: promptTokens,
@@ -1700,7 +1783,8 @@ public final class LLaMa {
                 batch: &batch,
                 batchSize: batchSize,
                 logitsOnLastOnly: true,
-                shouldExit: shouldExit
+                shouldExit: shouldExit,
+                errorMessage: &draftPromptError
             ) {
                 runSpeculativeLoop(
                     ctx: ctx,
@@ -1752,6 +1836,7 @@ public final class LLaMa {
             contextLock.lock()
             guard self.context != nil else {
                 contextLock.unlock()
+                setLastError("context_nil_before_sample")
                 break
             }
             let newTokenId = llama_sampler_sample(sampler, ctx, -1)
@@ -1784,6 +1869,7 @@ public final class LLaMa {
             contextLock.lock()
             guard self.context != nil else {
                 contextLock.unlock()
+                setLastError("context_nil_before_decode")
                 break
             }
             batch.n_tokens = 1
@@ -1793,11 +1879,20 @@ public final class LLaMa {
             batch.seq_id[0]![0] = 0
             batch.logits[0] = 1
 
+            let currentPos = nPast
             let decodeStatus = llama_decode(ctx, batch)
             if decodeStatus == 0 {
                 nPast += 1
             } else {
-                print("[LLaMa] generate loop llama_decode failed: status=\(decodeStatus), nPast=\(nPast), nCtx=\(nCtx)")
+                let msg = formatDecodeError(
+                    stage: "generate_loop",
+                    status: decodeStatus,
+                    pos: currentPos,
+                    chunkSize: 1,
+                    nCtx: UInt32(nCtx)
+                )
+                lastError = msg
+                print("[LLaMa] \(msg)")
             }
             contextLock.unlock()
 
