@@ -496,7 +496,7 @@ final class PromptRouter {
             if didResetTopic {
                 calculationLedger.removeAll()
             }
-            if !isFollowUp && (tokens.count >= 2 || didResetTopic) {
+            if !isFollowUp {
                 lastActiveTopicQuery = trimmed
             }
             lastActiveCategory = finalCategory
@@ -679,7 +679,9 @@ final class PromptRouter {
         }
 
         // А. Семантическое сходство через встроенный NLEmbedding (если доступен на устройстве)
-        let semantic = computeSemanticScores(for: query)
+        // ВАЖНО: .ragDocumentQA исключён из семантического скоринга при useRag == false,
+        // чтобы обычные вопросы никогда не получали роль «аналитик документов».
+        let semantic = computeSemanticScores(for: query, includeRag: useRag)
         let hasSemantic = !semantic.isEmpty
         if hasSemantic {
             for (cat, sim) in semantic {
@@ -698,6 +700,7 @@ final class PromptRouter {
             "производная", "вероятность", "процент", "ндс", "маржа", "ипотека", "ипотеку", "кредит",
             "пеня", "пени", "неустойка", "неустойки", "ставка", "ставки", "аннуитет", "напор", "расход",
             "кпд", "тариф", "окупаемость", "эквайринг", "себестоимость", "прибыль", "оборот",
+            "сколько", "дважды", "плюс", "минус", "умножить", "разделить",
             "volt", "amp", "watt", "ohm", "equation", "integral", "derivative", "vat", "margin"
         ]
         let calcPrefixes = [
@@ -751,15 +754,21 @@ final class PromptRouter {
             if refactorHits > 0 {
                 scores[.codeReviewRefactor, default: 0] += (0.35 + Double(min(refactorHits, 2)) * 0.22) * structuralWeight
             }
+        } else {
+            // Защита от ложных срабатываний «инженер по отладке» на бытовых вопросах
+            // вроде «Дважды два сколько будет» или «Что такое яблоко».
+            scores[.codeWrite, default: 0] *= 0.35
+            scores[.codeDebug, default: 0] *= 0.25
+            scores[.codeReviewRefactor, default: 0] *= 0.35
         }
 
-        // RAG / Документы
+        // RAG / Документы (строго при useRag == true)
         let docPrefixes = ["документ", "договор", "пункт", "стать", "отчет", "отчёт", "регламент", "document", "contract", "clause", "section", "report"]
         let docHits = countMatches(tokens: tokens, exact: ["файл", "текст", "file", "pdf"], prefixes: docPrefixes)
         if useRag {
             scores[.ragDocumentQA, default: 0] += (0.48 + Double(min(docHits, 2)) * 0.15) * structuralWeight
-        } else if docHits >= 2 {
-            scores[.ragDocumentQA, default: 0] += 0.35 * structuralWeight
+        } else {
+            scores[.ragDocumentQA] = 0.0
         }
 
         // Сравнение
@@ -771,7 +780,7 @@ final class PromptRouter {
 
         // Объяснение / Справка
         let explainPrefixes = ["объясн", "расскаж", "определен", "истор", "причин", "устройств", "explain", "defin", "history"]
-        let explainHits = countMatches(tokens: tokens, exact: ["почему", "зачем", "откуда", "суть", "смысл", "why", "how"], prefixes: explainPrefixes)
+        let explainHits = countMatches(tokens: tokens, exact: ["почему", "зачем", "откуда", "суть", "смысл", "что", "кто", "why", "how"], prefixes: explainPrefixes)
         if explainHits > 0 && !hasBrokenPhrase {
             scores[.explanationConcept, default: 0] += (0.28 + Double(min(explainHits, 2)) * 0.20) * structuralWeight
         }
@@ -811,12 +820,13 @@ final class PromptRouter {
         }
 
         // Наследование домена при коротком уточнении в диалоге
+        // ВАЖНО: .ragDocumentQA никогда не наследуется при useRag == false.
         if isFollowUp, let prevCat = lastActiveCategory {
             if explainHits > 0 && calcHits == 0 && !hasBrokenPhrase {
                 scores[.explanationConcept, default: 0] += 0.35
             } else if compareHits > 0 && calcHits == 0 {
                 scores[.comparisonTradeoffs, default: 0] += 0.36
-            } else {
+            } else if prevCat != .ragDocumentQA || useRag {
                 scores[prevCat, default: 0] += 0.38
             }
         }
@@ -824,11 +834,14 @@ final class PromptRouter {
         return (scores: scores, calcSignal: calcSignal)
     }
 
-    private func computeSemanticScores(for query: String) -> [PromptCategory: Double] {
+    private func computeSemanticScores(for query: String, includeRag: Bool) -> [PromptCategory: Double] {
         guard let emb = selectEmbedding(for: query) else { return [:] }
 
         var result: [PromptCategory: Double] = [:]
         for (category, anchors) in Self.semanticAnchors {
+            if category == .ragDocumentQA && !includeRag {
+                continue
+            }
             var bestSim = 0.0
             for anchor in anchors {
                 let dist = emb.distance(between: query, and: anchor)
@@ -890,11 +903,9 @@ final class PromptRouter {
         let currentLemmas = extractTopicLemmas(from: trimmed)
         let activeLemmas = extractTopicLemmas(from: activeTopic)
         let novelLemmas = currentLemmas.subtracting(activeLemmas)
-        let hasDigits = trimmed.rangeOfCharacter(from: .decimalDigits) != nil
         let activeEmbedding = selectEmbedding(for: trimmed)
 
         // Длинные многошаговые запросы («Этап 2: ...», «На основе предыдущего расчёта...»)
-        // не должны сбрасывать calculationLedger и тему, если они развивают текущую задачу.
         if tokens.count > 11 || trimmed.count > 105 {
             let sequentialStepMarkers = [
                 "этап ", "шаг ", "пункт ", "на основе", "исходя из", "с учётом", "с учетом",
@@ -908,12 +919,10 @@ final class PromptRouter {
                 let dist = emb.distance(between: trimmed, and: activeTopic)
                 if dist.isFinite {
                     let sim = 1.0 - (dist / 2.0)
-                    if sim >= 0.42 || (!currentLemmas.isDisjoint(with: activeLemmas) && sim >= 0.34) {
+                    if sim >= 0.45 || (!currentLemmas.isDisjoint(with: activeLemmas) && sim >= 0.36) {
                         return (isFollowUp: true, explicitShift: false)
                     }
-                    if sim < 0.34 {
-                        return (isFollowUp: false, explicitShift: true)
-                    }
+                    return (isFollowUp: false, explicitShift: true)
                 }
             }
 
@@ -940,30 +949,25 @@ final class PromptRouter {
             return (isFollowUp: true, explicitShift: false)
         }
 
-        // Короткие и средние уточняющие вопросы (<= 11 слов): проверяем пересечение лемм и близость в NLEmbedding,
-        // чтобы не сбрасывать calculationLedger на связанных вопросах без местоимений («Какой автомат выбрать?»).
+        // Короткие и средние уточняющие вопросы (<= 11 слов)
         let sharesDomainLemma = !currentLemmas.isDisjoint(with: activeLemmas)
         if let emb = activeEmbedding {
             let dist = emb.distance(between: trimmed, and: activeTopic)
             if dist.isFinite {
                 let sim = 1.0 - (dist / 2.0)
-                if sharesDomainLemma && sim >= 0.32 {
+                if sharesDomainLemma && sim >= 0.34 {
                     return (isFollowUp: true, explicitShift: false)
                 }
-                if sim >= 0.43 {
+                if sim >= 0.48 {
                     return (isFollowUp: true, explicitShift: false)
                 }
-                if sim < 0.34 && !sharesDomainLemma {
+                if sim < 0.40 && !sharesDomainLemma {
                     return (isFollowUp: false, explicitShift: true)
                 }
             }
         }
 
         if sharesDomainLemma {
-            return (isFollowUp: true, explicitShift: false)
-        }
-
-        if tokens.count <= 5 && !hasDigits && novelLemmas.count <= 1 {
             return (isFollowUp: true, explicitShift: false)
         }
 
