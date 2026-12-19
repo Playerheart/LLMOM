@@ -74,6 +74,11 @@ final class AIChatModel: ObservableObject {
     @Published var total_sec: Double = 0.0
     @Published var action_button_icon: String = "paperplane"
 
+    // MARK: - Фактически загруженная в память модель
+
+    private var loadedModelFileName: String = ""
+    private var loadedChatName: String = ""
+
     // MARK: - Совместимость с UI
 
     var Title: String {
@@ -164,6 +169,15 @@ final class AIChatModel: ObservableObject {
             .appendingPathComponent(ragDir) ?? URL(fileURLWithPath: "")
     }
 
+    // MARK: - Вспомогательная проверка имени модели
+
+    private func normalizedModelFileName(from raw: String?) -> String {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return ""
+        }
+        return URL(fileURLWithPath: raw).lastPathComponent
+    }
+
     // MARK: - Управление сессией чата
 
     func updateChatTarget(chatName: String) {
@@ -208,6 +222,7 @@ final class AIChatModel: ObservableObject {
 
         if keepLoadedModel, let loadedModel = self.chat?.model {
             loadedModel.rewindContext(toPos: 0)
+            self.loadedChatName = newChatName
         } else {
             unloadModel()
         }
@@ -262,6 +277,7 @@ final class AIChatModel: ObservableObject {
 
         if let loadedModel = self.chat?.model {
             loadedModel.rewindContext(toPos: 0)
+            self.loadedChatName = newChatName
         }
 
         return [
@@ -282,6 +298,14 @@ final class AIChatModel: ObservableObject {
         self.baseSampleParams = nil
         self.basePromptFormat = nil
         self.load_progress = 0.0
+        self.loadedModelFileName = ""
+        self.loadedChatName = ""
+        self.activeSystemRoleSignature = ""
+        self.activePrefixSnapshotSignature = ""
+        self.lastTurnSnippetSignatures.removeAll()
+        self.lastUserQueryNormalized = ""
+        self.nPastBeforeLastTurn = 0
+        self.lastTerminationWasLoopOrAbort = false
     }
 
     func stop_predict() {
@@ -313,14 +337,31 @@ final class AIChatModel: ObservableObject {
 
     func reload_chat(_ selection: Dictionary<String, String>?) {
         guard let selection = selection, let newChatName = selection["chat"] else { return }
+        let prevChatName = self.chat_name
         updateChatTarget(chatName: newChatName)
 
+        var targetModelFile = normalizedModelFileName(from: selection["model"])
         if let configAny = getChatInfo(newChatName) {
             var config: [String: AnyObject] = [:]
             for (k, v) in configAny { config[k] = v as AnyObject }
             self.modelConfig = config
             if let t = config["title"] as? String { self.title = t }
-            if let m = config["model"] as? String { self.model_name = m }
+            if let m = config["model"] as? String {
+                self.model_name = m
+                targetModelFile = normalizedModelFileName(from: m)
+            }
+        }
+
+        // КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: если в памяти загружена другая модель (или другой чат),
+        // выгружаем старую модель, чтобы следующий запрос загрузил правильную.
+        if self.model_loaded && (
+            (!targetModelFile.isEmpty && targetModelFile != self.loadedModelFileName) ||
+            (prevChatName != newChatName && targetModelFile.isEmpty)
+        ) {
+            unloadModel()
+        } else if self.model_loaded && prevChatName != newChatName {
+            self.chat?.model?.rewindContext(toPos: 0)
+            self.loadedChatName = newChatName
         }
 
         self.messages = load_chat_history(newChatName + ".json") ?? []
@@ -513,6 +554,14 @@ final class AIChatModel: ObservableObject {
             return
         }
 
+        // Если в памяти осталась другая модель — гарантированно выгружаем её перед загрузкой новой
+        let targetFile = URL(fileURLWithPath: prepared.modelPath).lastPathComponent
+        if self.chat?.model != nil && (!self.loadedModelFileName.isEmpty && self.loadedModelFileName != targetFile) {
+            self.chat?.model?.unload()
+            self.chat = nil
+            self.model_loaded = false
+        }
+
         self.model_loading = true
         self.state = .loading
         self.load_progress = 0.0
@@ -538,6 +587,8 @@ final class AIChatModel: ObservableObject {
                     guard let self = self else { return }
                     self.model_loading = false
                     self.model_loaded = true
+                    self.loadedModelFileName = targetFile
+                    self.loadedChatName = chatName
                     self.state = .loaded
                     self.load_progress = 1.0
                     self.after_model_load(
@@ -552,6 +603,8 @@ final class AIChatModel: ObservableObject {
                     guard let self = self else { return }
                     self.model_loading = false
                     self.model_loaded = false
+                    self.loadedModelFileName = ""
+                    self.loadedChatName = ""
                     self.state = .error
                 }
             }
@@ -639,6 +692,14 @@ final class AIChatModel: ObservableObject {
                 await self.dispatchSmartHomeIntent(rawQuery: trimmed)
             }
             return
+        }
+
+        // Страховка от рассинхрона: если в modelConfig указана другая модель, чем реально загружена в память,
+        // выгружаем старую и загружаем нужную.
+        let expectedModelFile = normalizedModelFileName(from: self.modelConfig["model"] as? String)
+        let modelMismatch = self.model_loaded && !expectedModelFile.isEmpty && expectedModelFile != self.loadedModelFileName
+        if modelMismatch {
+            unloadModel()
         }
 
         if self.chat?.model == nil || !self.model_loaded {
