@@ -320,9 +320,13 @@ final class AIChatModel: ObservableObject {
     // MARK: - Совместимость: методы из OneShortQuery / UI
 
     func ResetRAGUrl() {
-        self.ragUrl = URL(fileURLWithPath: "")
+        let ragDir = GetRagDirRelPath(chat_name: self.chat_name)
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            self.ragUrl = docs.appendingPathComponent(ragDir)
+            self.semanticMap.bindStorageDirectory(self.ragUrl)
+        }
         self.ragIndexLoaded = false
-        self.ragDocuments.removeAll()
+        self.refreshRAGDocumentsState()
     }
 
     func LoadRAGIndex(ragURL: URL) async {
@@ -388,18 +392,19 @@ final class AIChatModel: ObservableObject {
         }
 
         let ragDir = docsURL.appendingPathComponent(GetRagDirRelPath(chat_name: self.chat_name))
-        let manifestURL = ragDir.appendingPathComponent("manifest.json")
+        let manifestURL = ragDir.appendingPathComponent("RAG_manifest.json")
 
         var docs: [RAGDocumentRecord] = []
         if let data = try? Data(contentsOf: manifestURL),
            let manifest = try? JSONDecoder().decode(RAGChatManifest.self, from: data) {
             docs = manifest.documents.map { doc in
-                RAGDocumentRecord(
+                let selected = self.ragDocumentsState[doc.fileName] ?? doc.isSelected
+                return RAGDocumentRecord(
                     fileName: doc.fileName,
                     pageCount: doc.pageCount,
                     charCount: doc.charCount,
                     fileSizeBytes: doc.fileSizeBytes,
-                    isSelected: self.ragDocumentsState[doc.fileName] ?? true,
+                    isSelected: selected,
                     passportSummary: doc.passportSummary,
                     clauses: doc.clauses
                 )
@@ -412,17 +417,27 @@ final class AIChatModel: ObservableObject {
 
     func toggleRAGDocumentSelection(fileName: String, isSelected: Bool) {
         self.ragDocumentsState[fileName] = isSelected
-        self.ragDocuments = self.ragDocuments.map { doc in
-            guard doc.fileName == fileName else { return doc }
-            return RAGDocumentRecord(
-                fileName: doc.fileName,
-                pageCount: doc.pageCount,
-                charCount: doc.charCount,
-                fileSizeBytes: doc.fileSizeBytes,
-                isSelected: isSelected,
-                passportSummary: doc.passportSummary,
-                clauses: doc.clauses
-            )
+        let updated = setRAGDocumentSelected(
+            fileName: fileName,
+            isSelected: isSelected,
+            ragURL: self.ragUrl,
+            semanticMap: self.semanticMap
+        )
+        if !updated.isEmpty {
+            self.ragDocuments = updated
+        } else {
+            self.ragDocuments = self.ragDocuments.map { doc in
+                guard doc.fileName == fileName else { return doc }
+                return RAGDocumentRecord(
+                    fileName: doc.fileName,
+                    pageCount: doc.pageCount,
+                    charCount: doc.charCount,
+                    fileSizeBytes: doc.fileSizeBytes,
+                    isSelected: isSelected,
+                    passportSummary: doc.passportSummary,
+                    clauses: doc.clauses
+                )
+            }
         }
     }
 
