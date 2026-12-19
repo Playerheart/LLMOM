@@ -1018,13 +1018,24 @@ final class AIChatModel: ObservableObject {
                     }
 
                     let resolvedText = self.currentStreamedAnswer.isEmpty ? fullText : self.currentStreamedAnswer
+                    let engineError = self.chat?.model?.lastError?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hasEngineError = (engineError != nil && !(engineError?.isEmpty ?? true))
+                    let finishReason: String
+                    if let engineError = engineError, !engineError.isEmpty {
+                        finishReason = engineError
+                    } else if resolvedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        finishReason = "empty_response"
+                    } else {
+                        finishReason = "Completed"
+                    }
+
                     self.finalizeGeneration(
                         generationID: generationID,
                         completionText: resolvedText,
                         sourcesFooter: capturedSourcesFooter,
                         routeResult: capturedRoute,
-                        reason: "Completed",
-                        isError: false
+                        reason: finishReason,
+                        isError: hasEngineError
                     )
                 }
             },
@@ -1253,13 +1264,23 @@ final class AIChatModel: ObservableObject {
                     self.numberOfTokens = continuationTokens
                     self.total_sec = elapsed
                     let resolved = self.currentStreamedAnswer.isEmpty ? fullText : self.currentStreamedAnswer
+                    let engineError = self.chat?.model?.lastError?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hasEngineError = (engineError != nil && !(engineError?.isEmpty ?? true))
+                    let finishReason: String
+                    if let engineError = engineError, !engineError.isEmpty {
+                        finishReason = engineError
+                    } else if resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        finishReason = "empty_response (AgenticWeb)"
+                    } else {
+                        finishReason = "Completed (AgenticWeb)"
+                    }
                     self.finalizeGeneration(
                         generationID: generationID,
                         completionText: resolved,
                         sourcesFooter: footer,
                         routeResult: routeResult,
-                        reason: "Completed (AgenticWeb)",
-                        isError: false
+                        reason: finishReason,
+                        isError: hasEngineError
                     )
                 }
             },
@@ -1539,13 +1560,23 @@ final class AIChatModel: ObservableObject {
                 Task { @MainActor in
                     guard self.activeGenerationID == recoveryID else { return }
                     let resolved = self.currentStreamedAnswer.isEmpty ? fullText : self.currentStreamedAnswer
+                    let engineError = self.chat?.model?.lastError?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hasEngineError = (engineError != nil && !(engineError?.isEmpty ?? true))
+                    let finishReason: String
+                    if let engineError = engineError, !engineError.isEmpty {
+                        finishReason = engineError
+                    } else if resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        finishReason = "empty_response (ThinkingRecovery)"
+                    } else {
+                        finishReason = "Completed (ThinkingRecovery)"
+                    }
                     self.finalizeGeneration(
                         generationID: recoveryID,
                         completionText: resolved,
                         sourcesFooter: sourcesFooter,
                         routeResult: routeResult,
-                        reason: "Completed (ThinkingRecovery)",
-                        isError: false,
+                        reason: finishReason,
+                        isError: hasEngineError,
                         allowRetryOnEmpty: false,
                         allowThinkingFallback: false
                     )
