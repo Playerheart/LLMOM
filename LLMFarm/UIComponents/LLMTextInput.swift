@@ -195,8 +195,10 @@ public struct LLMTextInput: View {
         confirmingDeleteFileName = nil
 
         Task {
-            aiChatModel.ResetRAGUrl()
-            _ = await removeFileFromIndex(fileName: fileName, ragURL: aiChatModel.ragUrl)
+            let docsBase = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            let ragRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name)
+            let currentRagURL = docsBase?.appendingPathComponent(ragRelDir) ?? aiChatModel.ragUrl
+            _ = await removeFileFromIndex(fileName: fileName, ragURL: currentRagURL)
             aiChatModel.ragIndexLoaded = false
             // ИСПРАВЛЕНО: refreshRAGDocumentsState() синхронный
             aiChatModel.refreshRAGDocumentsState()
@@ -216,8 +218,12 @@ public struct LLMTextInput: View {
         let allowedFiles = Array(selectedFiles.prefix(remainingSlots))
         isIndexingRagDoc = true
         Task {
-            let docsRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name) + "/docs"
-            aiChatModel.ResetRAGUrl()
+            let docsBase = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            let ragRelDir = GetRagDirRelPath(chat_name: aiChatModel.chat_name)
+            let currentRagURL = docsBase?.appendingPathComponent(ragRelDir) ?? aiChatModel.ragUrl
+            let docsRelDir = ragRelDir + "/docs"
+            aiChatModel.ragUrl = currentRagURL
+
             let info = getChatInfo(aiChatModel.chat_name)
             let cSize = max(128, info?["chunk_size"] as? Int ?? 850)
             let cOverlap = min(max(0, info?["chunk_overlap"] as? Int ?? 160), cSize - 32)
@@ -236,12 +242,13 @@ public struct LLMTextInput: View {
 
                 await addFileToIndex(
                     fileURL: destinationFile,
-                    ragURL: aiChatModel.ragUrl,
+                    ragURL: currentRagURL,
                     currentModel: embModel,
                     comparisonAlgorithm: metric,
                     chunkMethod: splitter,
                     customChunkSize: cSize,
-                    customChunkOverlap: cOverlap
+                    customChunkOverlap: cOverlap,
+                    semanticMap: aiChatModel.semanticMap
                 )
                 importedCount += 1
             }
