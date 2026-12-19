@@ -769,8 +769,11 @@ public func addFileToIndex(fileURL: URL?, ragURL: URL?,
                            comparisonAlgorithm: SimilarityMetricType,
                            chunkMethod: TextSplitterType,
                            customChunkSize: Int? = nil,
-                           customChunkOverlap: Int? = nil) async {
-    guard let fileURL = fileURL, let ragURL = ragURL else { return }
+                           customChunkOverlap: Int? = nil,
+                           semanticMap: SemanticContextMapManager? = nil) async {
+    guard let fileURL = fileURL, let ragURL = ragURL, !ragURL.path.isEmpty else { return }
+
+    semanticMap?.bindStorageDirectory(ragURL)
 
     var manifest = loadRAGManifest(ragURL: ragURL)
     if manifest.documents.contains(where: { $0.fileName == fileURL.lastPathComponent }) {
@@ -780,7 +783,7 @@ public func addFileToIndex(fileURL: URL?, ragURL: URL?,
         return
     }
 
-    guard let record = buildDocumentRecord(from: fileURL, isSelected: true) else {
+    guard let record = buildDocumentRecord(from: fileURL, isSelected: true, semanticMap: semanticMap) else {
         return
     }
 
