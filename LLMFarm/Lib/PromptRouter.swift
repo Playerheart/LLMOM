@@ -398,10 +398,15 @@ final class PromptRouter {
         if isPureGreetingOrThanks(tokens: tokens, rawLower: lower) {
             let isHardReset = tokenSet.contains("привет") || tokenSet.contains("здравствуйте") || tokenSet.contains("hello") || tokenSet.contains("hi") || tokenSet.contains("пока") || tokenSet.contains("bye")
             let hadTopic = !lastActiveTopicQuery.isEmpty
-            if consumePendingStates && isHardReset {
-                lastActiveTopicQuery = ""
-                lastActiveCategory = nil
-                calculationLedger.removeAll()
+            if consumePendingStates {
+                if isHardReset {
+                    lastActiveTopicQuery = ""
+                    lastActiveCategory = nil
+                    calculationLedger.removeAll()
+                } else if lastActiveCategory == nil {
+                    // Вопросы о боте («Кто ты», «Как дела») не должны становиться темой следующего вопроса
+                    lastActiveTopicQuery = ""
+                }
             }
             return PromptRouteResult(
                 category: .greetingCasual,
@@ -418,7 +423,10 @@ final class PromptRouter {
         }
 
         // 3. Команда продолжения («продолжай», «дальше», «допиши финальный абзац...»)
-        let activeTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : previousUserQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPrev = previousUserQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevTokens = tokenizeWords(rawPrev.lowercased())
+        let sanitizedPrev = (!rawPrev.isEmpty && !isPureGreetingOrThanks(tokens: prevTokens, rawLower: rawPrev.lowercased())) ? rawPrev : ""
+        let activeTopic = !lastActiveTopicQuery.isEmpty ? lastActiveTopicQuery : sanitizedPrev
         if isContinuation(tokens: tokens, rawLower: lower) {
             if consumePendingStates {
                 lastActiveCategory = .continuation
@@ -700,23 +708,25 @@ final class PromptRouter {
             "производная", "вероятность", "процент", "ндс", "маржа", "ипотека", "ипотеку", "кредит",
             "пеня", "пени", "неустойка", "неустойки", "ставка", "ставки", "аннуитет", "напор", "расход",
             "кпд", "тариф", "окупаемость", "эквайринг", "себестоимость", "прибыль", "оборот",
-            "сколько", "дважды", "плюс", "минус", "умножить", "разделить",
-            "volt", "amp", "watt", "ohm", "equation", "integral", "derivative", "vat", "margin"
+            "дважды", "плюс", "минус", "умножить", "разделить", "корень", "sqrt",
+            "volt", "amp", "watt", "ohm", "equation", "integral", "derivative", "vat", "margin", "formula"
         ]
         let calcPrefixes = [
-            "рассчит", "расчит", "вычисл", "посчита", "реши", "прикин", "перевед", "пересчита",
-            "напряжен", "сопротивлен", "мощност", "сечен", "просадк", "падени", "автомат",
+            "рассчит", "расчит", "расчет", "расчёт", "вычисл", "посчита", "реши", "прикин", "перевед", "пересчита",
+            "формул", "корн", "напряжен", "сопротивлен", "мощност", "сечен", "просадк", "падени", "автомат",
             "окупаем", "дальност", "скорост", "высота",
             "calculat", "comput", "solv", "convert", "resistan", "voltag", "current"
         ]
         let calcHits = countMatches(tokens: tokens, exact: calcExactWords, prefixes: calcPrefixes)
         var calcSignal = Double(min(calcHits, 3)) * 0.24
         if hasDigits && hasMathOperators {
-            calcSignal += 0.45
+            calcSignal += 0.55
         } else if hasDigits && calcHits > 0 {
-            calcSignal += 0.25
+            calcSignal += 0.35
         } else if hasDigits && tokens.count <= 14 {
             calcSignal += 0.14
+        } else if tokenSet.contains("сколько") && (hasMathOperators || calcHits > 0) {
+            calcSignal += 0.18
         }
         scores[.calculationCheck, default: 0] += calcSignal * structuralWeight
 
@@ -748,8 +758,12 @@ final class PromptRouter {
 
         if codeHits > 0 || debugHits > 0 || refactorHits > 0 {
             scores[.codeWrite, default: 0] += Double(min(codeHits, 3)) * 0.25 * structuralWeight
-            if debugHits > 0 {
+            // Для codeDebug требуем либо явный маркер кода, либо минимум 2 признака отладки,
+            // чтобы бытовое «не работает кнопка» не уходило к инженеру по отладке.
+            if debugHits > 0 && (codeHits > 0 || debugHits >= 2) {
                 scores[.codeDebug, default: 0] += (0.35 + Double(min(debugHits, 2)) * 0.22) * structuralWeight
+            } else if debugHits > 0 {
+                scores[.codeDebug, default: 0] *= 0.45
             }
             if refactorHits > 0 {
                 scores[.codeReviewRefactor, default: 0] += (0.35 + Double(min(refactorHits, 2)) * 0.22) * structuralWeight
@@ -820,9 +834,13 @@ final class PromptRouter {
         }
 
         // Наследование домена при коротком уточнении в диалоге
-        // ВАЖНО: .ragDocumentQA никогда не наследуется при useRag == false.
+        // ВАЖНО:
+        // 1) .ragDocumentQA никогда не наследуется при useRag == false.
+        // 2) .explanationConcept не наследуется, если в запросе появился явный расчёт.
         if isFollowUp, let prevCat = lastActiveCategory {
-            if explainHits > 0 && calcHits == 0 && !hasBrokenPhrase {
+            if calcSignal >= 0.40 || (hasDigits && hasMathOperators) {
+                scores[.calculationCheck, default: 0] += 0.40
+            } else if explainHits > 0 && calcHits == 0 && !hasBrokenPhrase {
                 scores[.explanationConcept, default: 0] += 0.35
             } else if compareHits > 0 && calcHits == 0 {
                 scores[.comparisonTradeoffs, default: 0] += 0.36
@@ -976,6 +994,15 @@ final class PromptRouter {
 
     private func isShortAffirmation(tokens: [String], rawLower: String) -> Bool {
         guard !tokens.isEmpty, tokens.count <= 4, rawLower.count <= 34 else { return false }
+
+        // Отсекаем условные согласия и смену параметров вроде «да, но для 380»
+        if rawLower.rangeOfCharacter(from: .decimalDigits) != nil {
+            return false
+        }
+        let exclusionWords: Set<String> = ["но", "кроме", "только", "для", "but", "except", "only", "for"]
+        if !Set(tokens).isDisjoint(with: exclusionWords) {
+            return false
+        }
 
         let explicitBreakdownPhrases = [
             "распиши подробно", "сделай разбор", "пошаговый разбор", "давай подробно",
